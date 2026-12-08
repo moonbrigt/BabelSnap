@@ -1,0 +1,786 @@
+use std::{path::PathBuf, rc::Rc};
+
+use bs_docs::{DocsError, DocumentJobProgress, DocumentRequest, DocumentStage, MAX_DOCUMENT_JOBS};
+use slint::{
+    ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer,
+    winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent},
+};
+
+use crate::{
+    IoFiles, MainWindow, UiPage,
+    commands::Command,
+    controller::{AppError, AppResult},
+    feedback,
+    io_work::{ImageExport, ImageInput, IoCommand, IoEvent},
+    ui_bridge::{Bridge, english, path_from_input, toast},
+    view_model::{language, list, tr},
+};
+
+#[derive(Default)]
+pub(crate) struct FileUiState {
+    file_bytes: Option<Vec<u8>>,
+    image_file: Option<PathBuf>,
+    image_ticket: i32,
+    document_ticket: i32,
+    image_export: Option<ImageExport>,
+    #[cfg(windows)]
+    ocr_engine: String,
+    ocr_lines: Vec<bs_core::OcrLine>,
+    documents: Vec<DocumentView>,
+}
+
+struct DocumentView {
+    ticket: i32,
+    path: PathBuf,
+    pending: bool,
+    cancelling: bool,
+    state: Option<AppResult<DocumentJobProgress>>,
+}
+
+impl DocumentView {
+    fn progress(&self) -> Option<&DocumentJobProgress> {
+        self.state.as_ref()?.as_ref().ok()
+    }
+
+    fn busy(&self) -> bool {
+        match &self.state {
+            None => !self.pending,
+            Some(Ok(progress)) => !progress.stage.is_terminal(),
+            Some(Err(_)) => false,
+        }
+    }
+
+    fn failed(&self) -> bool {
+        self.progress()
+            .is_some_and(|state| state.stage == DocumentStage::Failed)
+            || matches!(&self.state, Some(Err(error)) if !matches!(error, AppError::Docs(DocsError::Cancelled)))
+    }
+
+    fn status(&self, en: bool) -> String {
+        if self.cancelling && self.busy() {
+            return tr(en, "正在取消…", "Cancelling…").into();
+        }
+        match &self.state {
+            None if self.pending => tr(en, "待翻译", "Ready").into(),
+            None => tr(en, "正在暂存文件…", "Staging file…").into(),
+            Some(Err(error)) => feedback::error(error, en),
+            Some(Ok(progress)) => match progress.stage {
+                DocumentStage::Queued => tr(en, "已排队", "Queued").into(),
+                DocumentStage::Extracting => tr(en, "正在提取文档", "Extracting document").into(),
+                DocumentStage::Translating => tr(en, "正在翻译", "Translating").into(),
+                DocumentStage::Writing => tr(en, "正在生成译文", "Writing document").into(),
+                DocumentStage::Completed => tr(en, "已完成", "Completed").into(),
+                DocumentStage::Cancelled => tr(en, "已取消", "Cancelled").into(),
+                DocumentStage::Failed => progress.error.as_deref().map_or_else(
+                    || tr(en, "翻译失败", "Translation failed").into(),
+                    |error| feedback::docs_error(error, en),
+                ),
+            },
+        }
+    }
+}
+
+impl FileUiState {
+    fn add_document(&mut self, path: PathBuf) {
+        self.document_ticket = self.document_ticket.wrapping_add(1);
+        self.documents.push(DocumentView {
+            ticket: self.document_ticket,
+            path,
+            pending: true,
+            cancelling: false,
+            state: None,
+        });
+    }
+
+    fn can_submit(&self) -> bool {
+        self.documents.iter().filter(|job| job.busy()).count() < MAX_DOCUMENT_JOBS
+    }
+}
+
+impl Bridge {
+    pub fn bind_io_files(
+        self: &Rc<Self>,
+        ui: &MainWindow,
+        clipboard_image: impl Fn() -> Result<arboard::ImageData<'static>, arboard::Error> + 'static,
+        copy_image: impl Fn(&bs_platform::CapturedFrame) -> Result<(), String> + 'static,
+    ) {
+        let files = ui.global::<IoFiles>();
+        bind_preview(ui);
+        files.set_native_picker(cfg!(windows));
+        files.on_pick_image(self.listen0(|bridge, ui| bridge.pick_file(ui, true)));
+        files.on_pick_document(self.listen0(|bridge, ui| bridge.pick_file(ui, false)));
+        let choose_path = self.listen(|bridge, ui, (path, image): (slint::SharedString, bool)| {
+            if let Some(path) = path_from_input(&path) {
+                if image {
+                    bridge.select_image(ui, Some(path));
+                } else {
+                    bridge.select_document(ui, path);
+                }
+            }
+        });
+        files.on_choose_path(move |path, image| choose_path((path, image)));
+        files.on_paste_image(
+            self.listen0(move |bridge, ui| bridge.paste_image(ui, clipboard_image())),
+        );
+        files.on_clear_image(self.listen0(|bridge, ui| bridge.select_image(ui, None)));
+        files.on_translate_image(self.listen0(|bridge, ui| {
+            if ui.global::<IoFiles>().get_image_busy() {
+                bridge.stop_image(ui);
+                ui.global::<IoFiles>()
+                    .set_image_status(tr(english(ui), "已取消", "Cancelled").into());
+            } else {
+                bridge.start_image(ui);
+            }
+        }));
+        files.on_submit_document(self.listen(Self::start_document));
+        files.on_cancel_document(self.listen(Self::cancel_document));
+        files.on_remove_document(self.listen(|bridge, ui, ticket| {
+            let mut state = bridge.state.lock().expect("UI state poisoned");
+            state
+                .files
+                .documents
+                .retain(|job| job.ticket != ticket || job.busy());
+            paint_documents(ui, &state.files);
+        }));
+        files.on_clear_completed(self.listen0(|bridge, ui| {
+            let mut state = bridge.state.lock().expect("UI state poisoned");
+            state.files.documents.retain(|job| {
+                !job.progress()
+                    .is_some_and(|p| p.stage == DocumentStage::Completed)
+            });
+            paint_documents(ui, &state.files);
+        }));
+        files.on_extract_text(self.listen0(|bridge, ui| {
+            let files = ui.global::<IoFiles>();
+            let text = files.get_image_source();
+            if text.is_empty() {
+                return;
+            }
+            if let Some(original) = captured_frame(files.get_original_image()) {
+                let state = bridge.state.lock().expect("UI state poisoned");
+                let recognized = crate::capture::RecognizedText {
+                    text: text.to_string(),
+                    lines: state.files.ocr_lines.clone(),
+                    #[cfg(windows)]
+                    engine: state.files.ocr_engine.clone(),
+                };
+                drop(state);
+                if let Err(error) = crate::capture::open_ocr_result(
+                    original,
+                    recognized,
+                    bs_core::ModuleId::IoTranslate,
+                    bridge.sender.clone(),
+                ) {
+                    toast(ui, error, true);
+                }
+            }
+        }));
+        files.on_copy_image(self.listen0(move |_, ui| {
+            let files = ui.global::<IoFiles>();
+            let Some(frame) = displayed_frame(&files) else {
+                return false;
+            };
+            match copy_image(&frame) {
+                Ok(()) => true,
+                Err(error) => {
+                    toast(ui, error, true);
+                    false
+                }
+            }
+        }));
+        files.on_save_image(self.listen0(|bridge, ui| {
+            let files = ui.global::<IoFiles>();
+            let state = bridge.state.lock().expect("UI state poisoned");
+            let command = if files.get_show_original() {
+                let stem = state
+                    .files
+                    .image_file
+                    .as_ref()
+                    .and_then(|p| p.file_stem()?.to_str())
+                    .unwrap_or("clipboard");
+                displayed_frame(&files).map(|f| {
+                    IoCommand::SaveOriginal(
+                        format!("{}_original", bs_storage::sanitize_result_stem(stem, 36)),
+                        f,
+                    )
+                })
+            } else {
+                state.files.image_export.clone().map(IoCommand::SaveImage)
+            };
+            drop(state);
+            if let Some(command) = command {
+                bridge.send(ui, Command::Io(command));
+            }
+        }));
+        files.on_pin_image(self.listen0(|bridge, ui| {
+            let files = ui.global::<IoFiles>();
+            let (Some(original), Some(translated)) = (
+                captured_frame(files.get_original_image()),
+                captured_frame(files.get_translated_image()),
+            ) else {
+                return;
+            };
+            let directory = {
+                let state = bridge.state.lock().expect("UI state poisoned");
+                let Some(snapshot) = state.snapshot.as_ref() else {
+                    return;
+                };
+                snapshot.general.results_directory.clone()
+            };
+            let pos = ui.window().position();
+            if let Err(error) = crate::capture::open_pin_frames(
+                original,
+                Some((translated, !files.get_show_original())),
+                bs_core::IntPoint::new(pos.x + 36, pos.y + 72),
+                directory,
+                bridge.sender.clone(),
+            ) {
+                toast(ui, error, true);
+            }
+        }));
+        files.on_open_document(self.listen(|bridge, ui, ticket| {
+            let path = bridge
+                .state
+                .lock()
+                .expect("UI state poisoned")
+                .files
+                .documents
+                .iter()
+                .find(|job| job.ticket == ticket)
+                .and_then(DocumentView::progress)
+                .and_then(|state| state.output_path.clone());
+            if let Some(path) = path {
+                bridge.send(ui, Command::OpenPath(path));
+            }
+        }));
+        files.on_open_results(self.listen0(|bridge, ui| bridge.send(ui, Command::OpenResults)));
+        use slint::winit_030::winit::{
+            event::ElementState,
+            keyboard::{Key, ModifiersState},
+        };
+        let bridge = self.clone();
+        let weak = ui.as_weak();
+        let modifiers = std::cell::Cell::new(ModifiersState::empty());
+        ui.window().on_winit_window_event(move |_, event| {
+            match event {
+                WindowEvent::ModifiersChanged(keys) => modifiers.set(keys.state()),
+                WindowEvent::Focused(false) => modifiers.set(ModifiersState::empty()),
+                _ => {}
+            }
+            let Some(ui) = weak.upgrade() else { return EventResult::Propagate };
+            if ui.get_ready() && ui.get_active_page() == UiPage::Io && !ui.get_pool_open() {
+                match event {
+                    WindowEvent::DroppedFile(path) => match ui.get_io_tab() {
+                        1 => bridge.select_image(&ui, Some(path.clone())),
+                        2 => bridge.select_document(&ui, path.clone()),
+                        _ => {}
+                    },
+                    WindowEvent::KeyboardInput { event, .. }
+                        if ui.get_io_tab() == 1 && event.state == ElementState::Pressed
+                            && event.logical_key == Key::Named(slint::winit_030::winit::keyboard::NamedKey::Escape)
+                            && ui.global::<IoFiles>().get_zoom() > 1.0 => {
+                        ui.global::<IoFiles>().set_zoom(1.0);
+                        return EventResult::PreventDefault;
+                    }
+                    WindowEvent::KeyboardInput { event, .. }
+                        if ui.get_io_tab() == 1 && modifiers.get() == ModifiersState::CONTROL
+                            && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
+                            && event.state == ElementState::Pressed => {
+                        if !event.repeat { ui.global::<IoFiles>().invoke_paste_image(); }
+                        return EventResult::PreventDefault;
+                    }
+                    _ => {}
+                }
+            }
+            EventResult::Propagate
+        });
+    }
+
+    fn pick_file(&self, ui: &MainWindow, image: bool) {
+        match pick_native_file(image) {
+            Ok(Some(path)) if image => self.select_image(ui, Some(path)),
+            Ok(Some(path)) => self.select_document(ui, path),
+            Ok(None) => {}
+            Err(()) => toast(
+                ui,
+                tr(
+                    english(ui),
+                    "无法打开文件选择器，请将文件拖入窗口",
+                    "Could not open the file picker. Drop the file onto the window.",
+                )
+                .into(),
+                true,
+            ),
+        }
+    }
+
+    fn select_image(&self, ui: &MainWindow, path: Option<PathBuf>) {
+        self.stop_image(ui);
+        let selected = path.is_some();
+        {
+            let mut state = self.state.lock().expect("UI state poisoned");
+            clear_image(&ui.global::<IoFiles>(), &mut state.files);
+            state.files.image_file = path;
+        }
+        ui.global::<IoFiles>().set_image_selected(selected);
+        if selected {
+            self.start_image(ui);
+        }
+    }
+
+    fn stop_image(&self, ui: &MainWindow) {
+        let files = ui.global::<IoFiles>();
+        if files.get_image_busy() {
+            let mut state = self.state.lock().expect("UI state poisoned");
+            state.files.image_ticket = state.files.image_ticket.wrapping_add(1);
+            files.set_image_busy(false);
+            self.send(ui, Command::Io(IoCommand::CancelImage));
+        }
+    }
+
+    fn select_document(&self, ui: &MainWindow, path: PathBuf) {
+        let mut state = self.state.lock().expect("UI state poisoned");
+        state.files.add_document(path);
+        paint_documents(ui, &state.files);
+    }
+
+    fn paste_image(
+        &self,
+        ui: &MainWindow,
+        image: Result<arboard::ImageData<'static>, arboard::Error>,
+    ) {
+        match image {
+            Ok(image)
+                if image.width > 0
+                    && image.height > 0
+                    && image.width <= 16384
+                    && image.height <= 16384
+                    && image.width * image.height <= 100_000_000
+                    && image.bytes.len() == image.width * image.height * 4 =>
+            {
+                self.stop_image(ui);
+                let mut state = self.state.lock().expect("UI state poisoned");
+                let files = ui.global::<IoFiles>();
+                clear_image(&files, &mut state.files);
+                files.set_original_image(preview(
+                    &image.bytes,
+                    image.width as u32,
+                    image.height as u32,
+                ));
+                files.set_image_selected(true);
+                drop(state);
+                self.start_image(ui);
+            }
+            Ok(_) => toast(
+                ui,
+                tr(
+                    english(ui),
+                    "剪贴板图片尺寸超出限制",
+                    "Clipboard image exceeds the size limit.",
+                )
+                .into(),
+                true,
+            ),
+            Err(_) => toast(
+                ui,
+                tr(
+                    english(ui),
+                    "剪贴板中没有可读取的图片",
+                    "No readable image on the clipboard.",
+                )
+                .into(),
+                true,
+            ),
+        }
+    }
+
+    fn start_image(&self, ui: &MainWindow) {
+        let files = ui.global::<IoFiles>();
+        let mut state = self.state.lock().expect("UI state poisoned");
+        clear_translation(&files, &mut state.files);
+        if state.files.file_bytes.is_none()
+            && let Some(path) = &state.files.image_file
+        {
+            let bytes = match crate::io_work::read_image_file(path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    files.set_image_status(feedback::error(&error, english(ui)).into());
+                    return;
+                }
+            };
+            // Keep a still frame even for animated PNG/WebP inputs. The canvas,
+            // OCR result, clipboard and pin must all refer to the same pixels.
+            let Some(original) = Image::load_from_data(&bytes, None)
+                .ok()
+                .and_then(|decoded| decoded.to_rgba8())
+            else {
+                files.set_image_status(
+                    tr(english(ui), "无法读取这张图片", "Could not read this image").into(),
+                );
+                return;
+            };
+            files.set_original_image(Image::from_rgba8(original));
+            state.files.file_bytes = Some(bytes);
+        }
+        if ui.get_binding().unconfirmed {
+            files.set_image_status(
+                tr(
+                    english(ui),
+                    "请先确认翻译模型",
+                    "Confirm the translation model first.",
+                )
+                .into(),
+            );
+            return;
+        }
+        let input =
+            if let (Some(path), Some(bytes)) = (&state.files.image_file, &state.files.file_bytes) {
+                ImageInput::File {
+                    path: path.clone(),
+                    bytes: bytes.clone(),
+                }
+            } else if let Some(frame) = captured_frame(files.get_original_image()) {
+                ImageInput::Clipboard {
+                    width: frame.width,
+                    height: frame.height,
+                    rgba: frame.rgba,
+                }
+            } else {
+                return;
+            };
+        state.files.image_ticket = state.files.image_ticket.wrapping_add(1);
+        files.set_image_busy(true);
+        self.send(
+            ui,
+            Command::Io(IoCommand::TranslateImage(
+                state.files.image_ticket,
+                input,
+                request(ui),
+            )),
+        );
+    }
+
+    fn start_document(&self, ui: &MainWindow, ticket: i32) {
+        let mut state = self.state.lock().expect("UI state poisoned");
+        if ui.get_binding().unconfirmed || !state.files.can_submit() {
+            return;
+        }
+        let Some(job) = state
+            .files
+            .documents
+            .iter_mut()
+            .find(|job| job.ticket == ticket && job.pending)
+        else {
+            return;
+        };
+        job.pending = false;
+        let path = job.path.clone();
+        paint_documents(ui, &state.files);
+        self.send(
+            ui,
+            Command::Io(IoCommand::SubmitDocument(ticket, path, request(ui))),
+        );
+    }
+
+    fn cancel_document(&self, ui: &MainWindow, ticket: i32) {
+        let mut state = self.state.lock().expect("UI state poisoned");
+        if let Some(job) = state
+            .files
+            .documents
+            .iter_mut()
+            .find(|job| job.ticket == ticket)
+            && job.busy()
+            && !job.cancelling
+        {
+            job.cancelling = true;
+            let job_id = job.progress().map(|progress| progress.job_id.clone());
+            self.send(ui, Command::Io(IoCommand::CancelDocument(ticket, job_id)));
+            paint_documents(ui, &state.files);
+        }
+    }
+}
+
+// Software rendering scales bitmap textures with nearest-neighbor sampling.
+// Fit to physical pixels off the UI thread, coalescing resize and zoom requests.
+fn bind_preview(ui: &MainWindow) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    };
+    type Request = (u64, SharedPixelBuffer<Rgba8Pixel>, u32, u32);
+    let worker = std::cell::OnceCell::new();
+    let serial = Arc::new(AtomicU64::new(0));
+    let weak = ui.as_weak();
+    ui.global::<IoFiles>()
+        .on_resize_preview(move |frame, w, h| {
+            let ticket = serial.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            let Some(ui) = weak.upgrade() else { return };
+            ui.global::<IoFiles>().set_fitted_preview(Image::default());
+            let size = frame.size();
+            if w <= 0 || h <= 0 || size.width == 0 || size.height == 0 {
+                return;
+            }
+            let scale = (w as f64 / size.width as f64).min(h as f64 / size.height as f64);
+            // Limit the backing bitmap at high DPI / 4x zoom, independent of the export.
+            let scale = scale.min((8_000_000. / (size.width as f64 * size.height as f64)).sqrt());
+            let width = (size.width as f64 * scale).round().max(1.) as u32;
+            let height = (size.height as f64 * scale).round().max(1.) as u32;
+            if (width, height) == (size.width, size.height) {
+                return;
+            }
+            let Some(pixels) = frame.to_rgba8() else {
+                return;
+            };
+            let sender = worker.get_or_init(|| {
+                let (tx, rx) = mpsc::channel::<Request>();
+                let weak = weak.clone();
+                let serial = serial.clone();
+                std::thread::Builder::new()
+                    .name("image-preview".into())
+                    .spawn(move || {
+                        while let Ok(first) = rx.recv() {
+                            let (ticket, pixels, width, height) =
+                                rx.try_iter().last().unwrap_or(first);
+                            let Some(rgba) = bs_docs::InPlaceImageRenderer::resize_preview_rgba(
+                                pixels.as_bytes(),
+                                pixels.width(),
+                                pixels.height(),
+                                width,
+                                height,
+                            ) else {
+                                continue;
+                            };
+                            let serial = serial.clone();
+                            let _ = weak.upgrade_in_event_loop(move |ui| {
+                                let files = ui.global::<IoFiles>();
+                                if files.get_image_selected()
+                                    && serial.load(Ordering::Relaxed) == ticket
+                                {
+                                    files.set_fitted_preview(Image::from_rgba8(
+                                        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                                            &rgba, width, height,
+                                        ),
+                                    ));
+                                }
+                            });
+                        }
+                    })
+                    .ok()
+                    .map(|_| tx)
+            });
+            if let Some(sender) = sender {
+                let _ = sender.send((ticket, pixels, width, height));
+            }
+        });
+}
+
+fn request(ui: &MainWindow) -> DocumentRequest {
+    DocumentRequest {
+        source_language: language(ui.get_source_index()).into(),
+        target_language: language(ui.get_target_index() + 1).into(),
+        model_id: None,
+    }
+}
+
+fn preview(bytes: &[u8], width: u32, height: u32) -> Image {
+    Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+        bytes, width, height,
+    ))
+}
+
+fn captured_frame(image: Image) -> Option<bs_platform::CapturedFrame> {
+    let buffer = image.to_rgba8()?;
+    Some(bs_platform::CapturedFrame {
+        width: buffer.width(),
+        height: buffer.height(),
+        rgba: buffer.as_bytes().to_vec(),
+    })
+}
+
+fn displayed_frame(files: &IoFiles<'_>) -> Option<bs_platform::CapturedFrame> {
+    captured_frame(if files.get_show_original() {
+        files.get_original_image()
+    } else {
+        files.get_translated_image()
+    })
+}
+
+fn clear_image(files: &IoFiles<'_>, state: &mut FileUiState) {
+    state.image_file = None;
+    state.file_bytes = None;
+    files.set_original_image(Image::default());
+    files.set_fitted_preview(Image::default());
+    clear_translation(files, state);
+}
+
+fn clear_translation(files: &IoFiles<'_>, state: &mut FileUiState) {
+    state.image_export = None;
+    files.set_has_image(false);
+    files.set_show_original(true);
+    files.set_zoom(1.0);
+    files.set_image_status("".into());
+    files.set_translated_image(Image::default());
+    state.ocr_lines.clear();
+    files.set_image_source("".into());
+}
+
+pub(crate) fn on_io_event(ui: &MainWindow, state: &mut FileUiState, event: IoEvent) {
+    let files = ui.global::<IoFiles>();
+    let en = english(ui);
+    match event {
+        IoEvent::Image(ticket, outcome) if ticket == state.image_ticket => {
+            files.set_image_busy(false);
+            match outcome {
+                Ok(outcome) => {
+                    let result = outcome.result;
+                    files.set_translated_image(preview(
+                        &result.translated_rgba,
+                        result.translated_width,
+                        result.translated_height,
+                    ));
+                    files.set_has_image(true);
+                    files.set_show_original(false);
+                    files.set_image_source(result.source_text.into());
+                    state.ocr_lines = result.source_lines;
+                    #[cfg(windows)]
+                    {
+                        state.ocr_engine = result.ocr_name;
+                    }
+                    files.set_image_status("".into());
+                    state.image_export = Some(outcome.export);
+                    if outcome.history_warning {
+                        history_warning(ui);
+                    }
+                }
+                Err(error) => files.set_image_status(feedback::error(&error, en).into()),
+            }
+        }
+        IoEvent::Document(ticket, result) => {
+            let Some(job) = state.documents.iter_mut().find(|job| job.ticket == ticket) else {
+                return;
+            };
+            if let Ok(progress) = &result {
+                if progress.history_warning {
+                    history_warning(ui);
+                }
+                if progress.cleanup_warning {
+                    toast(
+                        ui,
+                        tr(
+                            en,
+                            "未能完全清理此文档的临时文件",
+                            "Some temporary document files could not be removed.",
+                        )
+                        .into(),
+                        true,
+                    );
+                }
+            }
+            job.state = Some(result);
+            paint_documents(ui, state);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn paint_documents(ui: &MainWindow, state: &FileUiState) {
+    let files = ui.global::<IoFiles>();
+    let en = english(ui);
+    files.set_document_can_submit(state.can_submit());
+    files.set_has_completed(state.documents.iter().any(|job| {
+        job.progress()
+            .is_some_and(|p| p.stage == DocumentStage::Completed)
+    }));
+    files.set_documents(list(state.documents.iter().map(|job| {
+        let progress = job.progress();
+        let mut status = job.status(en);
+        if let Some(p) = progress
+            && !p.stage.is_terminal()
+            && p.total_units > 0
+        {
+            status.push_str(&format!(" · {} / {}", p.completed_units, p.total_units));
+        }
+        crate::slint_generatedMainWindow::DocumentRow {
+            ticket: job.ticket,
+            name: job
+                .path
+                .file_name()
+                .unwrap_or(job.path.as_os_str())
+                .to_string_lossy()
+                .as_ref()
+                .into(),
+            format: job
+                .path
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .into(),
+            status: status.into(),
+            pending: job.pending,
+            busy: job.busy(),
+            cancelling: job.cancelling,
+            complete: progress.is_some_and(|p| p.stage == DocumentStage::Completed),
+            failed: job.failed(),
+        }
+    })));
+}
+
+fn history_warning(ui: &MainWindow) {
+    toast(
+        ui,
+        tr(
+            english(ui),
+            "翻译已完成，历史记录未能更新",
+            "Translation complete. History could not be updated.",
+        )
+        .into(),
+        true,
+    );
+}
+
+#[cfg(windows)]
+fn pick_native_file(image: bool) -> Result<Option<PathBuf>, ()> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::UI::{
+        Controls::Dialogs::{
+            CommDlgExtendedError, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+            OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        },
+        Input::KeyboardAndMouse::GetActiveWindow,
+    };
+    let filter: Vec<u16> = if image {
+        "PNG, JPEG, WebP, BMP\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0\0"
+    } else {
+        "Word, PowerPoint, Excel, PDF\0*.docx;*.pptx;*.xlsx;*.pdf\0\0"
+    }
+    .encode_utf16()
+    .collect();
+    let mut buffer = vec![0u16; 32_768];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        // This callback runs on the UI thread when the workbench is active.
+        hwndOwner: unsafe { GetActiveWindow() },
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: buffer.as_mut_ptr(),
+        nMaxFile: buffer.len() as u32,
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    // The filter and output buffer live until the modal dialog returns.
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        return if unsafe { CommDlgExtendedError() } == 0 {
+            Ok(None)
+        } else {
+            Err(())
+        };
+    }
+    let end = buffer.iter().position(|ch| *ch == 0).ok_or(())?;
+    Ok(Some(OsString::from_wide(&buffer[..end]).into()))
+}
+
+#[cfg(not(windows))]
+fn pick_native_file(_image: bool) -> Result<Option<PathBuf>, ()> {
+    Ok(None)
+}

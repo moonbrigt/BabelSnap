@@ -1,0 +1,124 @@
+import { ComboBox, ScrollView } from "std-widgets.slint";
+import { I18n, Palette, Metrics, Divider, Hint, SectionTitle, IconChoiceButton, IconButton, Glyph, CopyButton } from "../theme.slint";
+
+component TextCard inherits Rectangle {
+    in property <string> text;
+    border-color: Palette.line;
+    border-width: 1px;
+    border-radius: Metrics.r-sm;
+    clip: true;
+    min-height: 54px;
+    public function scroll-to-top() { scroll.content-y = 0px; }
+    changed text => { root.scroll-to-top(); }
+
+    scroll := ScrollView {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+        content-height: max(self.visible-height, body.preferred-height + 2 * Metrics.group-gap);
+        VerticalLayout {
+            width: scroll.content-width;
+            height: scroll.content-height;
+            padding: Metrics.group-gap;
+            alignment: start;
+            body := Text {
+                text: root.text;
+                wrap: word-wrap;
+                horizontal-alignment: left;
+                vertical-alignment: top;
+                color: Palette.ink;
+                font-size: Metrics.section-type;
+            }
+        }
+    }
+}
+
+export component SelectionPopup inherits Window {
+    title: "BabelSnap · 划词翻译"; no-frame: true; always-on-top: true; background: transparent;
+    out property <length> initial-width: 480px;
+    out property <length> initial-height: 410px;
+    preferred-width: root.initial-width; preferred-height: root.initial-height;
+    default-font-family: root.cjk-font-family;
+    in property <string> cjk-font-family;
+    in property <string> source; in property <string> translated; in property <string> status;
+    in property <bool> busy; in-out property <bool> pinned;
+    in property <int> target-index;
+    in property <[string]> translation-models;
+    in property <int> model-index: -1;
+    callback select-model(int);
+    callback check-bounds();
+    Timer { interval: 1s; running: true; triggered => { root.check-bounds(); } }
+    callback drag(); callback dismiss(); callback copy() -> bool; callback retry(); callback save(); callback target(int);
+    // Restore the stored selection after ComboBox clamps its index on model changes.
+    Timer {
+        interval: 1ms;
+        running: model-picker.current-index != root.model-index;
+        triggered => {
+            model-picker.current-index = root.model-index;
+            model-picker.current-value = root.translation-models[root.model-index];
+        }
+    }
+    public function reset-text-scroll() {
+        source-card.scroll-to-top();
+        translated-card.scroll-to-top();
+    }
+
+    Rectangle {
+        background: Palette.paper;
+        border-color: Palette.line-strong; border-width: 1px; border-radius: Metrics.r-md; clip: true;
+        VerticalLayout {
+            padding: 1px;
+            Rectangle {
+                height: 44px; background: Palette.shell;
+                TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.drag(); } } }
+                HorizontalLayout {
+                    padding-left: 10px; padding-right: 10px; spacing: 5px; cross-axis-alignment: center;
+                    model-picker := ComboBox {
+                        min-width: 72px; horizontal-stretch: 1; height: Metrics.h-sm;
+                        accessible-label: I18n.t("翻译模型", "Translation model");
+                        model: root.translation-models;
+                        enabled: root.translation-models.length > 0;
+                        current-index: root.model-index;
+                        selected => { root.select-model(self.current-index); }
+                    }
+                    ComboBox {
+                        width: 96px; height: Metrics.h-sm;
+                        accessible-label: I18n.t("目标语言", "Target language");
+                        model: I18n.target-languages;
+                        current-index: root.target-index;
+                        selected => { root.target(self.current-index); }
+                    }
+                    Rectangle { width: 12px; }
+                    IconChoiceButton { glyph: Glyph.pin; accessible-checkable: true; accessible-checked: root.pinned; label: I18n.t("钉住","Pin"); selected: root.pinned; activated => { root.pinned = !root.pinned; } }
+                    CopyButton { outlined: true; label: I18n.t("复制","Copy"); enabled: root.translated != ""; copy-requested => { return root.copy(); } }
+                    IconButton { glyph: Glyph.close; danger-hover: true; label: I18n.t("关闭","Close"); activated => { root.dismiss(); } }
+                }
+            }
+            Divider {}
+            VerticalLayout {
+                padding: Metrics.group-gap; spacing: 6px;
+                Rectangle {
+                    height: 20px;
+                    Hint { width: parent.width; height: parent.height; horizontal-alignment: left; vertical-alignment: center; text: I18n.t("原文","Source"); }
+                    TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.drag(); } } }
+                }
+                source-card := TextCard { text: root.source; background: Palette.canvas; vertical-stretch: 1; }
+                SectionTitle { text: I18n.t("译文","Translation"); }
+                translated-card := TextCard { text: root.translated; background: Palette.paper; vertical-stretch: 2; }
+            }
+            Divider {}
+            HorizontalLayout {
+                padding: 8px; padding-left: Metrics.group-gap; spacing: 6px;
+                Hint {
+                    text: root.busy ? I18n.t("正在翻译…","Translating…") : root.status;
+                    horizontal-stretch: 1; vertical-alignment: center;
+                }
+                IconChoiceButton { glyph: Glyph.retry; label: I18n.t("重试","Retry"); enabled: !root.busy; activated => { root.retry(); } }
+                IconChoiceButton { glyph: Glyph.save; outlined: true; label: I18n.t("保存 .md","Save .md"); enabled: root.translated != ""; activated => { root.save(); } }
+            }
+        }
+    }
+}

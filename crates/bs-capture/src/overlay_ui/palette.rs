@@ -1,0 +1,21 @@
+//! Opaque RGBA chrome colors shared by the raster painter and the Win32 host.
+pub type Ink = [u8; 4];
+pub const SHELL: Ink = [245, 246, 248, 255];
+pub const PAPER: Ink = [255, 255, 255, 255];
+pub const HOVER: Ink = [238, 240, 244, 255];
+pub const LINE: Ink = [234, 236, 239, 255];
+pub const LINE_STRONG: Ink = [216, 220, 227, 255];
+pub const TOOL_INK: Ink = [75, 85, 99, 255];
+pub const TOOL_LINE: Ink = [229, 231, 235, 255];
+pub const CONFIRM_GREEN: Ink = [16, 185, 129, 255];
+pub const CONFIRM_FILL: Ink = [236, 253, 245, 255];
+pub const CANCEL_RED: Ink = [239, 68, 68, 255];
+pub const CANCEL_FILL: Ink = [254, 242, 242, 255];
+pub const INK: Ink = [31, 35, 41, 255];
+pub const PRIMARY_BG: Ink = [39, 41, 48, 255];
+pub const PRIMARY_HOVER: Ink = [54, 57, 66, 255];
+pub const MUTED: Ink = [95, 102, 115, 255];
+pub const ACCENT: Ink = [37, 99, 235, 255];
+pub const TINT: Ink = [239, 244, 255, 255];
+pub const DANGER: Ink = [180, 35, 24, 255];
+pub const DANGER_FILL: Ink = [253, 236, 236, 255];

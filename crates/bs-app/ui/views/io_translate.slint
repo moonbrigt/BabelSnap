@@ -1,0 +1,132 @@
+import { ActiveBindingInfo } from "../types.slint";
+import { IoFiles, ImageTranslationView, DocumentTranslationView } from "io_files.slint";
+import { I18n, Metrics, Card, ChoiceButton, ActionButton, Badge, PageHeader, TabStrip, SegmentedTab, SettingPicker, WorkbenchText, Divider, SectionTitle, Hint, CopyButton, ActivityStrip } from "../theme.slint";
+
+export component IoTranslateView inherits VerticalLayout {
+    in property <ActiveBindingInfo> binding;
+    in-out property <int> active-tab;
+    in-out property <string> source;
+    in property <string> translated;
+    in property <int> source-index;
+    in property <int> target-index;
+    in property <int> count;
+    in property <string> result-summary;
+    in property <bool> busy;
+    in property <bool> ready;
+    callback source-edited(string);
+    callback set-source(int);
+    callback set-target(int);
+    callback swap();
+    callback show-models();
+    callback show-ocr-models();
+    callback translate();
+    callback clear();
+    callback copy() -> bool;
+    callback save();
+
+    spacing: Metrics.group-gap;
+    horizontal-stretch: 1;
+    PageHeader {
+        title: I18n.t("输入输出翻译", "Input & output translation");
+        TabStrip {
+            for label[index] in [I18n.t("文字", "Text"), I18n.t("图片", "Image"), I18n.t("文档", "Document")]: SegmentedTab {
+                label: label;
+                selected: root.active-tab == index;
+                activated => { IoFiles.zoom = 1; root.active-tab = index; }
+            }
+        }
+    }
+    bar := Rectangle {
+        private property <bool> stacked: self.width < languages.preferred-width + models.preferred-width + 12px;
+        height: stacked ? 72px : Metrics.h-md;
+        languages := HorizontalLayout {
+            x: 0px; y: 0px;
+            width: self.preferred-width; height: Metrics.h-md; spacing: 6px;
+            SettingPicker {
+                width: 124px; field-label: I18n.t("源语言", "Source language");
+                model: I18n.source-languages; current-index: root.source-index;
+                selected => { root.set-source(self.current-index); }
+            }
+            ActionButton { label: I18n.t("互换", "Swap"); activated => { root.swap(); } }
+            SettingPicker {
+                width: 116px; field-label: I18n.t("目标语言", "Target language");
+                model: I18n.target-languages; current-index: root.target-index;
+                selected => { root.set-target(self.current-index); }
+            }
+        }
+        models := HorizontalLayout {
+            width: min(bar.width, self.preferred-width); height: Metrics.h-md;
+            x: bar.stacked ? 0px : bar.width - self.width; y: bar.stacked ? 40px : 0px;
+            spacing: 8px; cross-axis-alignment: center;
+            Badge { label: root.binding.translation; }
+            ActionButton {
+                label: root.binding.unconfirmed ? I18n.t("重新确认", "Reconfirm") : I18n.t("更换模型", "Switch model");
+                enabled: root.ready;
+                activated => { root.show-models(); }
+            }
+            if root.active-tab == 1: ActionButton {
+                label: root.binding.ocr == "" ? I18n.t("OCR 模型", "OCR model") : root.binding.ocr;
+                accessible-label: I18n.t("更换 OCR 模型", "Switch OCR model") + " · " + root.binding.ocr;
+                activated => { root.show-ocr-models(); }
+            }
+        }
+    }
+    if root.active-tab == 1: ImageTranslationView {
+        can-translate: root.ready && !root.binding.unconfirmed;
+    }
+    if root.active-tab == 2: DocumentTranslationView {
+        can-translate: root.ready && !root.binding.unconfirmed;
+    }
+    if root.active-tab == 0: HorizontalLayout {
+        spacing: 12px;
+        vertical-stretch: 1;
+        Card {
+            horizontal-stretch: 1; preferred-width: 0px;
+            VerticalLayout {
+                padding: 14px; spacing: 12px;
+                HorizontalLayout {
+                    spacing: 8px; cross-axis-alignment: center;
+                    SectionTitle { text: I18n.t("原文", "Source"); }
+                    Hint { text: root.count + I18n.t(" 字符", " characters"); horizontal-stretch: 1; }
+                    ChoiceButton { label: I18n.t("清空", "Clear"); enabled: root.count > 0; activated => { root.clear(); } }
+                }
+                Divider {}
+                WorkbenchText {
+                    text <=> root.source;
+                    placeholder: I18n.t("输入或粘贴要翻译的文字", "Type or paste text to translate");
+                    field-label: I18n.t("原文", "Source text");
+                    edited(text) => { root.source-edited(text); }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    ActionButton {
+                        label: root.busy ? I18n.t("取消", "Cancel") : I18n.t("翻译", "Translate");
+                        min-width: 84px; large: true; primary: true;
+                        enabled: root.busy || (root.ready && root.count > 0 && !root.binding.unconfirmed);
+                        activated => { root.translate(); }
+                    }
+                }
+            }
+        }
+        Card {
+            horizontal-stretch: 1; preferred-width: 0px;
+            if root.busy: ActivityStrip { width: parent.width - 24px; }
+            VerticalLayout {
+                padding: 14px; spacing: 12px;
+                HorizontalLayout {
+                    spacing: 8px; cross-axis-alignment: center;
+                    SectionTitle { text: I18n.t("译文", "Translation"); horizontal-stretch: 1; }
+                    CopyButton { outlined: true; compact: false; label: I18n.t("复制", "Copy"); enabled: root.translated != ""; copy-requested => { return root.copy(); } }
+                    ActionButton { label: I18n.t("保存", "Save"); enabled: root.translated != ""; activated => { root.save(); } }
+                }
+                Divider {}
+                WorkbenchText {
+                    text: root.translated; read-only: true;
+                    field-label: I18n.t("译文", "Translated text");
+                    placeholder: root.busy ? I18n.t("正在翻译…", "Translating…") : I18n.t("译文将显示在这里", "Translation appears here");
+                }
+                if root.result-summary != "": Hint { text: root.result-summary; }
+            }
+        }
+    }
+}

@@ -1,0 +1,71 @@
+use bs_core::{CoreError, ModuleId};
+use bs_storage::StorageError;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ProviderError {
+    #[error("{0}")]
+    Validation(String),
+    #[error("请先重新确认此模块的翻译模型")]
+    ConfirmationRequired(ModuleId),
+    #[error("{0}")]
+    Unauthorized(String),
+    #[error("{0}")]
+    RateLimited(String),
+    #[error("{0}")]
+    PayloadTooLarge(String),
+    #[error("{0}")]
+    Timeout(String),
+    #[error("{0}")]
+    Network(String),
+    #[error("{1}")]
+    Upstream(u16, String),
+    #[error("{0}")]
+    NotInstalled(String),
+    #[error("{0}")]
+    Storage(StorageError),
+    #[error("{0}")]
+    Core(#[from] CoreError),
+}
+
+impl From<StorageError> for ProviderError {
+    fn from(error: StorageError) -> Self {
+        match error {
+            StorageError::TranslationModelUnconfirmed(module) => Self::ConfirmationRequired(module),
+            other => Self::Storage(other),
+        }
+    }
+}
+
+impl ProviderError {
+    pub(crate) fn status(status: u16) -> Self {
+        match status {
+            400 | 422 => Self::Validation("服务拒绝了请求，请检查语言和模型配置".into()),
+            401 | 403 => Self::Unauthorized("服务认证失败，请检查凭据和服务权限".into()),
+            404 => Self::Upstream(404, "找不到端点或模型，请检查服务地址和模型名称".into()),
+            408 | 504 => Self::Timeout("服务请求超时，请稍后重试".into()),
+            413 | 414 => Self::PayloadTooLarge("内容过长，请缩短文本后重试".into()),
+            429 => Self::RateLimited("服务限流，请稍后重试或切换服务".into()),
+            500..=599 => Self::Upstream(status, "服务暂时不可用，请稍后重试".into()),
+            _ => Self::Upstream(status, format!("服务返回 HTTP {status}")),
+        }
+    }
+
+    pub(crate) fn http(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::status(504)
+        } else if error.is_builder() {
+            Self::Validation("请求配置无效，请检查服务地址和凭据".into())
+        } else {
+            Self::Network("网络无法连接服务，请检查网络或代理设置".into())
+        }
+    }
+
+    pub(crate) fn malformed() -> Self {
+        Self::Upstream(502, "服务返回格式异常，请稍后重试".into())
+    }
+
+    pub(crate) fn invalid_output() -> Self {
+        Self::Upstream(502, "翻译服务返回内容无效，请稍后重试".into())
+    }
+}

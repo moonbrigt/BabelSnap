@@ -1,0 +1,20 @@
+import { ActionIcon, Glyph, Palette, Metrics, I18n } from "../theme.slint";
+export component SelectionHover inherits Window {
+    title: "BabelSnap · 译"; no-frame: true; always-on-top: true;
+    width: Metrics.h-lg; height: Metrics.h-lg; background: transparent;
+    in property <string> cjk-font-family;
+    default-font-family: root.cjk-font-family;
+    callback check-bounds();
+    Timer { interval: 1s; running: true; triggered => { root.check-bounds(); } }
+    callback translate();
+    accessible-role: button; accessible-label: I18n.t("翻译选中文本","Translate selection");
+    Rectangle {
+        border-radius: 8px; border-width: 1px; border-color: Palette.dark-edge;
+        background: pointer.has-hover ? Palette.primary-hover : Palette.ink;
+        ActionIcon {
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            width: 19px; height: 19px; glyph: Glyph.translate; ink: Palette.paper;
+        }
+        pointer := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.translate(); } }
+    }
+}

@@ -1,0 +1,113 @@
+import { ScrollView } from "std-widgets.slint";
+import { GeneralState } from "../types.slint";
+import { SettingPicker, SettingInput, I18n, Metrics, SettingCard, SettingRow, RowLabel, TabStrip, SegmentedTab, ActionButton, ToggleSwitch, Divider, PageHeader, Hint } from "../theme.slint";
+
+export component GeneralView inherits VerticalLayout {
+    in property <GeneralState> settings;
+    in property <string> architecture;
+    in property <bool> isolated;
+    in property <string> rss;
+    in property <string> data-root;
+    in-out property <string> results-draft;
+    callback language(bool);
+    callback start-on-login(bool);
+    callback close-to-tray(bool);
+    callback retention(int);
+    callback save-directory(string);
+    callback open-directory();
+    in property <bool> model-loaded;
+    callback unload();
+    spacing: Metrics.group-gap;
+
+    PageHeader { title: I18n.t("通用设置", "General settings"); }
+    ScrollView {
+        vertical-stretch: 1;
+        VerticalLayout {
+            spacing: Metrics.group-gap;
+            alignment: start;
+            SettingCard {
+                title: I18n.t("界面与行为", "Interface and behavior");
+                SettingRow {
+                    label: I18n.t("界面语言", "Interface language");
+                    TabStrip {
+                        SegmentedTab { label: "简体中文"; selected: !I18n.english; activated => { root.language(false); } }
+                        SegmentedTab { label: "English"; selected: I18n.english; activated => { root.language(true); } }
+                    }
+                }
+                Divider {}
+                SettingRow {
+                    label: I18n.t("开机自启", "Start on login");
+                    details: I18n.t("登录系统后自动启动 BabelSnap（隔离模式不写入系统自启）。", "Launch BabelSnap automatically on sign-in (skipped in isolated mode).");
+                    ToggleSwitch {
+                        label: I18n.t("开机自启", "Start on login");
+                        checked: root.settings.start-on-login;
+                        toggled(value) => { root.start-on-login(value); }
+                    }
+                }
+                Divider {}
+                SettingRow {
+                    label: I18n.t("关闭窗口时保留在托盘", "Keep running in the tray on close");
+                    details: I18n.t("关闭主窗口时最小化到系统托盘继续后台常驻。", "Minimize to the system tray instead of quitting when closing the window.");
+                    ToggleSwitch {
+                        label: I18n.t("关闭窗口时保留在托盘", "Keep running in the tray on close");
+                        checked: root.settings.close-to-tray;
+                        toggled(value) => { root.close-to-tray(value); }
+                    }
+                }
+            }
+            SettingCard {
+                title: I18n.t("文件与历史", "Files and history");
+                RowLabel { text: I18n.t("结果目录", "Results folder"); }
+                HorizontalLayout {
+                    spacing: 8px; min-height: Metrics.row-h;
+                    cross-axis-alignment: center;
+                    SettingInput {
+                        placeholder-text: I18n.t("输入绝对路径", "Enter an absolute path");
+                        horizontal-stretch: 1;
+                        text <=> root.results-draft;
+                        field-label: I18n.t("结果目录", "Results folder");
+                        accepted(text) => { root.save-directory(text); }
+                    }
+                    ActionButton {
+                        large: true; label: I18n.t("应用", "Apply");
+                        enabled: root.results-draft != root.settings.results-directory;
+                        activated => { root.save-directory(root.results-draft); }
+                    }
+                    ActionButton { large: true; label: I18n.t("打开目录", "Open folder"); activated => { root.open-directory(); } }
+                }
+                Divider {}
+                SettingRow {
+                    label: I18n.t("历史保留期", "History retention");
+                    details: I18n.t("关闭后暂停记录，已保存的条目会保留。", "Off stops recording and keeps existing entries.");
+                    picker := SettingPicker {
+                        width: 156px;
+                        field-label: I18n.t("历史保留期", "History retention");
+                        model: I18n.retention;
+                        current-index: root.settings.retention;
+                        selected => { root.retention(self.current-index); }
+                    }
+                }
+            }
+            SettingCard {
+                title: I18n.t("运行状态", "Runtime");
+                SettingRow {
+                    label: I18n.t("运行状态", "Runtime");
+                    details: root.architecture + "  ·  " + (root.isolated ? I18n.t("隔离模式", "Isolated") : I18n.t("标准模式", "Standard"))
+                        + "  ·  RSS " + (root.rss == "" ? I18n.t("不可用", "Unavailable") : root.rss);
+                    ActionButton {
+                        label: I18n.t("立即卸载", "Unload now");
+                        enabled: root.model-loaded;
+                        activated => { root.unload(); }
+                    }
+                }
+                RowLabel { text: I18n.t("数据目录", "Data folder"); }
+                Rectangle { height: 4px; }
+                SettingInput {
+                    text: root.data-root;
+                    read-only: true;
+                    field-label: I18n.t("数据目录", "Data directory");
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,91 @@
+# BabelSnap
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](https://github.com/moonbrigt/BabelSnap/releases)
+[![Latest Release](https://img.shields.io/github/v/release/moonbrigt/BabelSnap)](https://github.com/moonbrigt/BabelSnap/releases/latest)
+
+BabelSnap 是一个纯原生 **Rust + Slint** Windows 桌面翻译与截图工作台（零 WebView、零内置 HTTP 服务器），主打轻快常驻（~30–45 MB）、毫秒级唤出与隐私友好的本地/云端混合翻译体验。
+
+---
+
+## 快速开始
+
+1. 前往 [**GitHub Releases**](https://github.com/moonbrigt/BabelSnap/releases/latest) 下载最新的 Windows 便携版压缩包（例如 `BabelSnap-v0.1.0-windows-x64.zip`）。
+2. 解压到任意目录，双击 **`BabelSnap.exe`** 即可使用（压缩包已附带 `onnxruntime.dll`，无需配置环境变量）。
+3. 内置免费免密引擎开箱即用；如需高精度离线 OCR，在 **「模型池 → OCR 服务」** 中一键下载 RapidOCR 模型即可。
+
+---
+
+## 界面预览
+
+### 智能窗体框选与细线截图工具栏
+悬停自动识别窗口边界、单击锁定或自由拉框，支持 7 类标注、无损自动长截图、独立置顶钉图、原位译图与提取文字。
+
+![智能窗体截图与细线工具栏](assets/screenshots/capture-smart.png)
+
+### 逐行对照与全文编辑同步 OCR
+左图识别框与右侧文本行双向联动高亮，支持原地单行复制与全文编辑实时同步。
+
+![OCR 逐行对照与原地复制反馈](assets/screenshots/ocr-review.png)
+
+### 模块化实验室工作台
+按需开关功能模块，关闭后同步回收系统热键与底层钩子。
+
+![模块化实验室工作台](assets/screenshots/labs.png)
+
+---
+
+## 核心特性
+
+- **翻译截图**：智能悬停窗口识别、浅色放大镜取色、7 类标注、无损自动滚轮长截图、置顶钉图、图片原位译图、OCR 逐行对照/全文编辑；OCR 与本地翻译模型均点击按需加载。
+- **输入输出翻译**：双栏文字翻译、图片原位译图、Office（`docx` / `pptx` / `xlsx`）与 PDF 文档翻译及结果导出。
+- **划词翻译**：支持修饰键、快捷键、悬浮按钮、双击复制、自动触发与应用黑名单。
+- **共享模型池**：统一管理 20+ 翻译引擎（大陆免密直连、云端 API、Ollama / LM Studio、本地 `llama-server` GGUF）及多档离线 RapidOCR（`PP-OCRv6` / `PP-OCRv6 medium` / `PP-OCRv5 server`）、Windows 系统原生 OCR 与云端坐标 OCR；所有凭据由 Windows DPAPI 加密存储。
+- **轻量资源策略**：`llama-server` 默认空闲 60s 自动卸载，RapidOCR 默认空闲 120s 自动卸载，并支持手动一键释放。
+
+---
+
+## 从源码构建（Windows）
+
+环境要求：Windows 10/11 x64、Rust stable 工具链。
+
+```powershell
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo build --release --locked -p bs-app
+```
+
+隔离模式运行（不写入用户正式配置目录）：
+
+```powershell
+cargo run --release -p bs-app -- --isolated --data-root .tmp/dev-data
+```
+
+---
+
+## 仓库结构
+
+| 路径 | 职责 |
+|---|---|
+| `crates/bs-core` | 纯领域模型、`ProviderRegistry` 单一事实源、分片/拼接/标注几何算法（零 UI/OS/网络依赖） |
+| `crates/bs-storage` | 隔离路径解析、配置持久化与损坏恢复守卫、SQLite FTS5 历史库、系统密钥库封装 |
+| `crates/bs-providers` | 翻译适配器、云端坐标 OCR、本地服务发现与 `llama-server` 生命周期管理 |
+| `crates/bs-ocr` | 本地 RapidOCR 生命周期（按需加载与空闲卸载）及系统原生 OCR 路由 |
+| `crates/bs-docs` | 图片原位译图渲染、Office OpenXML 提取回填与 PDF 桥接 |
+| `crates/bs-capture` | 截图会话状态机、长图拼接编排、标注命令栈与工具栏渲染 |
+| `crates/bs-platform` | 平台能力 Trait 与 Windows 主实现 |
+| `crates/bs-app` | Windows 桌面主入口与 `ui/*.slint` 声明式原生界面 |
+
+---
+
+## 开源协议与致谢
+
+- 本项目采用 [**MIT License**](LICENSE) 开源。
+- 界面基于 [Slint](https://slint.dev/) 构建，依据 Slint Royalty-free Desktop License 2.0 展示官方归属标识：
+
+  <a href="https://slint.dev">
+    <img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" alt="Made with Slint" width="160" />
+  </a>
+
+- 便携发行包内附带的 `onnxruntime.dll` 来自 [Microsoft ONNX Runtime](https://github.com/microsoft/onnxruntime)（MIT License）。

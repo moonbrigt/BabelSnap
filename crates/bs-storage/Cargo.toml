@@ -1,0 +1,19 @@
+[package]
+name = "bs-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bs-core.workspace = true
+bs-platform.workspace = true
+thiserror.workspace = true
+directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite = { version = "0.38.0", features = ["bundled"] }
+tempfile = "3.27.0"
+uuid = { version = "1.29.3", features = ["v4"] }
+zeroize = "1.8.2"
+percent-encoding = "2.3.2"
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }

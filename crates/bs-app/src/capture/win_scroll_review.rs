@@ -1,0 +1,670 @@
+use super::*;
+use bs_capture::{CaptureRenderer, overlay_ui::Pixmap};
+use bs_core::{AnnotationDocument, AnnotationItem, AnnotationKind, AnnotationStyle, RgbaColor};
+use std::{fs, path::Path};
+
+#[test]
+fn manual_idle_and_automatic_bottom_keep_the_session_open() {
+    let idle = Sample::Frame(ScrollMatchOutcome::Stationary);
+    let mut mode = Mode::Manual;
+    for _ in 0..20 {
+        mode.accepted(idle, true);
+    }
+    assert_eq!(mode, Mode::Manual);
+    mode.toggle();
+    assert!(mode.automatic());
+    mode.accepted(Sample::Frame(ScrollMatchOutcome::NoOverlap), true);
+    assert!(mode.automatic());
+    mode.accepted(idle, true);
+    let mut cycle = WheelCycle::new();
+    let start = Instant::now();
+    for attempt in 0..4 {
+        assert!(
+            cycle
+                .dispatch(start + WHEEL_INTERVAL * attempt, 400, 400, false)
+                .is_some()
+        );
+        for _ in 0..8 {
+            cycle.observe(Sample::Unchanged);
+            cycle.observe(idle);
+        }
+    }
+    assert!(
+        cycle
+            .dispatch(start + WHEEL_INTERVAL * 4, 400, 400, false)
+            .is_none()
+    );
+    assert_eq!(cycle.quiet, 4);
+    mode = Mode::Bottom;
+    mode.accepted(idle, true);
+    assert_eq!(mode, Mode::Bottom);
+    mode.accepted(
+        Sample::Frame(ScrollMatchOutcome::Matched {
+            seam_in_prev: 100,
+            seam_in_next: 30,
+            shift_px: 70,
+            score: 1.,
+        }),
+        true,
+    );
+    assert_eq!(mode, Mode::Manual);
+    mode.toggle();
+    mode.toggle();
+    assert_eq!(mode, Mode::Paused);
+    mode.accepted(Sample::Frame(ScrollMatchOutcome::NoOverlap), true);
+    assert_eq!(mode, Mode::NoOverlap);
+    mode.accepted(Sample::Limit, false);
+    mode.toggle();
+    assert_eq!(mode, Mode::Limit);
+}
+
+fn canvas(width: u32, height: u32, color: [u8; 4]) -> CapturedFrame {
+    CapturedFrame {
+        width,
+        height,
+        rgba: color.repeat((width * height) as usize),
+    }
+}
+
+fn block(frame: &mut CapturedFrame, r: IntRect, color: [u8; 4]) {
+    let stride = frame.width as usize * 4;
+    for y in r.y as usize..r.bottom() as usize {
+        let x = y * stride + r.x as usize * 4;
+        for pixel in frame.rgba[x..x + r.width as usize * 4]
+            .as_chunks_mut::<4>()
+            .0
+        {
+            *pixel = color;
+        }
+    }
+}
+
+fn text(doc: &mut AnnotationDocument, x: i32, y: i32, size: f32, text: &str, rgb: [u8; 3]) {
+    let [r, g, b] = rgb;
+    doc.push_gesture(AnnotationItem {
+        id: doc.items().len() as u64 + 1,
+        kind: AnnotationKind::Text {
+            origin: IntPoint::new(x, y),
+            text: text.into(),
+            font_size: size,
+        },
+        style: AnnotationStyle {
+            color: RgbaColor { r, g, b, a: 255 },
+            ..Default::default()
+        },
+    });
+}
+
+fn page() -> CapturedFrame {
+    let mut page = canvas(820, 2456, [246, 248, 247, 255]);
+    let mut doc = AnnotationDocument::default();
+    block(
+        &mut page,
+        IntRect::new(0, 0, 820, 174),
+        [231, 241, 236, 255],
+    );
+    text(&mut doc, 44, 28, 17., "WEEKEND FIELD GUIDE", [38, 99, 76]);
+    text(
+        &mut doc,
+        44,
+        55,
+        43.,
+        "A walk along the coast",
+        [26, 48, 41],
+    );
+    text(
+        &mut doc,
+        45,
+        116,
+        19.,
+        "Four stops from the harbour to the headland",
+        [71, 93, 84],
+    );
+    let sections = [
+        (
+            "Harbour steps",
+            "Start at the old harbour and follow the stone steps.",
+            [189, 216, 211, 255],
+        ),
+        (
+            "Salt marsh",
+            "Turn inland where the path crosses the tidal channel.",
+            [216, 226, 186, 255],
+        ),
+        (
+            "Lighthouse point",
+            "Take the western fork to reach the lighthouse.",
+            [222, 201, 170, 255],
+        ),
+        (
+            "Cliff gardens",
+            "Return through the gardens and the upper promenade.",
+            [204, 209, 229, 255],
+        ),
+    ];
+    for (i, (title, description, accent)) in sections.into_iter().enumerate() {
+        let y = 192 + i as i32 * 551;
+        block(
+            &mut page,
+            IntRect::new(28, y, 764, 515),
+            [255, 255, 255, 255],
+        );
+        block(&mut page, IntRect::new(28, y, 764, 5), accent);
+        text(
+            &mut doc,
+            54,
+            y + 28,
+            17.,
+            &format!("STOP {:02}", i + 1),
+            [38, 99, 76],
+        );
+        text(&mut doc, 54, y + 59, 32., title, [26, 48, 41]);
+        text(&mut doc, 54, y + 115, 19., description, [54, 68, 63]);
+        let details = [
+            (
+                "Surface",
+                "Gravel and flat stones",
+                "Stay on the marked route",
+            ),
+            (
+                "Distance",
+                "About 1.2 km to the next stop",
+                "Allow 25 minutes",
+            ),
+            (
+                "Shelter",
+                "Limited cover along the coast",
+                "Bring a windproof layer",
+            ),
+            (
+                "Tide",
+                "Higher water covers the low path",
+                "Follow the upper trail",
+            ),
+            (
+                "Access",
+                "Steeper grades near the headland",
+                "Steps at the harbour",
+            ),
+            ("Water", "Refill at the harbour entrance", "Carry a bottle"),
+            (
+                "Lookout",
+                "Clear views across the bay",
+                "Keep back from the edge",
+            ),
+            (
+                "Return",
+                "Waymarks point inland at the fork",
+                "Follow the green markers",
+            ),
+        ];
+        let mut top = y + 155;
+        for (row, (key, value, note)) in details.into_iter().enumerate() {
+            let height = 34 + (i * 13 + row * 11 + row * row * 3) % 12;
+            let light = 228 + ((i * 17 + row * 7 + row * row) % 23) as u8;
+            block(
+                &mut page,
+                IntRect::new(54, top, 710, height as i32 - 3),
+                [light - 9, light, light - 3, 255],
+            );
+            text(&mut doc, 66, top + 8, 15., key, [31, 83, 64]);
+            text(&mut doc, 194, top + 8, 15., value, [43, 57, 51]);
+            text(&mut doc, 528, top + 8, 14., note, [61, 75, 69]);
+            top += height as i32;
+        }
+    }
+    CaptureRenderer::render_rgba(page.width, page.height, &mut page.rgba, &doc).unwrap();
+    page
+}
+
+fn viewport(page: &CapturedFrame, y: u32, height: u32) -> FrameView<'_> {
+    let stride = page.width as usize * 4;
+    FrameView::rgba(
+        page.width,
+        height,
+        &page.rgba[y as usize * stride..(y + height) as usize * stride],
+    )
+}
+
+fn alpha_composite(frame: &mut CapturedFrame, at: IntRect, layer: &Pixmap) {
+    let stride = frame.width as usize * 4;
+    for (y, row) in layer.data().chunks_exact(at.width as usize * 4).enumerate() {
+        let start = (at.y as usize + y) * stride + at.x as usize * 4;
+        let target = &mut frame.rgba[start..start + row.len()];
+        for (dst, src) in target
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(row.as_chunks::<4>().0)
+        {
+            let inverse = 255 - u16::from(src[3]);
+            for c in 0..3 {
+                dst[c] = (u16::from(src[c]) + (u16::from(dst[c]) * inverse + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+fn affinity(window: &NativeWindow, expected: u32) {
+    let mut mode = 0;
+    assert_ne!(unsafe { GetWindowDisplayAffinity(window.0, &mut mode) }, 0);
+    assert_eq!(mode, expected);
+}
+
+fn window_bounds(window: &NativeWindow) -> IntRect {
+    let mut bounds = windows_sys::Win32::Foundation::RECT::default();
+    assert_ne!(unsafe { GetWindowRect(window.0, &mut bounds) }, 0);
+    IntRect::new(
+        bounds.left,
+        bounds.top,
+        bounds.right - bounds.left,
+        bounds.bottom - bounds.top,
+    )
+}
+
+#[test]
+fn live_masks_stay_outside_and_only_overlapping_cards_are_excluded() {
+    let screen = IntRect::new(-20000, -20000, 1000, 700);
+    let center = IntRect::new(screen.x + 250, screen.y + 140, 500, 320);
+    for region in [center, IntRect::new(screen.x, screen.y, 500, 320), screen] {
+        let mut layers = Layers::new(screen, screen, region, 1.).unwrap();
+        let frame = canvas(region.width as _, region.height as _, [170, 180, 190, 255]);
+        let stitched = ScrollSession::new(view(&frame), MAX_SCROLL_HEIGHT, false).unwrap();
+        layers.render(Mode::Manual, None, Some(&stitched)).unwrap();
+        for mask in &layers.masks {
+            affinity(&mask.window, WDA_NONE);
+            assert!(window_bounds(&mask.window).intersect(region).is_none());
+        }
+        for card in [&layers.hint, &layers.preview, &layers.bar] {
+            assert_ne!(unsafe { IsWindowVisible(card.window.0) }, 0);
+            let overlap = window_bounds(&card.window).intersect(region).is_some();
+            if region == center {
+                assert!(!overlap);
+            }
+            if region == screen {
+                assert!(overlap);
+            }
+            affinity(
+                &card.window,
+                if overlap {
+                    WDA_EXCLUDEFROMCAPTURE
+                } else {
+                    WDA_NONE
+                },
+            );
+        }
+        // The same card can move as the preview or hint changes size.
+        let outside = IntRect::new(screen.right() + 1, screen.y, 32, 24);
+        let inside = IntRect::new(region.x, region.y, 32, 24);
+        for bounds in [inside, outside] {
+            layers
+                .preview
+                .update(bounds, &[255; 32 * 24 * 4], 4)
+                .unwrap();
+            layers.preview.place_on_top(region).unwrap();
+            affinity(
+                &layers.preview.window,
+                if bounds == inside {
+                    WDA_EXCLUDEFROMCAPTURE
+                } else {
+                    WDA_NONE
+                },
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "briefly displays a test-owned backdrop on the interactive Windows desktop"]
+fn overlapping_controls_leave_the_sampled_desktop_pixels_unchanged() {
+    bs_platform::enable_per_monitor_dpi_awareness();
+    let screen = IntRect::new(140, 140, 800, 480);
+    let frame = canvas(800, 480, [171, 204, 186, 255]);
+    let session = ScrollSession::new(view(&frame), MAX_SCROLL_HEIGHT, false).unwrap();
+    let backdrop = CardWindow::new(screen, false).unwrap();
+    backdrop.update(screen, &frame.rgba, 0).unwrap();
+    backdrop.place_on_top(IntRect::default()).unwrap();
+    backdrop.refresh();
+    let settle = || {
+        std::thread::sleep(Duration::from_millis(350));
+        unsafe {
+            DwmFlush();
+        }
+    };
+    settle();
+    let interior = IntRect::new(
+        screen.x + 8,
+        screen.y + 8,
+        screen.width - 16,
+        screen.height - 16,
+    );
+    let clean = capture(interior).unwrap();
+    assert!(
+        clean
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [171, 204, 186, 255])
+    );
+    let centered = IntRect::new(screen.x + 200, screen.y + 90, 400, 250);
+    for region in [centered, screen] {
+        let mut layers = Layers::new(screen, screen, region, 1.).unwrap();
+        layers.show_masks().unwrap();
+        layers.render(Mode::Manual, None, Some(&session)).unwrap();
+        settle();
+        for card in [&layers.bar, &layers.hint, &layers.preview] {
+            affinity(
+                &card.window,
+                if region == screen {
+                    WDA_EXCLUDEFROMCAPTURE
+                } else {
+                    WDA_NONE
+                },
+            );
+            assert_ne!(unsafe { IsWindowVisible(card.window.0) }, 0);
+        }
+        let sample = if region == screen { interior } else { region };
+        let actual = capture(sample).unwrap();
+        assert!(
+            actual
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [171, 204, 186, 255]),
+            "helper or shadow pixels entered the capture region {region:?}"
+        );
+    }
+}
+
+// Interactive driver supplies a private scrollable page at these coordinates.
+#[test]
+fn interactive_scroll_session() {
+    let Ok(action) = std::env::var("BABELSNAP_REVIEW_SCROLL_INPUT") else {
+        return;
+    };
+    bs_platform::enable_per_monitor_dpi_awareness();
+    let region = IntRect::new(320, 260, 640, 320);
+    let result = run(IntRect::new(100, 100, 1280, 750), region).unwrap();
+    match (action.as_str(), result) {
+        ("complete", Outcome::Complete(s)) => assert_eq!((s.width(), s.total_height()), (640, 800)),
+        ("cancel", Outcome::Cancelled) => {}
+        _ => panic!("unexpected scroll review outcome"),
+    }
+}
+
+#[test]
+fn export_scroll_review_pngs() {
+    let export = std::env::var("BABELSNAP_EXPORT_SCROLL_PNG");
+    if !matches!(export.as_deref(), Ok("1" | "044")) {
+        return;
+    }
+    bs_platform::enable_per_monitor_dpi_awareness();
+    let screen = IntRect::new(0, 0, 1340, 860);
+    let region = IntRect::new(252, 204, 820, 476);
+    let page = page();
+    let view_height = region.height as u32;
+    let mut stitched =
+        ScrollSession::new(viewport(&page, 0, view_height), MAX_SCROLL_HEIGHT, false).unwrap();
+    let task_044 = export.as_deref() == Ok("044");
+    let scale = if task_044 {
+        monitor_scale(POINT {
+            x: region.x,
+            y: region.y,
+        })
+    } else {
+        1.
+    };
+    let mut layers = Layers::new(screen, screen, region, scale).unwrap();
+    for window in layers.masks.iter().map(|p| &p.window).chain([
+        &layers.bar.window,
+        &layers.hint.window,
+        &layers.preview.window,
+    ]) {
+        affinity(window, WDA_NONE);
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(if task_044 {
+        "../../.tmp/review-044"
+    } else {
+        "../../.tmp/review-scroll"
+    });
+    fs::create_dir_all(&dir).unwrap();
+    let mut previous = 0;
+    for (file, end, final_mode) in [
+        ("01-scroll-live-preview-and-bar.png", 540, Mode::Manual),
+        (
+            "02-scroll-bottom-reached.png",
+            page.height - view_height,
+            Mode::Bottom,
+        ),
+    ] {
+        while previous < end {
+            previous = (previous + 120).min(end);
+            let result = stitched
+                .append_frame(viewport(&page, previous, view_height))
+                .unwrap();
+            assert!(
+                matches!(result, ScrollMatchOutcome::Matched { .. }),
+                "row {previous}: {result:?}"
+            );
+        }
+        assert_eq!(stitched.total_height(), end + view_height);
+        let mode = final_mode;
+        let mut desktop = canvas(screen.width as _, screen.height as _, [206, 222, 217, 255]);
+        block(
+            &mut desktop,
+            IntRect::new(210, 66, 920, 759),
+            [248, 250, 249, 255],
+        );
+        block(
+            &mut desktop,
+            IntRect::new(210, 66, 920, 82),
+            [233, 240, 238, 255],
+        );
+        let mut chrome = AnnotationDocument::default();
+        text(
+            &mut chrome,
+            242,
+            89,
+            22.,
+            "Coastal walks / Field guide",
+            [29, 58, 48],
+        );
+        CaptureRenderer::render_rgba(desktop.width, desktop.height, &mut desktop.rgba, &chrome)
+            .unwrap();
+        let mut clean = desktop.clone();
+        for panel in &layers.masks {
+            let mut area = rect(panel.area);
+            unsafe {
+                GetWindowRect(panel.window.0, &mut area);
+            }
+            let r = IntRect::new(
+                area.left,
+                area.top,
+                area.right - area.left,
+                area.bottom - area.top,
+            )
+            .clamp_to(screen);
+            let pm = Pixmap::new(r.width as _, r.height as _).unwrap();
+            if panel.color == 0 {
+                let mut pm = pm;
+                for pixel in pm.data_mut().as_chunks_mut::<4>().0 {
+                    pixel[3] = 128;
+                }
+                alpha_composite(&mut desktop, r, &pm);
+            } else {
+                block(&mut desktop, r, bs_capture::overlay_ui::palette::ACCENT);
+            }
+        }
+        let stride = desktop.width as usize * 4;
+        let row_bytes = region.width as usize * 4;
+        let start = previous as usize * row_bytes;
+        for (y, row) in page.rgba[start..]
+            .chunks_exact(row_bytes)
+            .take(view_height as usize)
+            .enumerate()
+        {
+            let xy = (region.y as usize + y) * stride + region.x as usize * 4;
+            desktop.rgba[xy..xy + row_bytes].copy_from_slice(row);
+            clean.rgba[xy..xy + row_bytes].copy_from_slice(row);
+        }
+        let bar = layers
+            .layout
+            .render(&mut layers.painter, mode.automatic(), None)
+            .unwrap();
+        let hint = scroll_hint(
+            &mut layers.painter,
+            region,
+            screen,
+            layers.layout.bounds,
+            layers.scale,
+            mode.hint(),
+        )
+        .unwrap();
+        let preview = scroll_preview(
+            &mut layers.painter,
+            &stitched,
+            region,
+            screen,
+            layers.layout.bounds,
+            Some(hint.0),
+            layers.scale,
+        )
+        .unwrap();
+        // Provide our own opaque background. The review never needs user content.
+        let backdrop = task_044.then(|| {
+            let card = CardWindow::new(screen, false).unwrap();
+            assert_ne!(
+                unsafe { SetWindowDisplayAffinity(card.window.0, WDA_NONE) },
+                0
+            );
+            card.update(screen, &clean.rgba, 0).unwrap();
+            card.place_on_top(IntRect::default()).unwrap();
+            card.refresh();
+            unsafe { DwmFlush() };
+            card
+        });
+        layers.show_masks().unwrap();
+        layers.render(mode, None, Some(&stitched)).unwrap();
+        for (card, at, mut pixels) in [
+            (&layers.preview, preview.0, preview.1),
+            (&layers.hint, hint.0, hint.1),
+            (&layers.bar, layers.layout.bounds, bar),
+        ] {
+            unsafe {
+                let hwnd = card.window.0;
+                assert_ne!(IsWindowVisible(hwnd), 0);
+                let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                let expected = if hwnd == layers.bar.window.0 {
+                    WS_EX_LAYERED
+                } else {
+                    WS_EX_LAYERED | WS_EX_TRANSPARENT
+                };
+                assert_eq!(style & (WS_EX_LAYERED | WS_EX_TRANSPARENT), expected);
+                if hwnd != layers.bar.window.0 {
+                    let region = CreateRectRgn(0, 0, 0, 0);
+                    assert!(GetWindowRgn(hwnd, region) > 0);
+                    // Hint and preview use HWND regions; the toolbar already has raster alpha.
+                    for (i, p) in pixels
+                        .data_mut()
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        if PtInRegion(region, i as i32 % at.width, i as i32 / at.width) == 0 {
+                            *p = [0; 4];
+                        }
+                    }
+                    DeleteObject(region);
+                }
+            }
+            alpha_composite(&mut desktop, at, &pixels);
+        }
+        if let Some(backdrop) = backdrop {
+            // Only the selected rectangle feeds the stitcher. Everything outside
+            // it, including the masks and controls, is visible to other tools.
+            unsafe { DwmFlush() };
+            let captured = capture(region).unwrap();
+            for (y, row) in captured
+                .rgba
+                .chunks_exact(region.width as usize * 4)
+                .enumerate()
+            {
+                let start =
+                    ((y + region.y as usize) * clean.width as usize + region.x as usize) * 4;
+                assert_eq!(row, &clean.rgba[start..start + row.len()]);
+            }
+            // Let DWM complete its visibility transitions before sampling.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            unsafe { DwmFlush() };
+            let actual = capture(screen).unwrap();
+            let rgb = |x: i32, y: i32| {
+                let i = (y as usize * actual.width as usize + x as usize) * 4;
+                &actual.rgba[i..i + 3]
+            };
+            assert_eq!(rgb(region.x - 1, region.y + 30), &[37, 99, 235]);
+            assert!(rgb(30, 30).iter().all(|&c| c < 130));
+
+            for card in [&layers.preview, &layers.hint, &layers.bar] {
+                let mut bounds = windows_sys::Win32::Foundation::RECT::default();
+                assert_ne!(unsafe { GetWindowRect(card.window.0, &mut bounds) }, 0);
+                let mut matching = 0;
+                let mut count = 0;
+                for y in bounds.top + 4..bounds.bottom - 4 {
+                    for x in bounds.left + 4..bounds.right - 4 {
+                        let i = (y as usize * clean.width as usize + x as usize) * 4;
+                        matching += usize::from(actual.rgba[i..i + 3] == desktop.rgba[i..i + 3]);
+                        count += 1;
+                    }
+                }
+                assert!(
+                    matching * 100 >= count * 97,
+                    "card pixels: {matching}/{count}"
+                );
+            }
+            desktop = actual;
+            drop(backdrop);
+        }
+        layers.hide();
+        crate::capture::image::encode(
+            fs::File::create(dir.join(if task_044 {
+                "04-scroll-visible-bar.png"
+            } else {
+                file
+            }))
+            .unwrap(),
+            &desktop,
+        )
+        .unwrap();
+        if task_044 {
+            break;
+        }
+    }
+}
+
+#[test]
+fn chat_scroll_desktop_review() {
+    let Ok(output) = std::env::var("BABELSNAP_REVIEW_CHAT_OUTPUT") else {
+        return;
+    };
+    bs_platform::enable_per_monitor_dpi_awareness();
+    let rect: Vec<i32> = std::env::var("BABELSNAP_REVIEW_CHAT_RECT")
+        .unwrap()
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
+    let desktop = PlatformBundle.virtual_desktop_bounds().unwrap();
+    let region = IntRect::new(rect[0], rect[1], rect[2], rect[3]);
+    let Outcome::Complete(session) = run_session(desktop, region, true).unwrap() else {
+        panic!("capture did not finish")
+    };
+    let f = materialize(&session);
+    crate::capture::image::encode(fs::File::create(&output).unwrap(), &f).unwrap();
+    fs::write(
+        format!("{output}.log"),
+        format!("{:#?}", session.debug_entries()),
+    )
+    .unwrap();
+}

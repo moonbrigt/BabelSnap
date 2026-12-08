@@ -1,0 +1,54 @@
+import { ScrollView } from "std-widgets.slint";
+import { ActiveBindingInfo, PoolKind } from "../types.slint";
+import { I18n, Palette, Metrics, SettingCard, SettingRow, PageHeader, Hint, ActionButton, Divider, ToggleSwitch } from "../theme.slint";
+import { ModuleBindingView } from "module_binding.slint";
+
+import { HotkeyRecorder } from "hotkey_recorder.slint";
+
+export component CaptureSettingsView inherits VerticalLayout {
+    in property <ActiveBindingInfo> binding;
+    in property <string> hotkey;
+    in property <bool> registered;
+    in property <string> warning;
+    in property <bool> warning-in-toast;
+    in property <bool> hide-main;
+    in-out property <bool> recording;
+    callback record(string); callback hide(bool);
+    callback capture-now(); callback pool(PoolKind); callback target(int);
+    spacing: Metrics.group-gap;
+    PageHeader {
+        title: I18n.t("翻译截图", "Capture & translate");
+        ActionButton {
+            label: I18n.t("开始截图", "Start capture");
+            primary: true;
+            large: true;
+            activated => { root.capture-now(); }
+        }
+    }
+    ScrollView {
+        VerticalLayout {
+            spacing: Metrics.group-gap;
+            alignment: start;
+            SettingCard {
+                title: I18n.t("快捷键与行为", "Shortcut and behavior");
+                SettingRow {
+                    label: I18n.t("全局快捷键", "Global shortcut");
+                    details: root.recording ? I18n.t("Esc 取消 · Backspace 清除", "Esc to cancel · Backspace to clear")
+                        : root.warning-in-toast ? "" : root.warning;
+                    HotkeyRecorder {
+                        shortcut: root.hotkey;
+                        active-dot: root.registered;
+                        recording <=> root.recording;
+                        recorded(key) => { root.record(key); }
+                    }
+                }
+                Divider {}
+                SettingRow {
+                    label: I18n.t("截图时自动隐藏主窗口", "Hide main window during capture");
+                    ToggleSwitch { label: I18n.t("截图时自动隐藏主窗口", "Hide main window during capture"); checked: root.hide-main; toggled(v) => { root.hide(v); } }
+                }
+            }
+            ModuleBindingView { capture: true; binding: root.binding; pool(k) => { root.pool(k); } target(i) => { root.target(i); } }
+        }
+    }
+}

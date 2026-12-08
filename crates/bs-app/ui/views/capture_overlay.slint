@@ -1,0 +1,76 @@
+import { ActionButton, ChoiceButton, Palette, Metrics } from "../theme.slint";
+import { LineEdit, ComboBox, ScrollView } from "std-widgets.slint";
+export component CaptureOverlay inherits Window {
+    title: root.pinned ? "编辑钉图 · BabelSnap" : "截图 · BabelSnap";
+    background: Palette.canvas;
+    preferred-width: 900px; preferred-height: 620px;
+    in property <image> desktop;
+    in property <image> marked;
+    in property <float> aspect: 1;
+    in property <bool> pinned;
+    in property <float> sx; in property <float> sy;
+    in property <float> sw; in property <float> sh;
+    in property <[string]> tools;
+    in property <[string]> glyphs;
+    in-out property <int> tool: -1;
+    in-out property <int> color-index;
+    in-out property <int> stroke-index;
+    in-out property <string> content;
+    in-out property <string> emoji;
+    in property <bool> can-undo;
+    in property <string> error;
+    callback pointer(int,float,float);
+    callback undo();
+    callback finish(int);
+    VerticalLayout {
+        stage := Rectangle {
+            background: Palette.shell; vertical-stretch: 1;
+            surface := Rectangle {
+                width: min(parent.width, parent.height * root.aspect);
+                height: self.width / root.aspect;
+                x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                clip:true;
+                Image { width: parent.width; height: parent.height; source: root.desktop; image-fit: fill; }
+                if root.sw > 0 && root.sh > 0: Rectangle {
+                    x: root.sx * surface.width; y: root.sy * surface.height;
+                    width: root.sw * surface.width; height: root.sh * surface.height;
+                    clip: true;
+                    Image { width: parent.width; height: parent.height; source: root.marked; image-fit: fill; }
+                    Rectangle { border-width: 2px; border-color: Palette.accent; }
+                }
+                TouchArea {
+                    mouse-cursor: crosshair;
+                    pointer-event(e) => {
+                        if e.button == PointerEventButton.left && e.kind == PointerEventKind.down { root.pointer(0,self.mouse-x/self.width,self.mouse-y/self.height); }
+                        if e.button == PointerEventButton.left && e.kind == PointerEventKind.up { root.pointer(2,self.mouse-x/self.width,self.mouse-y/self.height); }
+                    }
+                    moved => { if self.pressed { root.pointer(1,self.mouse-x/self.width,self.mouse-y/self.height); } }
+                }
+            }
+        }
+        ScrollView {
+            height: 90px; vertical-stretch: 0;
+            VerticalLayout { padding: Metrics.r-sm; spacing: 4px;
+                HorizontalLayout { spacing: 3px; alignment: start;
+                    if !root.pinned: ChoiceButton { label: "选区"; selected: root.tool < 0; activated => { root.tool = -1; } }
+                    for label[i] in root.tools: ChoiceButton { label: label; selected: root.tool == i; enabled: root.sw > 0; activated => { root.tool = i; } }
+                    ActionButton { label: "撤销"; enabled: root.can-undo; activated => { root.undo(); } }
+                }
+                HorizontalLayout { spacing: 4px; alignment: start;
+                    if root.tool >= 0 && root.tool != 6: ComboBox { model: ["红色","绿色","蓝色","白色","黑色"]; current-index <=> root.color-index; accessible-label: "标注颜色"; }
+                    if root.tool >= 0 && root.tool < 5: ComboBox { model: ["2 px","4 px","8 px"]; current-index <=> root.stroke-index; accessible-label: "线宽"; }
+                    if root.tool == 5: LineEdit { width: 140px; text <=> root.content; placeholder-text: "标注文字"; }
+                    if root.tool == 6: ComboBox { model: root.glyphs; current-value <=> root.emoji; }
+                    if !root.pinned: HorizontalLayout { spacing: 4px;
+                        for label[i] in ["复制","保存 PNG","钉图","OCR","原位翻译"]: ActionButton {
+                            label: label; primary: i == 0; enabled: root.sw > 0 && root.sh > 0; activated => { root.finish(i); }
+                        }
+                    }
+                    if root.pinned: ActionButton { label: "应用"; primary: true; activated => { root.finish(0); } }
+                    ActionButton { label: "取消"; activated => { root.finish(-1); } }
+                }
+            }
+        }
+        if root.error != "": Text { text: root.error; color: Palette.ink; }
+    }
+}

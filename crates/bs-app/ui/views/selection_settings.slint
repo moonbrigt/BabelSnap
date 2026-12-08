@@ -1,0 +1,102 @@
+import { ScrollView } from "std-widgets.slint";
+import { ActiveBindingInfo, PoolKind } from "../types.slint";
+import { SettingPicker, SettingInput, I18n, Metrics, SettingCard, SettingRow, PageHeader, Hint, Divider, ActionButton, TabStrip, SegmentedTab, ToggleSwitch } from "../theme.slint";
+import { HotkeyRecorder } from "hotkey_recorder.slint";
+import { ModuleBindingView } from "module_binding.slint";
+
+export component SelectionSettingsView inherits VerticalLayout {
+    in property <ActiveBindingInfo> binding;
+    in property <int> mode; in property <int> modifier; in property <bool> paused;
+    in property <string> status; in property <string> hotkey;
+    in property <[string]> blacklist; in property <[string]> apps;
+    in-out property <bool> recording;
+    callback pause(bool); callback choose(int); callback hold(int); callback record(string);
+    callback add(string); callback remove(string); callback refresh(); callback pick(int);
+    callback pool(PoolKind); callback target(int);
+    spacing: Metrics.group-gap;
+    PageHeader { title: I18n.t("划词翻译", "Selection translation"); }
+    ScrollView {
+        VerticalLayout {
+            alignment: start;
+            spacing: Metrics.group-gap;
+            SettingCard {
+                title: I18n.t("触发方式与快捷键", "Trigger and shortcut");
+                HorizontalLayout {
+                    alignment: start;
+                    TabStrip {
+                        for mode[i] in [I18n.t("修饰键", "Modifier"), I18n.t("快捷键", "Shortcut"), I18n.t("悬浮按钮", "Hover button"), I18n.t("双击复制", "Copy twice"), I18n.t("自动翻译", "Automatic")]: SegmentedTab {
+                            label: mode;
+                            selected: root.mode == i;
+                            activated => { root.choose(i); }
+                        }
+                    }
+                }
+                if root.mode == 0: SettingRow {
+                    label: I18n.t("按住修饰键划选", "Hold modifier while selecting");
+                    TabStrip {
+                        for key[i] in ["Ctrl", "Alt", "Shift"]: SegmentedTab {
+                            label: key; selected: root.modifier == i; activated => { root.hold(i); }
+                        }
+                    }
+                }
+                if root.mode == 1: SettingRow {
+                    label: I18n.t("划选后按快捷键", "Shortcut after selection");
+                    details: root.recording ? I18n.t("按 Esc 取消录制", "Press Esc to cancel") : "";
+                    HotkeyRecorder { shortcut: root.hotkey; recording <=> root.recording; can-clear: false; recorded(k) => { root.record(k); } }
+                }
+                if root.mode >= 2: HorizontalLayout {
+                    padding-top: 8px; padding-bottom: 8px;
+                    Hint {
+                        text: root.mode == 2 ? I18n.t("划选文字后，点击悬浮按钮翻译。", "Select text and click the floating button to translate.")
+                            : root.mode == 3 ? I18n.t("划选文字后，连按两次 Ctrl+C 翻译。", "Select text and press Ctrl+C twice to translate.")
+                            : I18n.t("划选文字后自动显示译文。", "Show the translation automatically after selection.");
+                    }
+                }
+                Divider {}
+                SettingRow {
+                    label: I18n.t("暂停划词翻译", "Pause selection translation");
+                    details: root.status;
+                    ToggleSwitch {
+                        label: I18n.t("暂停划词翻译", "Pause selection translation");
+                        checked: root.paused; toggled(v) => { root.pause(v); }
+                    }
+                }
+            }
+            ModuleBindingView { binding: root.binding; pool(k) => { root.pool(k); } target(i) => { root.target(i); } }
+            SettingCard {
+                title: I18n.t("排除的应用", "Excluded apps");
+                for name in root.blacklist: SettingRow {
+                    label: name;
+                    ActionButton { label: I18n.t("移除", "Remove"); activated => { root.remove(name); } }
+                }
+                HorizontalLayout {
+                    spacing: 8px; min-height: Metrics.row-h;
+                    cross-axis-alignment: center;
+                    manual := SettingInput {
+                        placeholder-text: I18n.t("进程名或应用名称", "Process or app name");
+                        field-label: self.placeholder-text;
+                        accepted => { if self.text != "" { root.add(self.text); self.text = ""; } }
+                    }
+                    ActionButton {
+                        large: true; label: I18n.t("添加", "Add");
+                        enabled: manual.text != "";
+                        activated => { root.add(manual.text); manual.text = ""; }
+                    }
+                }
+                Divider {}
+                SettingRow {
+                    label: I18n.t("运行中的应用", "Running apps");
+                    SettingPicker {
+                        width: 180px;
+                        field-label: I18n.t("运行中的应用", "Running apps");
+                        model: root.apps.length == 0 ? [I18n.t("暂无可选应用", "No apps available")] : root.apps;
+                        current-index: 0;
+                        enabled: root.apps.length > 0;
+                        selected => { if self.current-index >= 0 { root.pick(self.current-index); } }
+                    }
+                    ActionButton { label: I18n.t("刷新", "Refresh"); activated => { root.refresh(); } }
+                }
+            }
+        }
+    }
+}

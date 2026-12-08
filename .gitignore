@@ -1,0 +1,33 @@
+# Rust
+/target/
+
+# Local runtime, models & scratch
+/.tmp/
+/models/
+/.codegraph/
+/.agents/
+/.specify/
+/skills-lock.json
+*.gguf
+*.onnx
+*.bin
+*.db
+*.db-shm
+*.db-wal
+
+# Secrets & local overrides
+.env
+.env.*
+*.local.json
+
+# Legacy .NET / Web build outputs (if left locally)
+bin/
+obj/
+web/node_modules/
+web/dist/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vs/
+.idea/

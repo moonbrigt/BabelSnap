@@ -1,0 +1,39 @@
+import { ActiveBindingInfo, PoolKind } from "../types.slint";
+import { SettingPicker, I18n, SettingCard, SettingRow, Badge, ActionButton, Divider } from "../theme.slint";
+
+export component ModuleBindingView inherits SettingCard {
+    in property <bool> capture;
+    in property <ActiveBindingInfo> binding;
+    callback pool(PoolKind);
+    callback target(int);
+    title: I18n.t("模型与语言", "Models and language");
+    SettingRow {
+        label: I18n.t("翻译模型", "Translation model");
+        Badge {
+            max-width: 200px;
+            label: root.binding.unconfirmed ? I18n.t("待确认", "Needs confirmation")
+                : root.binding.translation == "" ? I18n.t("未绑定", "Unassigned") : root.binding.translation;
+        }
+        ActionButton {
+            label: root.binding.unconfirmed ? I18n.t("重新确认", "Reconfirm") : I18n.t("更换模型", "Switch model");
+            activated => { root.pool(PoolKind.translation); }
+        }
+    }
+    if root.capture: Divider {}
+    if root.capture: SettingRow {
+        label: I18n.t("OCR 模型", "OCR model");
+        Badge { max-width: 200px; label: root.binding.ocr == "" ? I18n.t("未绑定", "Unassigned") : root.binding.ocr; }
+        ActionButton { label: I18n.t("更换 OCR", "Switch OCR"); activated => { root.pool(PoolKind.ocr); } }
+    }
+    Divider {}
+    SettingRow {
+        label: I18n.t("目标语言", "Target language");
+        SettingPicker {
+            width: 156px;
+            field-label: I18n.t("目标语言", "Target language");
+            model: I18n.target-languages;
+            current-index: root.binding.target-index;
+            selected => { root.target(self.current-index); }
+        }
+    }
+}

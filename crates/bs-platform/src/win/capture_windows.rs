@@ -1,0 +1,169 @@
+use bs_core::IntRect;
+use std::{
+    mem::size_of_val,
+    ptr::{null, null_mut},
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, RECT},
+    Graphics::{
+        Dwm::*,
+        Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
+    },
+    UI::WindowsAndMessaging::*,
+};
+
+struct Candidates {
+    desktop: IntRect,
+    regions: Vec<IntRect>,
+}
+
+impl Candidates {
+    fn append(&mut self, frame: RECT) {
+        let rect = IntRect::new(
+            frame.left,
+            frame.top,
+            frame.right - frame.left,
+            frame.bottom - frame.top,
+        );
+        if let Some(r) = rect.intersect(self.desktop)
+            && r.width >= 16
+            && r.height >= 16
+        {
+            self.regions.push(IntRect::new(
+                r.x - self.desktop.x,
+                r.y - self.desktop.y,
+                r.width,
+                r.height,
+            ));
+        }
+    }
+}
+
+fn visible_on_desktop(visible: bool, minimized: bool) -> bool {
+    visible && !minimized
+}
+
+fn eligible(style: u32, extended: u32, cloaked: u32) -> bool {
+    cloaked == 0
+        && style & WS_DISABLED == 0
+        && extended & (WS_EX_LAYERED | WS_EX_TRANSPARENT) != WS_EX_LAYERED | WS_EX_TRANSPARENT
+        && extended & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+}
+
+fn window_frame(hwnd: HWND) -> Option<RECT> {
+    // Only window-manager and compositor metadata. Never message the owning UI thread.
+    unsafe {
+        if !visible_on_desktop(IsWindowVisible(hwnd) != 0, IsIconic(hwnd) != 0) {
+            return None;
+        }
+        let mut cloak = 0u32;
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as _,
+            (&raw mut cloak).cast(),
+            size_of_val(&cloak) as _,
+        );
+        if !eligible(
+            GetWindowLongW(hwnd, GWL_STYLE) as _,
+            GetWindowLongW(hwnd, GWL_EXSTYLE) as _,
+            cloak,
+        ) {
+            return None;
+        }
+        let mut name = [0u16; 128];
+        let count = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as _) as usize;
+        if ["Progman", "WorkerW", "BabelSnap.Capture"]
+            .iter()
+            .any(|class| name[..count].iter().copied().eq(class.encode_utf16()))
+        {
+            return None;
+        }
+        let mut frame = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as _,
+            (&raw mut frame).cast(),
+            size_of_val(&frame) as _,
+        ) < 0
+            && GetWindowRect(hwnd, &mut frame) == 0
+        {
+            return None;
+        }
+        Some(frame)
+    }
+}
+
+/// Z-ordered visible window frames, then monitor fallbacks, in capture-local pixels.
+pub fn capture_window_candidates(desktop: IntRect) -> Vec<IntRect> {
+    unsafe extern "system" fn window(hwnd: HWND, data: LPARAM) -> i32 {
+        if let Some(frame) = window_frame(hwnd) {
+            unsafe { &mut *(data as *mut Candidates) }.append(frame);
+        }
+        1
+    }
+    unsafe extern "system" fn monitor(_: HMONITOR, _: HDC, rect: *mut RECT, data: LPARAM) -> i32 {
+        unsafe { (&mut *(data as *mut Candidates)).append(*rect) };
+        1
+    }
+    let mut snapshot = Candidates {
+        desktop,
+        regions: Vec::new(),
+    };
+    let data = (&raw mut snapshot) as LPARAM;
+    // Both enumerators call back synchronously while snapshot lives on this stack.
+    unsafe { EnumWindows(Some(window), data) };
+    let count = snapshot.regions.len();
+    unsafe { EnumDisplayMonitors(null_mut(), null(), Some(monitor), data) };
+    if snapshot.regions.len() == count {
+        snapshot
+            .regions
+            .push(IntRect::new(0, 0, desktop.width, desktop.height));
+    }
+    snapshot.regions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_hidden_cloaked_and_click_through_windows() {
+        assert!(eligible(0, WS_EX_LAYERED, 0));
+        assert!(!visible_on_desktop(false, false));
+        assert!(!visible_on_desktop(true, true));
+        assert!(!eligible(0, 0, 2));
+        assert!(!eligible(WS_DISABLED, 0, 0));
+        assert!(!eligible(0, WS_EX_LAYERED | WS_EX_TRANSPARENT, 0));
+    }
+
+    #[test]
+    fn clips_then_translates_frames_and_discards_slivers() {
+        let mut c = Candidates {
+            desktop: IntRect::new(-100, -20, 400, 200),
+            regions: vec![],
+        };
+        for right in [-90, 50] {
+            c.append(RECT {
+                left: -120,
+                top: -30,
+                right,
+                bottom: 80,
+            });
+        }
+        assert_eq!(c.regions, [IntRect::new(0, 0, 150, 100)]);
+    }
+
+    #[test]
+    fn snapshots_the_current_desktop() {
+        use crate::{PlatformBundle, ScreenCapturer};
+        let bounds = PlatformBundle.virtual_desktop_bounds().unwrap();
+        let start = std::time::Instant::now();
+        let frames = capture_window_candidates(bounds);
+        eprintln!(
+            "window snapshot: {:?} for {} candidates",
+            start.elapsed(),
+            frames.len()
+        );
+        assert!(!frames.is_empty());
+    }
+}

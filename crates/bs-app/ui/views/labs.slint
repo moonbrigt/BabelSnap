@@ -1,0 +1,102 @@
+import { ScrollView } from "std-widgets.slint";
+import { LabCardItem, LabCardPair, UiPage } from "../types.slint";
+import { PageIcon } from "../page_icon.slint";
+import { SettingInput, I18n, Palette, Card, Metrics, TabStrip, SegmentedTab, ToggleSwitch, PageHeader, SectionTitle, Hint } from "../theme.slint";
+
+component FeatureCard inherits Card {
+    in property <LabCardItem> item;
+    callback toggled(UiPage, bool);
+    private property <color> icon-ink: self.item.enabled ? Palette.ink : Palette.muted;
+    animate icon-ink { duration: 100ms; easing: ease-out; }
+    horizontal-stretch: 1;
+    border-color: hover.has-hover ? Palette.line-strong : Palette.line;
+    drop-shadow-color: hover.has-hover ? #10182814 : #1018280A;
+    animate border-color, drop-shadow-color { duration: 110ms; easing: ease-out; }
+    hover := TouchArea {}
+    preferred-width: 0px;
+    min-width: 0px;
+    HorizontalLayout {
+        padding: Metrics.card-inset;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: start;
+            Rectangle {
+                width: 34px;
+                height: 34px;
+                border-radius: 8px;
+                background: Palette.shell;
+                PageIcon {
+                    page: root.item.page;
+                    ink: root.icon-ink;
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: 8px;
+                SectionTitle {
+                    text: root.item.title;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ToggleSwitch {
+                        label: root.item.title;
+                        checked: root.item.enabled;
+                        toggled(value) => { root.toggled(root.item.page, value); }
+                    }
+                }
+            }
+            Hint { text: root.item.description; min-height: 30px; }
+        }
+    }
+}
+
+export component LabsView inherits VerticalLayout {
+    in property <[LabCardPair]> cards;
+    in-out property <string> search;
+    in-out property <int> category;
+    callback filter(string, int);
+    callback toggle(UiPage, bool);
+    spacing: Metrics.group-gap;
+
+    PageHeader {
+        title: I18n.t("实验室", "Labs");
+        SettingInput {
+            width: 225px;
+            text <=> root.search;
+            placeholder-text: I18n.t("搜索功能", "Search features");
+            field-label: self.placeholder-text;
+            edited(text) => { root.filter(text, root.category); }
+        }
+    }
+    Hint { text: I18n.t("启用所需功能，工作台侧栏会即时更新。", "Enable features to show them in the workspace sidebar."); }
+    HorizontalLayout {
+        alignment: start;
+        TabStrip {
+            for label[index] in [I18n.t("全部", "All"), I18n.t("翻译", "Translation"), I18n.t("历史记录", "History")]: SegmentedTab {
+                label: label;
+                selected: root.category == index;
+                activated => { root.category = index; root.filter(root.search, index); }
+            }
+        }
+    }
+    ScrollView {
+        vertical-stretch: 1;
+        VerticalLayout {
+            alignment: start;
+            spacing: 12px;
+            if root.cards.length == 0: Hint { text: I18n.t("没有匹配的功能。", "No matching features."); }
+            for pair in root.cards: HorizontalLayout {
+                spacing: 12px;
+                FeatureCard { item: pair.first; toggled(page, value) => { root.toggle(page, value); } }
+                if pair.has-second: FeatureCard { item: pair.second; toggled(page, value) => { root.toggle(page, value); } }
+                if !pair.has-second: Rectangle { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; }
+            }
+        }
+    }
+}

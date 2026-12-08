@@ -1,0 +1,277 @@
+import { ScrollView } from "std-widgets.slint";
+import { EditorMode, EditorState, EditValues, ModelGroup, ModelRowItem, PoolKind, PresetGroup, PresetItem, ProviderChoice } from "../types.slint";
+import { I18n, Palette, Metrics, TabStrip, SegmentedTab, Card, DownloadProgress, Badge, ChoiceButton, ActionButton, Divider, PageHeader, SectionTitle, Hint } from "../theme.slint";
+import { ModelEditor, DiscoveryEditor, ModelFileEditor } from "model_editor.slint";
+
+component ModelRow inherits Rectangle {
+    in property <ModelRowItem> item;
+    in property <bool> testing;
+    in property <bool> binding;
+    in property <bool> waiting;
+    in property <bool> removable-confirm;
+    callback select(string);
+    callback configure(string);
+    callback test(string);
+    callback cancel-test();
+    callback remove(string);
+    callback files(string);
+    background: hover.has-hover ? Palette.canvas : transparent;
+    animate background { duration: 100ms; easing: ease-out; }
+    border-radius: 8px;
+    hover := TouchArea {}
+    HorizontalLayout {
+        spacing: 12px; cross-axis-alignment: center;
+        VerticalLayout {
+            horizontal-stretch: 1; spacing: 4px;
+            HorizontalLayout {
+                spacing: 6px; alignment: start; cross-axis-alignment: center;
+                SectionTitle { text: root.item.name; wrap: word-wrap; min-width: 0px; }
+                if root.item.badge != "": Badge { label: root.item.badge; }
+            }
+            Hint { text: root.item.description; }
+            if root.item.summary != "": Hint { text: root.item.summary; }
+        }
+        if !root.item.ready: Badge { label: root.item.status;
+            warning: root.item.status == I18n.t("待配置", "Needs setup");
+        }
+        HorizontalLayout {
+            min-width: (I18n.english ? 212px : 154px) + (root.binding ? (I18n.english ? 112px : 70px) : 0px);
+            alignment: end; spacing: 4px;
+            if root.item.removable: ChoiceButton {
+                label: root.removable-confirm ? I18n.t("确认移除", "Confirm removal") : I18n.t("移除", "Remove");
+                danger: true;
+                activated => { root.remove(root.item.id); }
+            }
+            if root.item.downloadable: ChoiceButton {
+                muted-label: true;
+                label: I18n.t("文件", "Files");
+                activated => { root.files(root.item.id); }
+            }
+            if root.item.configurable: ChoiceButton {
+                muted-label: true;
+                label: I18n.t("配置", "Configure");
+                activated => { root.configure(root.item.id); }
+            }
+            if root.item.testable: ChoiceButton {
+                muted-label: true;
+                label: root.testing ? I18n.t("取消测试", "Cancel test") : I18n.t("测试", "Test");
+                enabled: root.testing || (!root.waiting && root.item.ready);
+                activated => { if root.testing { root.cancel-test(); } else { root.test(root.item.id); } }
+            }
+            if root.binding && root.item.current && !root.item.needs-confirmation: Badge {
+                min-width: I18n.english ? 108px : 66px;
+                label: I18n.t("使用中", "In use");
+                ready: true; check: true;
+            }
+            if root.binding && (!root.item.current || root.item.needs-confirmation): ActionButton {
+                min-width: I18n.english ? 108px : 66px;
+                label: root.item.current
+                    ? I18n.t("确认选择", "Confirm choice")
+                    : I18n.t("选择", "Select");
+                enabled: root.item.selectable && !root.waiting;
+                activated => { root.select(root.item.id); }
+            }
+        }
+    }
+}
+
+export component ModelPoolView inherits VerticalLayout {
+    in property <PoolKind> kind;
+    in property <bool> binding;
+    in property <string> module-title;
+    in property <[ModelGroup]> groups;
+    in property <EditorMode> mode;
+    in property <EditorState> editor;
+    in property <[PresetGroup]> presets;
+    in property <[ProviderChoice]> providers;
+    in property <[string]> provider-names;
+    in property <int> provider-index;
+    in property <[string]> found;
+    in property <string> feedback;
+    in property <bool> feedback-warning;
+    in property <bool> loading;
+    in property <bool> saving;
+    in property <string> testing;
+    in property <string> downloading;
+    in property <int> download-percent;
+    private property <string> confirm-id;
+
+    callback change-kind(PoolKind);
+    callback close();
+    callback back();
+    callback create();
+    callback discover();
+    callback configure(string);
+    callback provider(string);
+    callback preset(PresetItem);
+    callback invalidate-lookup();
+    callback fetch(EditValues);
+    callback save(EditValues);
+    callback discover-local(string, string);
+    callback register(string, string, string);
+    callback test(string);
+    callback cancel-test();
+    callback choose(string);
+    callback remove(string);
+    callback files(string);
+    callback import-local();
+    callback download(string, bool);
+    callback cancel-download();
+    callback import-file(string, string);
+    callback remove-file(string);
+
+    spacing: 12px;
+    PageHeader {
+        title: root.mode == EditorMode.configure ? I18n.t("编辑模型", "Edit model")
+            : root.mode == EditorMode.create ? I18n.t("添加云端模型", "Add cloud model")
+            : root.mode == EditorMode.discover ? I18n.t("接入本机服务", "Connect local server")
+            : root.mode == EditorMode.file && root.editor.id == "" ? I18n.t("导入本地模型", "Import local model")
+            : root.mode == EditorMode.file ? I18n.t("模型文件", "Model files") : I18n.t("模型池", "Model pool");
+        if root.mode != EditorMode.list: ActionButton {
+            label: root.binding ? I18n.t("返回列表", "Back to models") : I18n.t("返回", "Back");
+            enabled: !root.saving;
+            activated => { root.back(); }
+        }
+        if root.binding: ActionButton {
+            label: root.mode == EditorMode.list ? I18n.t("返回", "Back") : I18n.t("返回模块", "Back to module");
+            enabled: !root.saving;
+            activated => { root.close(); }
+        }
+    }
+    if root.mode == EditorMode.list: HorizontalLayout {
+        spacing: 5px;
+        TabStrip {
+            SegmentedTab {
+                label: I18n.t("翻译模型", "Translation");
+                selected: root.kind == PoolKind.translation;
+                activated => { root.confirm-id = ""; root.change-kind(PoolKind.translation); }
+            }
+            SegmentedTab {
+                label: I18n.t("OCR 服务", "OCR");
+                selected: root.kind == PoolKind.ocr;
+                activated => { root.confirm-id = ""; root.change-kind(PoolKind.ocr); }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        ActionButton { label: I18n.t("添加云端模型", "Add cloud model"); activated => { root.create(); } }
+        ActionButton { label: I18n.t("接入本机服务", "Connect local server"); activated => { root.discover(); } }
+        ActionButton { label: I18n.t("导入本地模型", "Import local model"); activated => { root.import-local(); } }
+    }
+    if root.mode == EditorMode.list && root.binding && root.confirm-id == "": Hint {
+        text: I18n.t("当前模块 · ", "Current module · ") + root.module-title;
+    }
+    if root.mode == EditorMode.list && root.confirm-id != "": HorizontalLayout {
+        Hint {
+            text: I18n.t("再次点击该模型的移除按钮确认。已绑定的模块将恢复默认模型。",
+                "Click Confirm removal on the model. Bound modules will return to their defaults.");
+            color: Palette.warning;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+        ChoiceButton { label: I18n.t("取消", "Cancel"); activated => { root.confirm-id = ""; } }
+    }
+    if root.feedback != "": Rectangle {
+        background: root.feedback-warning ? Palette.warning-fill : Palette.canvas;
+        border-radius: 8px;
+        VerticalLayout {
+            padding: 8px;
+            Hint { text: root.feedback; color: root.feedback-warning ? Palette.warning : Palette.ink; }
+        }
+    }
+    if root.downloading != "" && (root.mode != EditorMode.file || root.editor.id != root.downloading): HorizontalLayout {
+        spacing: 7px; cross-axis-alignment: center;
+        DownloadProgress { width: 120px; percent: root.download-percent; }
+        Hint {
+            text: I18n.t("正在下载模型", "Downloading model")
+                + (root.download-percent >= 0 ? " · " + root.download-percent + "%" : "");
+            vertical-alignment: center;
+        }
+        ChoiceButton { label: I18n.t("取消下载", "Cancel download"); activated => { root.cancel-download(); } }
+    }
+    pool-scroll := ScrollView {
+        vertical-stretch: 1;
+        VerticalLayout {
+            // Fluent overlays its 14px scrollbar on the viewport, including its hover hit area.
+            x: 0px; width: max(self.min-width, pool-scroll.visible-width - 14px);
+            padding-right: 8px;
+            alignment: start;
+            spacing: 16px;
+            if root.mode == EditorMode.list: VerticalLayout {
+                alignment: start;
+                spacing: 16px;
+                for group in root.groups: VerticalLayout {
+                    spacing: 7px;
+                    SectionTitle { text: group.title; color: Palette.muted; font-size: Metrics.body-type; }
+                    Card {
+                        VerticalLayout {
+                            padding: Metrics.card-inset;
+                            spacing: 12px;
+                            for row[index] in group.rows: VerticalLayout {
+                                spacing: 12px;
+                                if index > 0: Divider {}
+                                ModelRow {
+                                    item: row;
+                                    binding: root.binding;
+                                    testing: root.testing == row.id;
+                                    waiting: root.testing != "";
+                                    removable-confirm: root.confirm-id == row.id;
+                                    select(id) => { root.choose(id); }
+                                    configure(id) => { root.confirm-id = ""; root.configure(id); }
+                                    test(id) => { root.test(id); }
+                                    cancel-test => { root.cancel-test(); }
+                                    remove(id) => {
+                                        if root.confirm-id == id {
+                                            root.confirm-id = "";
+                                            root.remove(id);
+                                        } else {
+                                            root.confirm-id = id;
+                                        }
+                                    }
+                                    files(id) => { root.confirm-id = ""; root.files(id); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if root.mode == EditorMode.configure || root.mode == EditorMode.create: ModelEditor {
+                editor: root.editor;
+                presets: root.presets;
+                providers: root.providers;
+                provider-names: root.provider-names;
+                provider-index: root.provider-index;
+                models: root.found;
+                loading: root.loading;
+                saving: root.saving;
+                testing: root.testing == root.editor.id && root.testing != "";
+                provider(key) => { root.provider(key); }
+                preset(item) => { root.preset(item); }
+                invalidated => { root.invalidate-lookup(); }
+                save(values) => { root.save(values); }
+                fetch(values) => { root.fetch(values); }
+                test(id) => { root.test(id); }
+                cancel-test => { root.cancel-test(); }
+            }
+            if root.mode == EditorMode.discover: DiscoveryEditor {
+                presets: root.presets;
+                models: root.found;
+                loading: root.loading;
+                saving: root.saving;
+                invalidated => { root.invalidate-lookup(); }
+                discover(base, key) => { root.discover-local(base, key); }
+                register(base, model, key) => { root.register(base, model, key); }
+            }
+            if root.mode == EditorMode.file: ModelFileEditor {
+                editor: root.editor;
+                downloading: root.downloading != "" && root.downloading == root.editor.id;
+                ocr: root.kind == PoolKind.ocr;
+                saving: root.saving;
+                percent: root.download-percent;
+                download(id, mirror) => { root.download(id, mirror); }
+                cancel => { root.cancel-download(); }
+                import-file(id, path) => { root.import-file(id, path); }
+                remove-file(id) => { root.remove-file(id); }
+            }
+        }
+    }
+}

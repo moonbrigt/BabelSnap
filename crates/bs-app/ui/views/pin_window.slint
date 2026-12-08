@@ -1,0 +1,114 @@
+import { CopyButton, Glyph, IconButton, IconChoiceButton, Metrics, Palette } from "../theme.slint";
+
+component PinAction inherits IconChoiceButton { min-height: 26px; }
+
+export component PinWindow inherits Window {
+    icon: @image-url("../../assets/icon.png");
+    title: "钉图 · BabelSnap"; no-frame: true; always-on-top: pinned;
+    preferred-width: 360px; preferred-height: 240px; background: Palette.paper;
+    in property <bool> action-bar;
+    in property <bool> can-switch-frame;
+    in property <bool> windows-chrome;
+    in-out property <bool> pinned: true;
+    out property <length> caption-height: 34px;
+    private property <physical-length> physical-caption: caption-height;
+    out property <length> header-height: windows-chrome ? round(physical-caption / 1phx) * 1phx : (action-bar ? 36px : 0px);
+    min-width: action-bar ? 240px : 0px; min-height: action-bar ? 70px : 0px;
+    in property <image> photo;
+    in-out property <string> message;
+    in-out property <string> zoom-label;
+    in-out property <bool> busy;
+    in-out property <bool> is-translated;
+    callback reset-zoom(); callback extract(); callback translate-image();
+    callback context-menu(); callback edit(); callback minimize(); callback maximize();
+    callback zoom(bool); callback drag(); callback copy() -> bool; callback save(); callback close-pin();
+    public function copy-from-menu() {
+        if root.copy() { root.message = "已复制"; }
+    }
+    Image {
+        x: 0px; y: root.header-height; width: parent.width; height: max(0px, parent.height - self.y);
+        source: root.photo; image-fit: contain; image-rendering: smooth;
+    }
+    area := TouchArea {
+        x: 0px; y: root.windows-chrome ? root.header-height : 0px; width: parent.width; height: max(0px, parent.height - self.y);
+        property <bool> dragging;
+        pointer-event(e) => {
+            if e.button == PointerEventButton.right && e.kind == PointerEventKind.down { root.context-menu(); }
+            if e.kind == PointerEventKind.down { self.dragging = false; }
+        }
+        moved => { if self.pressed && !self.dragging && (abs(self.mouse-x - self.pressed-x) + abs(self.mouse-y - self.pressed-y)) > 4px { self.dragging = true; root.drag(); } }
+        scroll-event(e) => { root.zoom(e.delta-y > 0px); return accept; }
+        double-clicked => { root.reset-zoom(); }
+    }
+    if !root.windows-chrome: Rectangle { background: transparent; border-color: Palette.line-strong; border-width: 1px; }
+    if root.zoom-label != "": Rectangle {
+        x: parent.width - self.width - 10px; y: root.windows-chrome ? root.header-height + 8px : 10px; width: 56px; height: 26px;
+        border-radius: 13px; background: Palette.ink;
+        Text { text: root.zoom-label; color: Palette.paper; font-size: Metrics.body-type; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.close-pin(); return accept; }
+            if event.modifiers.control && event.text.to-lowercase() == "c" { root.copy-from-menu(); return accept; }
+            if event.modifiers.control && event.text.to-lowercase() == "s" { root.save(); return accept; }
+            return reject;
+        }
+    }
+    forward-focus: keys;
+    if root.windows-chrome: Rectangle {
+        x: 0px; y: 0px; width: parent.width; height: root.header-height; background: Palette.shell; clip: true;
+        TouchArea {
+            pointer-event(e) => {
+                if e.button == PointerEventButton.left && e.kind == PointerEventKind.down { root.drag(); }
+                if e.button == PointerEventButton.right && e.kind == PointerEventKind.down { root.context-menu(); }
+            }
+        }
+        HorizontalLayout {
+            x: 2px; width: max(0px, parent.width - 4px); height: parent.height;
+            spacing: root.width >= 158px ? 2px : 0px; cross-axis-alignment: center;
+            if root.width >= 120px: IconButton {
+                glyph: Glyph.pin; label: root.pinned ? "取消置顶" : "置顶"; selected: root.pinned;
+                muted-label: true; accessible-checkable: true; accessible-checked: root.pinned;
+                activated => { root.pinned = !root.pinned; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if root.width >= 284px: HorizontalLayout {
+                spacing: 2px; height: 26px;
+                PinAction { glyph: Glyph.translate; icon-only: root.width < 520px; selected: root.is-translated;
+                    label: root.is-translated ? "原图" : "原位译图"; enabled: !root.busy; activated => { root.translate-image(); } }
+                PinAction { glyph: Glyph.edit; icon-only: root.width < 520px; label: "编辑"; enabled: !root.busy; activated => { root.edit(); } }
+                PinAction { glyph: Glyph.ocr-scan; icon-only: root.width < 520px; label: "提取文字"; enabled: !root.busy; activated => { root.extract(); } }
+                CopyButton { min-height: 26px; icon-only: root.width < 520px; label: "复制"; copy-requested => { return root.copy(); } }
+                PinAction { glyph: Glyph.save; icon-only: root.width < 520px; label: "保存"; activated => { root.save(); } }
+            }
+            if root.width >= 150px && root.width < 284px: IconButton {
+                glyph: Glyph.more; label: "更多操作"; activated => { root.context-menu(); }
+            }
+            if root.width >= 150px: Rectangle { width: 1px; height: 16px; background: Palette.line; }
+            if root.width >= 88px: PinAction { glyph: Glyph.minimize; icon-only: true; label: "最小化"; activated => { root.minimize(); } }
+            if root.width >= 60px: PinAction { glyph: root.maximized ? Glyph.restore : Glyph.maximize; icon-only: true;
+                label: root.maximized ? "还原" : "最大化"; activated => { root.maximize(); } }
+            if root.width >= 32px: PinAction { glyph: Glyph.close; icon-only: true; danger-hover: true; label: "关闭"; activated => { root.close-pin(); } }
+        }
+        Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Palette.line; }
+    }
+    if root.action-bar: Rectangle {
+        x: 0px; y: 0px; width: parent.width; height: 36px; background: Palette.shell;
+        HorizontalLayout { padding: 2px; spacing: 2px;
+            if root.can-switch-frame: IconChoiceButton { glyph: Glyph.translate; icon-only: root.width < 520px; selected: root.is-translated; label: root.is-translated ? "原图" : "译图"; activated => { root.translate-image(); } }
+            IconChoiceButton { glyph: Glyph.edit; icon-only: root.width < 520px; label: "编辑"; activated => { root.edit(); } }
+            CopyButton { icon-only: root.width < 520px; label: "复制"; copy-requested => { return root.copy(); } }
+            IconChoiceButton { glyph: Glyph.save; icon-only: root.width < 520px; label: "保存"; activated => { root.save(); } }
+            IconChoiceButton { glyph: Glyph.close; icon-only: root.width < 520px; label: "关闭"; activated => { root.close-pin(); } }
+        }
+    }
+    if root.message != "": Rectangle {
+        x: (parent.width - self.width) / 2; y: parent.height - self.height - 10px;
+        width: min(parent.width - 12px, note.preferred-width + 28px); height: 26px;
+        border-radius: 13px; background: #1F2329D9;
+        note := Text {
+            x: 14px; width: parent.width - 28px; height: parent.height;
+            text: root.message; color: Palette.paper; overflow: elide; vertical-alignment: center;
+        }
+    }
+}

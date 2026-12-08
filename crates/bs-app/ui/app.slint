@@ -1,0 +1,503 @@
+import { UiPage, LabCardItem, LabCardPair, GeneralState, ActiveBindingInfo, ModelRowItem, ModelGroup, EditorMode, EditorState, EditValues, PoolKind, PresetGroup, PresetItem, ProviderChoice, HistoryRowItem, HistoryDetail } from "types.slint";
+import { I18n, Metrics, Palette, Card, ChoiceButton, ActionButton, Divider, Hint, ToastBanner } from "theme.slint";
+import { UpdateState } from "types.slint";
+import { PageIcon } from "page_icon.slint";
+import { LabsView } from "views/labs.slint";
+import { GeneralView } from "views/general.slint";
+import { IoTranslateView } from "views/io_translate.slint";
+import { IoFiles } from "views/io_files.slint";
+import { HistoryView } from "views/history.slint";
+import { SelectionSettingsView } from "views/selection_settings.slint";
+export { SelectionHover } from "views/selection_hover.slint";
+export { SelectionPopup } from "views/selection_popup.slint";
+import { ModelPoolView } from "views/model_pool.slint";
+
+export { I18n, UiPage, LabCardItem, LabCardPair, GeneralState, ActiveBindingInfo, ModelRowItem, ModelGroup, EditorMode, EditorState, EditValues, PoolKind, PresetGroup, PresetItem, ProviderChoice, HistoryRowItem, HistoryDetail }
+export { IoFiles }
+export { UpdateState }
+export { CaptureOverlay } from "views/capture_overlay.slint";
+export { PinWindow } from "views/pin_window.slint";
+export { OcrResultWindow, OcrRow } from "views/ocr_window.slint";
+
+import { CaptureSettingsView } from "views/capture_settings.slint";
+export enum ToastSource { general, capture-shortcut, selection-shortcut }
+
+component NavItem inherits ChoiceButton {
+    in property <UiPage> page;
+    in property <bool> model-pool;
+    height: 34px;
+    border-radius: 7px;
+    left-aligned: true;
+    leading-inset: 38px;
+    muted-label: true;
+    PageIcon {
+        x: 12px;
+        y: (parent.height - self.height) / 2;
+        page: root.page;
+        model-pool: root.model-pool;
+        ink: root.selected ? Palette.ink : Palette.muted;
+    }
+}
+
+export component MainWindow inherits Window {
+    in property <string> app-version;
+    in property <string> architecture;
+    in property <string> data-root;
+    in property <string> cjk-font-family;
+    in property <string> rss-label;
+    in property <bool> is-isolated;
+    in property <bool> ready;
+    in property <UiPage> active-page: UiPage.labs;
+    in property <[LabCardItem]> navigation;
+    in property <[LabCardPair]> lab-cards;
+    in property <GeneralState> settings;
+    in property <ActiveBindingInfo> binding;
+    in property <bool> unconfirmed;
+    in property <string> runtime-model;
+    in property <bool> update-checking;
+    in property <UpdateState> update-state;
+    in property <string> update-version;
+    private property <string> update-status: root.update-checking ? I18n.t("正在检查更新…", "Checking for updates…")
+        : root.update-state == UpdateState.current ? I18n.t("已是最新版本", "Up to date")
+        : root.update-state == UpdateState.available ? I18n.t("发现新版本 ", "Update available: ") + root.update-version
+        : root.update-state == UpdateState.no-release ? I18n.t("暂未发布正式版本", "No release published yet")
+        : root.update-state == UpdateState.unavailable ? I18n.t("暂无法连接更新服务", "Update service unavailable") : "";
+    in property <string> update-url;
+    in property <string> toast;
+    in property <bool> toast-warning;
+    in property <ToastSource> toast-source;
+
+    in-out property <string> lab-search;
+    in-out property <int> lab-category;
+    in-out property <string> results-draft;
+    in-out property <int> io-tab;
+    in-out property <string> source-text;
+    in property <string> translated-text;
+    in property <int> source-index;
+    in property <int> target-index;
+    in property <int> char-count;
+    in property <string> result-summary;
+    in property <bool> translation-busy;
+
+    in-out property <string> history-search;
+    in-out property <int> history-filter;
+    in-out property <bool> confirm-clear;
+    in property <[HistoryRowItem]> history-rows;
+    in property <HistoryDetail> history-detail;
+    in property <bool> history-more;
+
+    in property <bool> pool-open;
+    in property <PoolKind> pool-kind;
+    in property <string> pool-module;
+    in property <bool> pool-can-bind;
+    in property <[ModelGroup]> pool-groups;
+    in property <EditorMode> editor-mode;
+    in property <EditorState> editor-state;
+    in property <[PresetGroup]> preset-groups;
+    in property <[ProviderChoice]> providers;
+    in property <[string]> provider-names;
+    in property <int> provider-index;
+    in property <[string]> found-models;
+    in property <string> pool-feedback;
+    in property <bool> pool-warning;
+    in property <bool> pool-loading;
+    in property <bool> pool-saving;
+    in property <string> testing-model;
+    in property <string> downloading-model;
+    in property <int> download-percent;
+
+    callback navigate(UiPage);
+    callback filter-labs(string, int);
+    callback toggle-lab(UiPage, bool);
+    callback language(bool);
+    callback start-on-login(bool);
+    callback close-to-tray(bool);
+    callback retention(int);
+    callback save-directory(string);
+    callback open-directory();
+    callback recover();
+    callback unload();
+    callback check-update();
+    callback open-update();
+    callback dismiss-toast();
+    toast-expiry := Timer {
+        interval: 2600ms;
+        running: root.toast != "" && !root.toast-warning;
+        triggered => { if root.toast != "" && !root.toast-warning { root.dismiss-toast(); } }
+    }
+    changed toast => { if toast-expiry.running { toast-expiry.restart(); } }
+
+    callback module-target(int);
+    callback source-edited(string);
+    callback io-source(int);
+    callback io-target(int);
+    callback io-swap();
+    callback io-translate();
+    callback io-clear();
+    callback io-copy() -> bool;
+    callback io-save();
+
+    callback search-history(string, int);
+    callback select-history(string);
+    callback more-history();
+    callback clear-history();
+    callback copy-history() -> bool;
+    callback open-history-file();
+    callback delete-history();
+
+    callback open-pool(PoolKind, bool);
+    callback close-pool();
+    callback pool-tab(PoolKind);
+    callback pool-back();
+    callback create-model();
+    callback discover-models();
+    callback configure-model(string);
+    callback change-provider(string);
+    callback apply-preset(PresetItem);
+    callback invalidate-lookup();
+    callback fetch-models(EditValues);
+    callback save-model(EditValues);
+    callback find-local(string, string);
+    callback register-local(string, string, string);
+    callback test-model(string);
+    callback cancel-test();
+    callback choose-model(string);
+    callback remove-model(string);
+    callback model-files(string);
+    callback import-local();
+    callback download-model(string, bool);
+    callback cancel-download();
+    callback import-model(string, string);
+    callback forget-file(string);
+
+    in property <int> selection-mode; in property <int> selection-modifier; in property <bool> selection-paused;
+    in-out property <string> selection-status; in property <string> selection-hotkey;
+    in property <[string]> selection-blacklist; in property <[string]> selection-apps;
+    in-out property <bool> selection-recording;
+    callback selection-recording-changed(bool);
+    changed selection-recording => { root.selection-recording-changed(root.selection-recording); }
+    callback selection-pause(bool); callback selection-choose(int); callback selection-hold(int); callback selection-record(string);
+    callback selection-add(string); callback selection-remove(string); callback selection-refresh(); callback selection-pick(int);
+    in property <string> capture-hotkey;
+    in property <string> capture-warning;
+    in property <string> capture-status;
+    in property <bool> capture-registered;
+    in-out property <bool> recording-hotkey;
+    callback recording-changed();
+    changed recording-hotkey => { root.recording-changed(); }
+    callback launch-capture(); callback capture-now(); callback record-capture-key(string); callback capture-hide(bool);
+    title: "BabelSnap";
+    icon: @image-url("../assets/icon.png");
+    background: Palette.shell;
+    preferred-width: 1040px;
+    preferred-height: 700px;
+    min-width: 820px;
+    min-height: 560px;
+    default-font-family: I18n.english ? "" : cjk-font-family;
+    default-font-size: Metrics.body-type;
+
+    Rectangle {
+        // The native window has explicit size bounds. Lay out the workbench at that size.
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        HorizontalLayout {
+            Rectangle {
+                width: 204px;
+                background: Palette.sidebar;
+                VerticalLayout {
+                    padding-left: 10px; padding-right: 10px;
+                    padding-top: 14px; padding-bottom: 14px;
+                    spacing: 2px;
+                    HorizontalLayout {
+                        height: 26px;
+                        padding-left: 8px;
+                        spacing: 9px;
+                        Image {
+                            width: 26px; height: 26px;
+                            source: root.icon; image-fit: contain;
+                        }
+                        Text {
+                            text: "BabelSnap";
+                            color: Palette.ink;
+                            font-size: 15px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Rectangle { height: 14px; }
+                    for item in root.navigation: NavItem {
+                        page: item.page;
+                        label: I18n.english && item.page == UiPage.io ? "Input & output" : item.title;
+                        min-width: 0px;
+                        enabled: !root.pool-saving;
+                        selected: !root.pool-open && root.active-page == item.page;
+                        activated => { root.navigate(item.page); }
+                    }
+                    if root.navigation.length > 0: VerticalLayout {
+                        padding-top: 6px; padding-bottom: 6px;
+                        Divider {}
+                    }
+                    NavItem {
+                        page: UiPage.labs;
+                        label: I18n.t("实验室", "Labs");
+                        enabled: !root.pool-saving;
+                        selected: !root.pool-open && root.active-page == UiPage.labs;
+                        activated => { root.navigate(UiPage.labs); }
+                    }
+                    NavItem {
+                        page: UiPage.general;
+                        label: I18n.t("通用设置", "General settings");
+                        enabled: !root.pool-saving;
+                        selected: !root.pool-open && root.active-page == UiPage.general;
+                        activated => { root.navigate(UiPage.general); }
+                    }
+                    NavItem {
+                        model-pool: true;
+                        label: I18n.t("模型池", "Model pool");
+                        enabled: root.ready && !root.pool-saving;
+                        selected: root.pool-open;
+                        activated => { root.open-pool(PoolKind.translation, false); }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    if root.runtime-model != "": Card {
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 7px;
+                                        height: 7px;
+                                        border-radius: 4px;
+                                        background: Palette.success;
+                                    }
+                                }
+                                Hint {
+                                    text: I18n.t("本地模型 · 运行中", "Local model · Running");
+                                    font-size: 12px;
+                                }
+                            }
+                            Hint { text: root.runtime-model; }
+                            ActionButton {
+                                label: I18n.t("一键卸载", "Unload model");
+                                enabled: !root.pool-saving;
+                                activated => { root.unload(); }
+                            }
+                        }
+                    }
+                    Divider {}
+                    VerticalLayout {
+                        padding-left: 4px;
+                        padding-right: 2px;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Hint {
+                                text: "v" + root.app-version;
+                                font-size: Metrics.badge-type;
+                                color: Palette.muted;
+                                wrap: no-wrap;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                            ChoiceButton {
+                                compact: true;
+                                label: root.update-checking
+                                    ? I18n.t("检查中…", "Checking…")
+                                    : root.update-url != ""
+                                        ? I18n.t("前往下载", "Download")
+                                        : I18n.t("检查更新", "Check updates");
+                                enabled: root.ready && !root.update-checking;
+                                selected: root.update-state == UpdateState.available;
+                                activated => {
+                                    if root.update-url != "" {
+                                        root.open-update();
+                                    } else {
+                                        root.check-update();
+                                    }
+                                }
+                            }
+                        }
+                        if root.update-status != "": Hint {
+                            text: root.update-status;
+                            font-size: 11px;
+                            color: root.update-state == UpdateState.available ? Palette.accent : Palette.muted;
+                        }
+                    }
+                }
+            }
+
+            Rectangle { width: 1px; background: Palette.line; }
+            Rectangle {
+                horizontal-stretch: 1;
+                background: Palette.canvas;
+                VerticalLayout {
+                    padding-left: 24px; padding-right: 24px;
+                    padding-top: 20px; padding-bottom: 20px;
+                    spacing: 8px;
+                    if root.unconfirmed && !root.pool-open: Rectangle {
+                        vertical-stretch: 0;
+                        background: Palette.warning-fill;
+                        border-radius: 8px;
+                        HorizontalLayout {
+                            padding: 8px;
+                            spacing: 8px;
+                            Hint {
+                                text: I18n.t("模型池配置损坏后已恢复。为保护原文，受影响模块将在重新确认翻译模型后恢复翻译。",
+                                    "The model pool was recovered after corruption. Confirm a translation model for each affected module before sending text.");
+                                color: Palette.warning;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                            ActionButton { label: I18n.t("重新确认模型", "Reconfirm model"); activated => { root.recover(); } }
+                        }
+                    }
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        if !root.ready: Hint {
+                            text: I18n.t("正在加载工作台…", "Loading workbench…");
+                        }
+                        if root.pool-open: ModelPoolView {
+                            kind: root.pool-kind;
+                            binding: root.pool-can-bind;
+                            module-title: root.pool-module;
+                            groups: root.pool-groups;
+                            mode: root.editor-mode;
+                            editor: root.editor-state;
+                            presets: root.preset-groups;
+                            providers: root.providers;
+                            provider-names: root.provider-names;
+                            provider-index: root.provider-index;
+                            found: root.found-models;
+                            feedback: root.pool-feedback;
+                            feedback-warning: root.pool-warning;
+                            loading: root.pool-loading;
+                            saving: root.pool-saving;
+                            testing: root.testing-model;
+                            downloading: root.downloading-model;
+                            download-percent: root.download-percent;
+                            change-kind(kind) => { root.pool-tab(kind); }
+                            close => { root.close-pool(); }
+                            back => { root.pool-back(); }
+                            create => { root.create-model(); }
+                            discover => { root.discover-models(); }
+                            configure(id) => { root.configure-model(id); }
+                            provider(key) => { root.change-provider(key); }
+                            preset(item) => { root.apply-preset(item); }
+                            invalidate-lookup => { root.invalidate-lookup(); }
+                            fetch(values) => { root.fetch-models(values); }
+                            save(values) => { root.save-model(values); }
+                            discover-local(base, key) => { root.find-local(base, key); }
+                            register(base, name, key) => { root.register-local(base, name, key); }
+                            test(id) => { root.test-model(id); }
+                            cancel-test => { root.cancel-test(); }
+                            choose(id) => { root.choose-model(id); }
+                            remove(id) => { root.remove-model(id); }
+                            files(id) => { root.model-files(id); }
+                            import-local => { root.import-local(); }
+                            download(id, mirror) => { root.download-model(id, mirror); }
+                            cancel-download => { root.cancel-download(); }
+                            import-file(id, path) => { root.import-model(id, path); }
+                            remove-file(id) => { root.forget-file(id); }
+                        }
+                        if root.ready && !root.pool-open && root.active-page == UiPage.labs: LabsView {
+                            cards: root.lab-cards;
+                            search <=> root.lab-search;
+                            category <=> root.lab-category;
+                            filter(text, category) => { root.filter-labs(text, category); }
+                            toggle(page, value) => { root.toggle-lab(page, value); }
+                        }
+                        if root.ready && !root.pool-open && root.active-page == UiPage.general: GeneralView {
+                            settings: root.settings;
+                            model-loaded: root.runtime-model != "";
+                            unload => { root.unload(); }
+                            architecture: root.architecture;
+                            isolated: root.is-isolated;
+                            rss: root.rss-label;
+                            data-root: root.data-root;
+                            results-draft <=> root.results-draft;
+                            language(value) => { root.language(value); }
+                            start-on-login(value) => { root.start-on-login(value); }
+                            close-to-tray(value) => { root.close-to-tray(value); }
+                            retention(value) => { root.retention(value); }
+                            save-directory(path) => { root.save-directory(path); }
+                            open-directory => { root.open-directory(); }
+                        }
+                        if root.ready && !root.pool-open && root.active-page == UiPage.io: IoTranslateView {
+                            binding: root.binding;
+                            active-tab <=> root.io-tab;
+                            source <=> root.source-text;
+                            translated: root.translated-text;
+                            source-index: root.source-index;
+                            target-index: root.target-index;
+                            count: root.char-count;
+                            result-summary: root.result-summary;
+                            busy: root.translation-busy;
+                            ready: root.ready;
+                            source-edited(text) => { root.source-edited(text); }
+                            set-source(index) => { root.io-source(index); }
+                            set-target(index) => { root.io-target(index); }
+                            swap => { root.io-swap(); }
+                            show-models => { root.open-pool(PoolKind.translation, true); }
+                            show-ocr-models => { root.open-pool(PoolKind.ocr, true); }
+                            translate => { root.io-translate(); }
+                            clear => { root.io-clear(); }
+                            copy => { return root.io-copy(); }
+                            save => { root.io-save(); }
+                        }
+                        if root.ready && !root.pool-open && root.active-page == UiPage.capture: CaptureSettingsView {
+                            binding: root.binding; hotkey: root.capture-hotkey; registered: root.capture-registered; warning: root.capture-warning;
+                            warning-in-toast: root.toast == root.capture-warning;
+                            hide-main: root.settings.hide-on-capture;
+                            recording <=> root.recording-hotkey;
+                            record(k) => { root.record-capture-key(k); }
+                            hide(v) => { root.capture-hide(v); } capture-now => { root.capture-now(); }
+                            pool(k) => { root.open-pool(k, true); } target(i) => { root.module-target(i); }
+                        }
+                        if root.ready && !root.pool-open && root.active-page == UiPage.selection: SelectionSettingsView {
+                            mode: root.selection-mode; modifier: root.selection-modifier; paused: root.selection-paused;
+                            status: root.selection-status; hotkey: root.selection-hotkey; apps: root.selection-apps; blacklist: root.selection-blacklist;
+                            recording <=> root.selection-recording; pause(v) => { root.selection-pause(v); } choose(v) => { root.selection-choose(v); }
+                            hold(v) => { root.selection-hold(v); } record(v) => { root.selection-record(v); } add(v) => { root.selection-add(v); }
+                            remove(v) => { root.selection-remove(v); } refresh => { root.selection-refresh(); } pick(i) => { root.selection-pick(i); }
+                            binding: root.binding;
+                            pool(kind) => { root.open-pool(kind, true); }
+                            target(index) => { root.module-target(index); }
+                        }
+                        if root.ready && !root.pool-open && root.active-page == UiPage.history: HistoryView {
+                            search <=> root.history-search;
+                            filter-index <=> root.history-filter;
+                            confirming <=> root.confirm-clear;
+                            retention-index: root.settings.retention;
+                            rows: root.history-rows;
+                            detail: root.history-detail;
+                            has-more: root.history-more;
+                            query(text, filter) => { root.search-history(text, filter); }
+                            retent(index) => { root.retention(index); }
+                            select(id) => { root.select-history(id); }
+                            load-more => { root.more-history(); }
+                            clear => { root.clear-history(); }
+                            copy => { return root.copy-history(); }
+                            open-file => { root.open-history-file(); }
+                            delete => { root.delete-history(); }
+                        }
+                    }
+                }
+                if root.toast != "": ToastBanner {
+                    width: min(parent.width - 32px, self.preferred-width);
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - self.height - 20px;
+                    z: 2;
+                    message: root.toast;
+                    warning: root.toast-warning;
+                    dismissed => { root.dismiss-toast(); }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,1543 @@
+use super::{
+    annotations::*,
+    image::{SelectionImage, Source},
+    native::*,
+    painting::Canvas,
+    work::RecognizedText,
+};
+use bs_core::{AnnotationStyle, IntPoint, IntRect, ResizeHandle, apply_handle_drag};
+use bs_platform::CapturedFrame;
+use std::ptr::{null, null_mut};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+    w,
+};
+
+pub use bs_capture::overlay_ui::Action;
+use bs_capture::overlay_ui::{
+    Button, EditHandle, Layout, Options, SourceKind, handles, item_handles, px,
+};
+use bs_core::{AnnotationDocument, AnnotationItem};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+struct ItemDrag {
+    start: IntPoint,
+    original: AnnotationItem,
+    handle: EditHandle,
+    preview: AnnotationItem,
+}
+unsafe extern "system" fn edit_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_IME_STARTCOMPOSITION => {
+                SetPropW(hwnd, w!("BS.Composing"), 1usize as HANDLE);
+            }
+            WM_IME_ENDCOMPOSITION => {
+                RemovePropW(hwnd, w!("BS.Composing"));
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, w, l)
+    }
+}
+fn edit_command(hwnd: HWND, key: u16) -> Option<bool> {
+    if !unsafe { GetPropW(hwnd, w!("BS.Composing")) }.is_null() {
+        return None;
+    }
+    match key {
+        VK_RETURN if unsafe { GetKeyState(VK_CONTROL as i32) } < 0 => Some(true),
+        VK_ESCAPE => Some(false),
+        _ => None,
+    }
+}
+enum Drag {
+    Pending(IntPoint, Option<IntRect>),
+    New(IntPoint),
+    Resize(IntPoint, IntRect, ResizeHandle),
+}
+pub struct Editor {
+    pressed: Option<Button>,
+    revision: u64,
+    translated_cache: Option<(u64, CapturedFrame)>,
+    showing_translated: bool,
+    waiting: bool,
+    translating: bool,
+    pub status: String,
+    pub offset_x: i32,
+    pub image: SelectionImage,
+    pub screen: IntRect,
+    pub offset: i32,
+    pub pointer: IntPoint,
+    pub tool: Option<Tool>,
+    pub style: AnnotationStyle,
+    pub gesture: Option<Gesture>,
+    pub next_id: u64,
+    pub emoji: usize,
+    pub selected: Option<u64>,
+    item_drag: Option<ItemDrag>,
+    pub edit_box: Option<IntRect>,
+    notice_until: Option<std::time::Instant>,
+    desktop: IntRect,
+    candidates: Vec<IntRect>,
+    pub crop_bounds: Option<IntRect>,
+    drag: Option<Drag>,
+    pub(super) edit: Option<NativeWindow>,
+    text_raster_scale: f32,
+    pub(super) font: Option<super::win_text::GdiObject>,
+    pub(super) pattern: Option<super::win_text::GdiObject>,
+}
+impl Editor {
+    fn new(source: Source, desktop: IntRect, status: String) -> Self {
+        let screen = IntRect::new(0, 0, desktop.width, desktop.height);
+        let selected = if !matches!(source, Source::Desktop(_)) {
+            source.bounds()
+        } else {
+            IntRect::default()
+        };
+        Self {
+            pressed: None,
+            revision: 0,
+            translated_cache: None,
+            showing_translated: false,
+            waiting: false,
+            translating: false,
+            image: SelectionImage {
+                translated: None,
+                source,
+                rect: selected,
+                document: Default::default(),
+            },
+            screen,
+            desktop,
+            candidates: Vec::new(),
+            crop_bounds: None,
+            offset: 0,
+            pointer: bs_platform::cursor_position().map_or(IntPoint::default(), |p| {
+                IntPoint::new(p.x - desktop.x, p.y - desktop.y)
+            }),
+            tool: None,
+            style: AnnotationStyle {
+                color: color(0),
+                stroke_width: STROKES[1],
+                font_size: 22.,
+                ..Default::default()
+            },
+            gesture: None,
+            drag: None,
+            next_id: 1,
+            emoji: 0,
+            status,
+            offset_x: 0,
+            selected: None,
+            item_drag: None,
+            text_raster_scale: 1.,
+            font: None,
+            pattern: None,
+            edit_box: None,
+            notice_until: None,
+            edit: None,
+        }
+    }
+
+    pub fn local_selection(&self) -> IntRect {
+        let r = self.image.rect;
+        IntRect::new(r.x - self.offset_x, r.y - self.offset, r.width, r.height)
+    }
+    fn hover_region(&self) -> Option<IntRect> {
+        if !self.image.rect.is_empty() {
+            return None;
+        }
+        match self.drag {
+            Some(Drag::Pending(_, candidate)) => candidate,
+            None => self
+                .candidates
+                .iter()
+                .copied()
+                .find(|r| r.contains(self.pointer)),
+            _ => None,
+        }
+    }
+    pub fn preview_region(&self) -> IntRect {
+        self.hover_region()
+            .unwrap_or_else(|| self.local_selection())
+    }
+    pub fn screen_pointer(&self) -> IntPoint {
+        IntPoint::new(
+            self.pointer.x + self.desktop.x,
+            self.pointer.y + self.desktop.y,
+        )
+    }
+    pub fn dragging_selection(&self) -> bool {
+        self.drag.is_some()
+    }
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+            || (self.gesture.is_some() && self.edit.is_none())
+            || self.item_drag.is_some()
+    }
+    pub fn pinned(&self) -> bool {
+        matches!(self.image.source, Source::Pinned(_))
+    }
+    fn editing_image(&self) -> bool {
+        !matches!(self.image.source, Source::Desktop(_))
+    }
+    fn point(&self) -> IntPoint {
+        let b = self.image.source.bounds();
+        IntPoint::new(
+            (self.pointer.x + self.offset_x).clamp(0, b.width),
+            (self.pointer.y + self.offset).clamp(0, b.height),
+        )
+    }
+    fn anchor(&self) -> POINT {
+        let r = self.local_selection();
+        let p = if r.is_empty() || self.dragging_selection() {
+            self.pointer
+        } else {
+            IntPoint::new(
+                r.x + r.width / 2,
+                (r.bottom() - 1).clamp(0, self.screen.height - 1),
+            )
+        };
+        POINT {
+            x: self.desktop.x + p.x,
+            y: self.desktop.y + p.y,
+        }
+    }
+    pub fn scale(&self) -> f32 {
+        monitor_scale(self.anchor())
+    }
+    pub fn monitor(&self) -> IntRect {
+        if self.pinned() {
+            return self.screen;
+        }
+        let p = self.anchor();
+        let r = monitor_bounds(IntRect::new(p.x, p.y, 1, 1), self.desktop);
+        IntRect::new(
+            r.x - self.desktop.x,
+            r.y - self.desktop.y,
+            r.width,
+            r.height,
+        )
+    }
+    pub fn toolbar(&self) -> Layout {
+        let mut layout = Layout::new(
+            self.local_selection(),
+            self.monitor(),
+            self.scale(),
+            Options {
+                source: match self.image.source {
+                    Source::Desktop(_) => SourceKind::Desktop,
+                    Source::Scroll(_) => SourceKind::Scroll,
+                    Source::Pinned(_) => SourceKind::Pinned,
+                },
+                tool: self.tool,
+                can_undo: self.image.document.can_undo(),
+                marked: !self.image.document.items().is_empty(),
+                filled: self.style.filled,
+            },
+        );
+        layout.translation_state(
+            self.translating,
+            self.showing_translated,
+            self.cached_translation().is_some(),
+            self.waiting,
+        );
+        if self.crop_bounds.is_some()
+            && let Some(cell) = layout
+                .cells
+                .iter_mut()
+                .find(|c| c.button == Button::Action(Action::Copy))
+        {
+            cell.label = "完成";
+        }
+        layout
+    }
+    fn changed(&mut self) {
+        self.revision += 1;
+        self.translated_cache = None;
+        self.showing_translated = false;
+        self.translating = false;
+        self.waiting = false;
+        self.status.clear();
+    }
+    fn cached_translation(&self) -> Option<&CapturedFrame> {
+        self.translated_cache
+            .as_ref()
+            .filter(|(revision, _)| *revision == self.revision)
+            .map(|(_, frame)| frame)
+    }
+    pub fn visible_translation(&self) -> Option<&CapturedFrame> {
+        self.cached_translation()
+            .filter(|_| self.showing_translated)
+    }
+    fn cache_translation(&mut self, frame: CapturedFrame) {
+        self.translated_cache = Some((self.revision, frame));
+        self.set_translation_visible(true);
+        self.translating = false;
+        self.status.clear();
+    }
+    fn toggle_cached_translation(&mut self) -> bool {
+        if self.cached_translation().is_none() {
+            return false;
+        }
+        self.set_translation_visible(!self.showing_translated);
+        true
+    }
+    fn set_translation_visible(&mut self, visible: bool) {
+        self.showing_translated = visible;
+        self.tool = None;
+        self.selected = None;
+    }
+    fn export_visible(
+        &mut self,
+        action: Action,
+        text: Option<RecognizedText>,
+        export: &mut impl FnMut(Action, &mut SelectionImage, Option<RecognizedText>) -> Result<()>,
+    ) -> Result<()> {
+        if self.showing_translated {
+            self.image.translated = self.translated_cache.take().map(|(_, frame)| frame);
+        }
+        let result = export(action, &mut self.image, text);
+        if result.is_err()
+            && let Some(frame) = self.image.translated.take()
+        {
+            self.translated_cache = Some((self.revision, frame));
+        }
+        result
+    }
+    pub fn preview_doc(&self) -> AnnotationDocument {
+        let mut doc = self.image.document.offset_copy(0, 0);
+        if let Some(g) = &self.gesture {
+            doc.push_gesture(g.item(self.next_id));
+        }
+        if let Some(d) = &self.item_drag {
+            doc.update_item(d.preview.clone());
+        }
+        doc
+    }
+    fn edit_target(&self, p: IntPoint) -> Option<(&AnnotationItem, EditHandle)> {
+        if self.showing_translated {
+            return None;
+        }
+        let selected = self
+            .image
+            .document
+            .items()
+            .iter()
+            .find(|v| Some(v.id) == self.selected);
+        if let Some(item) = selected {
+            if let Some((_, h)) = item_handles(item)
+                .into_iter()
+                .find(|(pt, _)| self.near(*pt, p))
+            {
+                return Some((item, h));
+            }
+            if item.hits(p) {
+                return Some((item, EditHandle::Box(ResizeHandle::Move)));
+            }
+        }
+        if self.tool.is_some() || !self.image.rect.contains(p) {
+            return None;
+        }
+        let id = self.image.document.hit_test(p)?;
+        Some((
+            self.image.document.items().iter().find(|v| v.id == id)?,
+            EditHandle::Box(ResizeHandle::Move),
+        ))
+    }
+    fn near(&self, a: IntPoint, b: IntPoint) -> bool {
+        let n = px(6., self.scale()) as u32;
+        a.x.abs_diff(b.x) <= n && a.y.abs_diff(b.y) <= n
+    }
+    fn selection_handle(&self, p: IntPoint) -> Option<ResizeHandle> {
+        let r = self.image.rect;
+        if self.crop_bounds.is_some() {
+            let n = px(6., self.scale()) as u32;
+            if (r.x..r.right()).contains(&p.x) {
+                return [(r.y, ResizeHandle::Top), (r.bottom(), ResizeHandle::Bottom)]
+                    .into_iter()
+                    .filter(|(y, _)| p.y.abs_diff(*y) <= n)
+                    .min_by_key(|(y, _)| p.y.abs_diff(*y))
+                    .map(|(_, handle)| handle);
+            }
+        } else if !self.pinned() && !r.is_empty() {
+            return handles(r)
+                .into_iter()
+                .find(|(pt, _)| self.near(*pt, p))
+                .map(|(_, h)| h);
+        }
+        None
+    }
+    fn cursor(&self) -> *const u16 {
+        use ResizeHandle::*;
+        let p = self.point();
+        if self.toolbar().hit(self.pointer).is_some() {
+            return IDC_HAND;
+        }
+        let handle = self
+            .item_drag
+            .as_ref()
+            .map(|d| d.handle)
+            .or_else(|| self.selection_handle(p).map(EditHandle::Box))
+            .or_else(|| self.edit_target(p).map(|(_, h)| h));
+        match handle {
+            Some(EditHandle::Endpoint(_)) => {
+                let item = self.item_drag.as_ref().map(|d| &d.preview).or_else(|| {
+                    self.image
+                        .document
+                        .items()
+                        .iter()
+                        .find(|i| Some(i.id) == self.selected)
+                });
+                match item.map(|i| &i.kind) {
+                    Some(bs_core::AnnotationKind::Arrow { start, end }) if start.x == end.x => {
+                        IDC_SIZENS
+                    }
+                    Some(bs_core::AnnotationKind::Arrow { start, end }) if start.y == end.y => {
+                        IDC_SIZEWE
+                    }
+                    Some(bs_core::AnnotationKind::Arrow { start, end })
+                        if (start.x < end.x) != (start.y < end.y) =>
+                    {
+                        IDC_SIZENESW
+                    }
+                    _ => IDC_SIZENWSE,
+                }
+            }
+            Some(EditHandle::Box(TopLeft | BottomRight)) => IDC_SIZENWSE,
+            Some(EditHandle::Box(TopRight | BottomLeft)) => IDC_SIZENESW,
+            Some(EditHandle::Box(Top | Bottom)) => IDC_SIZENS,
+            Some(EditHandle::Box(Left | Right)) => IDC_SIZEWE,
+            Some(EditHandle::Box(Move)) => IDC_SIZEALL,
+            None if self.image.rect.contains(p) && self.tool.is_none() => IDC_SIZEALL,
+            _ => IDC_CROSS,
+        }
+    }
+    fn commit_text(&mut self, child: HWND) -> Result<()> {
+        // A click or Ctrl+Enter can precede the last posted EN_CHANGE.
+        super::win_text::layout(self, false)?;
+        let gesture = self.gesture.as_ref().ok_or("文字标注已结束")?;
+        if let Some(kind) =
+            super::win_text::committed(child, gesture.points[0], self.text_raster_scale)?
+        {
+            let item = AnnotationItem {
+                id: self.next_id,
+                kind,
+                style: gesture.style,
+            };
+            if !self.image.document.push_gesture(item) {
+                return Err("无法保存文字标注".into());
+            }
+            self.next_id += 1;
+            self.changed();
+        }
+        Ok(())
+    }
+    fn finish_text(&mut self, commit: bool) -> bool {
+        let Some(child) = self.edit.as_ref().map(|edit| edit.0) else {
+            return true;
+        };
+        if commit && let Err(error) = self.commit_text(child) {
+            self.status = error;
+            return false;
+        }
+        self.edit = None;
+        self.font = None;
+        self.pattern = None;
+        self.edit_box = None;
+        self.gesture = None;
+        true
+    }
+    fn press(&mut self, hwnd: HWND) -> Result<Flow> {
+        self.pressed = self.toolbar().hit(self.pointer).map(|cell| cell.button);
+        if self.pressed.is_some() {
+            capture_press(hwnd);
+            return Ok(Flow::Continue);
+        }
+        self.click(hwnd)
+    }
+    fn up(&mut self, hwnd: HWND) -> Result<Flow> {
+        if let Some(button) = self.pressed.take() {
+            if release_press(hwnd)
+                && self
+                    .toolbar()
+                    .hit(self.pointer)
+                    .is_some_and(|cell| cell.button == button)
+            {
+                return self.click(hwnd);
+            }
+        } else if self.dragging() {
+            self.release();
+        }
+        Ok(Flow::Continue)
+    }
+    fn click(&mut self, hwnd: HWND) -> Result<Flow> {
+        let style_click = self
+            .toolbar()
+            .hit(self.pointer)
+            .is_some_and(|c| matches!(c.button, Button::Color(_) | Button::Stroke(_)));
+        if !style_click && !self.finish_text(true) {
+            return Ok(Flow::Continue);
+        }
+        let p = self.point();
+        let r = self.image.rect;
+        let layout = self.toolbar();
+        if let Some(cell) = layout.hit(self.pointer) {
+            if !cell.enabled {
+                return Ok(Flow::Continue);
+            }
+            match cell.button {
+                Button::Cancel => return Ok(Flow::Cancel),
+                Button::Action(a) => return Ok(Flow::Done(a)),
+                Button::Undo => {
+                    if self.image.document.undo() {
+                        self.changed();
+                    }
+                }
+                Button::Tool(t) => {
+                    self.selected = None;
+                    self.tool = if self.tool == Some(t) { None } else { Some(t) }
+                }
+                Button::Fill => self.style.filled = !self.style.filled,
+                Button::Color(i) => self.style.color = color(i),
+                Button::Emoji(i) => self.emoji = i,
+                Button::Stroke(i) => {
+                    self.style.stroke_width = STROKES[i];
+                    self.style.font_size = 14. + STROKES[i] * 2.;
+                }
+            }
+            if style_click && self.edit.is_some() {
+                super::win_text::layout(self, true)?;
+                unsafe {
+                    SetFocus(self.edit.as_ref().unwrap().0);
+                }
+            }
+            return Ok(Flow::Continue);
+        }
+        if layout.contains(self.pointer) {
+            return Ok(Flow::Continue);
+        }
+        if self.translating || self.waiting {
+            return Ok(Flow::Continue);
+        }
+        let selection_handle = self.selection_handle(p);
+        if !self.showing_translated
+            && (self.crop_bounds.is_none() || selection_handle.is_none())
+            && let Some((item, handle)) = self.edit_target(p)
+        {
+            let item = item.clone();
+            self.selected = Some(item.id);
+            self.item_drag = Some(ItemDrag {
+                start: p,
+                preview: item.clone(),
+                original: item,
+                handle,
+            });
+            unsafe {
+                SetCapture(hwnd);
+            }
+            return Ok(Flow::Continue);
+        }
+        if self.pinned() && selection_handle.is_none() && (!r.contains(p) || self.tool.is_none()) {
+            return Ok(Flow::Continue);
+        }
+        self.selected = None;
+        if let Some(h) = selection_handle {
+            self.drag = Some(Drag::Resize(p, r, h))
+        } else if r.contains(p)
+            && !self.showing_translated
+            && let Some(tool) = self.tool
+        {
+            self.gesture = Some(Gesture {
+                tool,
+                points: vec![p],
+                style: AnnotationStyle {
+                    font_size: self.style.font_size * self.scale(),
+                    ..self.style
+                },
+                content: if tool == Tool::Emoji {
+                    EMOJI[self.emoji].into()
+                } else {
+                    String::new()
+                },
+            });
+            if tool == Tool::Text {
+                let child = unsafe {
+                    CreateWindowExW(
+                        0,
+                        w!("EDIT"),
+                        w!(""),
+                        WS_VISIBLE
+                            | WS_CHILD
+                            | (ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL) as u32,
+                        self.pointer.x,
+                        self.pointer.y,
+                        1,
+                        1,
+                        hwnd,
+                        null_mut(),
+                        null_mut(),
+                        null(),
+                    )
+                };
+                if child.is_null() {
+                    return Err("无法打开文字输入框".into());
+                }
+                self.edit = Some(NativeWindow(child));
+
+                unsafe {
+                    SendMessageW(
+                        child,
+                        windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT,
+                        0,
+                        0,
+                    );
+                    if SetWindowSubclass(child, Some(edit_proc), 1, 0) == 0 {
+                        return Err("无法初始化输入法".into());
+                    }
+                }
+                super::win_text::layout(self, true)?;
+                unsafe {
+                    SetFocus(child);
+                }
+                return Ok(Flow::Continue);
+            }
+        } else if r.contains(p) && !self.editing_image() {
+            self.drag = Some(Drag::Resize(p, r, ResizeHandle::Move))
+        } else {
+            self.drag = Some(if r.is_empty() && !self.editing_image() {
+                Drag::Pending(p, self.hover_region())
+            } else {
+                Drag::New(p)
+            });
+        }
+        unsafe {
+            SetCapture(hwnd);
+        }
+        Ok(Flow::Continue)
+    }
+    fn motion(&mut self) {
+        let p = self.point();
+        let bounds = self
+            .crop_bounds
+            .unwrap_or_else(|| self.image.source.bounds());
+        if let Some(d) = &mut self.item_drag {
+            d.preview.clone_from(&d.original);
+            let (dx, dy) = (p.x - d.start.x, p.y - d.start.y);
+            match d.handle {
+                EditHandle::Endpoint(end) => {
+                    d.preview.adjust_endpoint(end, p, self.image.rect);
+                }
+                EditHandle::Box(ResizeHandle::Move) => {
+                    let b = d.original.bounds();
+                    let limit = |n: i32, min: i32, max: i32| n.clamp(min.min(0), max.max(0));
+                    d.preview.translate(
+                        limit(
+                            dx,
+                            self.image.rect.x - b.x,
+                            self.image.rect.right() - b.right(),
+                        ),
+                        limit(
+                            dy,
+                            self.image.rect.y - b.y,
+                            self.image.rect.bottom() - b.bottom(),
+                        ),
+                    );
+                }
+                EditHandle::Box(h) => {
+                    d.preview.resize(h, dx, dy, self.image.rect);
+                }
+            }
+            return;
+        }
+        if let Some(Drag::Pending(start, _)) = self.drag {
+            if p.x.abs_diff(start.x).saturating_add(p.y.abs_diff(start.y)) <= 4 {
+                return;
+            }
+            self.drag = Some(Drag::New(start));
+        }
+        if let Some(drag) = &self.drag {
+            let mut r = match *drag {
+                Drag::Pending(_, _) => return,
+                Drag::New(start) => IntRect::from_points(start, p),
+                Drag::Resize(start, r, ResizeHandle::Top) if self.crop_bounds.is_some() => {
+                    let top = (r.y + p.y - start.y).clamp(bounds.y, r.bottom() - 1);
+                    IntRect::new(r.x, top, r.width, r.bottom() - top)
+                }
+                Drag::Resize(start, r, ResizeHandle::Bottom) if self.crop_bounds.is_some() => {
+                    let bottom = (r.bottom() + p.y - start.y).clamp(r.y + 1, bounds.bottom());
+                    IntRect::new(r.x, r.y, r.width, bottom - r.y)
+                }
+                Drag::Resize(start, r, h) => {
+                    apply_handle_drag(r, h, p.x - start.x, p.y - start.y, bounds)
+                }
+            };
+            if self.editing_image() && !self.pinned() {
+                r.x = 0;
+                r.width = bounds.width
+            }
+            if self.image.rect != r {
+                self.image.rect = r;
+                self.changed();
+            }
+        }
+        if self.edit.is_none()
+            && let Some(g) = &mut self.gesture
+            && matches!(
+                g.tool,
+                Tool::Rectangle | Tool::Ellipse | Tool::Arrow | Tool::Brush | Tool::Mosaic
+            )
+        {
+            let p = IntPoint::new(
+                p.x.clamp(self.image.rect.x, self.image.rect.right() - 1),
+                p.y.clamp(self.image.rect.y, self.image.rect.bottom() - 1),
+            );
+            if g.points.last() != Some(&p) {
+                g.points.push(p)
+            }
+        }
+    }
+    fn release(&mut self) {
+        self.motion();
+        if let Some(d) = self.item_drag.take()
+            && self.image.document.update_item(d.preview)
+        {
+            self.changed();
+        }
+        if let Some(Drag::Pending(_, Some(candidate))) = self.drag.take() {
+            self.image.rect = candidate;
+            self.changed();
+        }
+        if self.edit.is_none()
+            && let Some(g) = self.gesture.take()
+            && self.image.document.push_gesture(g.item(self.next_id))
+        {
+            self.next_id += 1;
+            self.changed();
+        }
+        unsafe {
+            ReleaseCapture();
+        }
+    }
+}
+enum Flow {
+    Continue,
+    Cancel,
+    Done(Action),
+    Recognized(RecognizedText),
+}
+pub fn run(
+    snapshot: bs_platform::DesktopSnapshot,
+    service: tokio::sync::mpsc::UnboundedSender<crate::commands::Command>,
+    export: impl FnMut(Action, &mut SelectionImage, Option<RecognizedText>) -> Result<()>,
+) -> Result<Option<(Action, SelectionImage)>> {
+    let desktop = snapshot.bounds;
+    let mut editor = Editor::new(Source::Desktop(snapshot), desktop, String::new());
+    editor.candidates = bs_platform::capture_window_candidates(desktop);
+    session(
+        editor,
+        NativeWindow::popup(desktop, 0)?,
+        Some(service),
+        export,
+    )
+}
+fn session(
+    s: Editor,
+    window: NativeWindow,
+    service: Option<tokio::sync::mpsc::UnboundedSender<crate::commands::Command>>,
+    export: impl FnMut(Action, &mut SelectionImage, Option<RecognizedText>) -> Result<()>,
+) -> Result<Option<(Action, SelectionImage)>> {
+    let hwnd = window.0;
+    let canvas = Canvas::new(s.screen)?;
+    window.show(true);
+    unsafe {
+        SetFocus(hwnd);
+        InvalidateRect(hwnd, null(), 0);
+    }
+    message_loop(s, &window, canvas, service, export)
+}
+
+fn message_loop(
+    mut s: Editor,
+    window: &NativeWindow,
+    mut canvas: Canvas,
+    service: Option<tokio::sync::mpsc::UnboundedSender<crate::commands::Command>>,
+    mut export: impl FnMut(Action, &mut SelectionImage, Option<RecognizedText>) -> Result<()>,
+) -> Result<Option<(Action, SelectionImage)>> {
+    let hwnd = window.0;
+    let mut jobs = service.map(super::overlay_jobs::Jobs::new);
+    loop {
+        let mut msg = MSG::default();
+        match unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } {
+            -1 => return Err("截图消息循环已中断".into()),
+            0 => return Ok(None),
+            _ => {}
+        }
+        let revision = s.revision;
+        let mut flow = Flow::Continue;
+        let is_main = msg.hwnd == hwnd;
+        let old_pointer = s.pointer;
+        if is_main
+            && matches!(
+                msg.message,
+                WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_LBUTTONDBLCLK
+            )
+        {
+            s.pointer = IntPoint::new(msg.lParam as i16 as i32, (msg.lParam >> 16) as i16 as i32);
+        }
+        match msg.message {
+            super::overlay_jobs::READY if is_main => {
+                if let Some(result) = jobs.as_mut().and_then(|j| j.take()) {
+                    match result {
+                        Ok(super::overlay_jobs::Outcome::Image(frame)) => {
+                            s.cache_translation(frame)
+                        }
+                        Ok(super::overlay_jobs::Outcome::Text(text)) => {
+                            flow = Flow::Recognized(text);
+                        }
+                        Err(error) => {
+                            s.status = error;
+                            s.translating = false;
+                            s.waiting = false;
+                        }
+                    }
+                }
+            }
+            TEXT_CHANGED
+                if is_main && s.edit.as_ref().is_some_and(|e| e.0 == msg.lParam as HWND) =>
+            {
+                super::win_text::layout(&mut s, false)?;
+            }
+            WM_PAINT if is_main => {
+                canvas.paint(hwnd, &s)?;
+                continue;
+            }
+            WM_CLOSE | REQUEST_CLOSE if is_main => return Ok(None),
+            WM_KEYDOWN
+                if s.edit.as_ref().is_some_and(|e| {
+                    e.0 == msg.hwnd && edit_command(e.0, msg.wParam as u16).is_some()
+                }) =>
+            {
+                if s.finish_text(msg.wParam as u16 == VK_RETURN) {
+                    unsafe {
+                        SetFocus(hwnd);
+                    }
+                }
+            }
+            WM_KEYDOWN if is_main => {
+                let key = msg.wParam as u16;
+                let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+                if key == VK_ESCAPE && (s.waiting || s.translating) {
+                    flow = Flow::Cancel;
+                } else if key == VK_ESCAPE {
+                    return Ok(None);
+                }
+                if (s.translating || s.waiting) && key != VK_ESCAPE {
+                    continue;
+                }
+                if !ctrl
+                    && key == VK_C
+                    && (s.image.rect.is_empty() || s.dragging_selection())
+                    && let Some([r, g, b]) = canvas.sample(s.pointer)
+                {
+                    let value = format!("#{r:02X}{g:02X}{b:02X}");
+                    s.status = match crate::ui_bridge::with_clipboard(|c| c.set_text(value.clone()))
+                    {
+                        Ok(()) => format!("已复制色值 {value}"),
+                        Err(_) => "色值复制失败".into(),
+                    };
+                    s.notice_until =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                    unsafe {
+                        SetTimer(hwnd, 1, 2000, None);
+                    }
+                }
+                if !s.image.rect.is_empty() {
+                    match (ctrl, key) {
+                        (_, VK_RETURN) | (true, VK_C) => flow = Flow::Done(Action::Copy),
+                        (true, VK_S) => flow = Flow::Done(Action::Save),
+                        (false, VK_DELETE | VK_BACK) if !s.showing_translated => {
+                            if let Some(id) = s.selected.take()
+                                && s.image.document.remove_item(id)
+                            {
+                                s.changed();
+                            }
+                        }
+                        (true, VK_Z) if !s.showing_translated => {
+                            if s.image.document.undo() {
+                                s.changed();
+                            }
+                        }
+                        (false, VK_1..=VK_7) if !s.showing_translated => {
+                            s.tool = Some(TOOLS[(key - VK_1) as usize])
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WM_MOUSEWHEEL if is_main && s.editing_image() && !s.pinned() => {
+                if !s.finish_text(true) {
+                    continue;
+                }
+                let delta = (msg.wParam >> 16) as i16 as i32;
+                if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 {
+                    s.offset_x = (s.offset_x - delta)
+                        .clamp(0, (s.image.source.bounds().width - s.screen.width).max(0));
+                } else {
+                    s.offset = (s.offset - delta)
+                        .clamp(0, (s.image.source.bounds().height - s.screen.height).max(0));
+                }
+                if s.dragging_selection() {
+                    s.motion();
+                }
+            }
+            WM_TIMER if is_main && msg.wParam == 1 => {
+                if s.notice_until
+                    .is_some_and(|t| std::time::Instant::now() >= t)
+                {
+                    if !s.waiting && !s.translating {
+                        s.status.clear();
+                    }
+                    s.notice_until = None;
+                    unsafe {
+                        KillTimer(hwnd, 1);
+                    }
+                }
+            }
+            WM_RBUTTONDOWN if is_main || s.edit.as_ref().is_some_and(|e| e.0 == msg.hwnd) => {
+                if s.translating || s.waiting {
+                    flow = Flow::Cancel;
+                } else if s.edit.is_some() {
+                    s.finish_text(false);
+                    unsafe {
+                        SetFocus(hwnd);
+                    }
+                } else if s.item_drag.take().is_some()
+                    || s.drag.take().is_some()
+                    || s.gesture.take().is_some()
+                {
+                    unsafe {
+                        ReleaseCapture();
+                    }
+                } else if s.tool.take().is_some() {
+                    s.selected = None;
+                } else if !s.pinned() && !s.image.rect.is_empty() {
+                    s.changed();
+                    s.image.rect = IntRect::default();
+                    s.image.document = Default::default();
+                    s.selected = None;
+                } else {
+                    flow = Flow::Cancel;
+                }
+            }
+            WM_MOUSEMOVE if is_main => {
+                s.motion();
+                set_cursor(hwnd, s.cursor());
+                if !s.dragging() && !s.image.rect.is_empty() {
+                    let l = s.toolbar();
+                    if l.hit(s.pointer).map(|c| c.button) == l.hit(old_pointer).map(|c| c.button) {
+                        continue;
+                    }
+                }
+            }
+            WM_LBUTTONDOWN if is_main => flow = s.press(hwnd)?,
+            WM_LBUTTONUP if is_main => flow = s.up(hwnd)?,
+            WM_LBUTTONDBLCLK if is_main => {
+                if !s.image.rect.is_empty() && s.toolbar().contains(s.pointer) {
+                    flow = s.press(hwnd)?;
+                } else if s.tool.is_none() && s.image.rect.contains(s.point()) {
+                    flow = Flow::Done(Action::Copy);
+                } else {
+                    flow = s.click(hwnd)?;
+                }
+            }
+            _ => {
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                continue;
+            }
+        }
+        if s.revision != revision
+            && let Some(j) = &mut jobs
+        {
+            j.cancel();
+        }
+        match flow {
+            Flow::Cancel if s.translating || s.waiting => {
+                if let Some(j) = &mut jobs {
+                    j.cancel();
+                }
+                s.translating = false;
+                s.waiting = false;
+                s.status.clear();
+            }
+            Flow::Cancel => return Ok(None),
+            Flow::Recognized(text) => {
+                s.export_visible(Action::Ocr, Some(text), &mut export)?;
+                return Ok(Some((Action::Ocr, s.image)));
+            }
+            Flow::Done(Action::Translate) if s.toggle_cached_translation() => {}
+            Flow::Done(Action::Translate | Action::Ocr) if jobs.is_some() => {
+                let translate = matches!(flow, Flow::Done(Action::Translate));
+                s.tool = None;
+                s.selected = None;
+                let j = jobs.as_mut().expect("service available");
+                let frame = match s.visible_translation() {
+                    Some(frame) => Ok(frame.clone()),
+                    None => s.image.materialize(),
+                };
+                match frame.and_then(|f| j.start(hwnd, f, translate)) {
+                    Ok(()) => {
+                        s.translating = translate;
+                        s.waiting = !translate;
+                        s.status = if translate {
+                            "正在翻译…"
+                        } else {
+                            "正在识别文字…"
+                        }
+                        .into();
+                    }
+                    Err(e) => s.status = e,
+                }
+            }
+            Flow::Done(a) => match s.export_visible(a, None, &mut export) {
+                Ok(()) if s.pinned() && s.crop_bounds.is_none() && a == Action::Save => {}
+                Ok(()) => return Ok(Some((a, s.image))),
+                Err(e) => s.status = e,
+            },
+            Flow::Continue => {}
+        }
+        unsafe {
+            InvalidateRect(hwnd, null(), 0);
+        }
+    }
+}
+
+/// The standalone editor works in display coordinates. Only committed gestures are
+/// projected back onto the original resolution, so opening it never resamples an export.
+pub fn edit_pinned(
+    source: Source,
+    area: IntRect,
+    directory: &std::path::Path,
+) -> Result<Option<(Action, SelectionImage)>> {
+    let Source::Pinned(original) = source else {
+        return Err("缺少待编辑图像".into());
+    };
+    edit_image(original, area, Some(directory))
+}
+
+pub fn edit_scroll(
+    frame: CapturedFrame,
+    area: IntRect,
+) -> Result<Option<(Action, SelectionImage)>> {
+    edit_image(std::sync::Arc::new(frame), area, None)
+}
+
+fn editor_viewport(
+    area: IntRect,
+    source_width: u32,
+    source_height: u32,
+    dpi: f32,
+    crop: bool,
+) -> (IntRect, IntRect, f64) {
+    let max_w = (area.width - px(32., dpi)).max(1);
+    let max_h = (area.height - px(68., dpi)).max(1);
+    let toolbar = px(if crop { 144. } else { 108. }, dpi).min(max_h - 1);
+    let zoom = (f64::from((max_w - px(24., dpi)).max(1)) / f64::from(source_width))
+        .min(f64::from((max_h - toolbar - px(24., dpi)).max(1)) / f64::from(source_height))
+        .min(1.);
+    let w = (f64::from(source_width) * zoom).round().max(1.) as i32;
+    let h = (f64::from(source_height) * zoom).round().max(1.) as i32;
+    let width = (w + px(24., dpi)).max(px(680., dpi)).min(max_w);
+    let height = (h + toolbar + px(24., dpi)).max(px(360., dpi)).min(max_h);
+    let area = IntRect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let image_rect = IntRect::new((width - w) / 2, toolbar + (height - toolbar - h) / 2, w, h);
+    (area, image_rect, zoom)
+}
+
+fn edit_image(
+    original: std::sync::Arc<CapturedFrame>,
+    area: IntRect,
+    pin_directory: Option<&std::path::Path>,
+) -> Result<Option<(Action, SelectionImage)>> {
+    let dpi = monitor_scale(POINT {
+        x: area.x + area.width / 2,
+        y: area.y + area.height / 2,
+    });
+    let (area, image_rect, zoom) = editor_viewport(
+        area,
+        original.width,
+        original.height,
+        dpi,
+        pin_directory.is_none(),
+    );
+    let (width, height) = (area.width, area.height);
+    let (w, h) = (image_rect.width, image_rect.height);
+    let mut pixels =
+        bs_capture::overlay_ui::palette::SHELL.repeat(width as usize * height as usize);
+    for y in 0..h {
+        let sy = y as usize * original.height as usize / h as usize;
+        for x in 0..w {
+            let src = (sy * original.width as usize
+                + x as usize * original.width as usize / w as usize)
+                * 4;
+            let dst =
+                ((image_rect.y + y) as usize * width as usize + (image_rect.x + x) as usize) * 4;
+            pixels[dst..dst + 4].copy_from_slice(&original.rgba[src..src + 4]);
+        }
+    }
+    let display = bs_platform::CapturedFrame {
+        width: width as _,
+        height: height as _,
+        rgba: pixels,
+    };
+    let mut editor = Editor::new(
+        Source::Pinned(std::sync::Arc::new(display)),
+        area,
+        String::new(),
+    );
+    editor.image.rect = image_rect;
+    editor.text_raster_scale = 1. / zoom as f32;
+    editor.tool = Some(Tool::Rectangle);
+    if pin_directory.is_none() {
+        editor.crop_bounds = Some(image_rect);
+    }
+    let project = |image: &SelectionImage| {
+        let row = |y: i32| {
+            (i64::from(y - image_rect.y) * i64::from(original.height) / i64::from(h)) as i32
+        };
+        let top = row(image.rect.y);
+        let bottom = row(image.rect.bottom()).max(top + 1);
+        SelectionImage {
+            rect: IntRect::new(0, top, original.width as _, bottom - top),
+            source: Source::Pinned(original.clone()),
+            translated: None,
+            document: image
+                .document
+                .offset_copy(-image_rect.x, -image_rect.y)
+                .scaled_copy(1. / zoom as f32),
+        }
+    };
+    let result = session(
+        editor,
+        NativeWindow::editor(area)?,
+        None,
+        |action, image, _| {
+            if action == Action::Save
+                && let Some(directory) = pin_directory
+            {
+                super::native::save_png_dialog(directory, &project(image).materialize()?)?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(result.map(|(a, image)| (a, project(&image))))
+}
+
+#[cfg(test)]
+#[path = "win_review.rs"]
+mod review;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{capture::CaptureWork, commands::Command};
+    use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn hover_and_click_use_z_order_and_drag_uses_the_original_press() {
+        let screen = IntRect::new(0, 0, 900, 600);
+        let back = IntRect::new(40, 40, 400, 300);
+        let front = IntRect::new(100, 100, 150, 180);
+        let mut e = Editor::new(
+            Source::Desktop(bs_platform::DesktopSnapshot {
+                bounds: screen,
+                width: 900,
+                height: 600,
+                rgba: vec![],
+            }),
+            screen,
+            String::new(),
+        );
+        e.candidates = vec![front, back, screen];
+        let window = NativeWindow::popup(screen, 0).unwrap();
+        for (x, y, expected) in [(20, 20, screen), (50, 50, back), (101, 110, front)] {
+            e.pointer = IntPoint::new(x, y);
+            e.motion();
+            assert_eq!(e.preview_region(), expected);
+            assert!(e.toolbar().main.is_empty());
+        }
+        e.press(window.0).unwrap();
+        e.pointer.x -= 4; // Jitter into the window behind; the pressed candidate stays fixed.
+        e.motion();
+        assert_eq!(e.preview_region(), front);
+        assert!(e.image.rect.is_empty());
+        e.up(window.0).unwrap();
+        assert_eq!(e.image.rect, front);
+        assert!(!e.toolbar().main.is_empty());
+
+        e.image.rect = IntRect::default();
+        e.pointer = IntPoint::new(101, 110);
+        e.press(window.0).unwrap();
+        e.pointer = IntPoint::new(104, 112);
+        e.motion();
+        assert_eq!(e.image.rect, IntRect::new(101, 110, 3, 2));
+        assert!(e.dragging_selection());
+        e.pointer = IntPoint::new(103, 111);
+        e.up(window.0).unwrap();
+        assert_eq!(e.image.rect, IntRect::new(101, 110, 2, 1));
+        assert!(!e.dragging_selection());
+    }
+
+    #[test]
+    fn selection_stays_idle_and_explicit_ocr_can_cancel_and_retry() {
+        const WAIT: Duration = Duration::from_secs(5);
+        struct CloseOnExit(HWND);
+        impl Drop for CloseOnExit {
+            fn drop(&mut self) {
+                unsafe { PostMessageW(self.0, WM_CLOSE, 0, 0) };
+            }
+        }
+
+        let area = IntRect::new(0, 0, 900, 600);
+        let selection = IntRect::new(100, 80, 520, 340);
+        let mut editor = Editor::new(
+            Source::Desktop(bs_platform::DesktopSnapshot {
+                bounds: area,
+                width: area.width as u32,
+                height: area.height as u32,
+                rgba: vec![255; (area.width * area.height * 4) as usize],
+            }),
+            area,
+            String::new(),
+        );
+        editor.image.rect = selection;
+        let button = editor
+            .toolbar()
+            .cells
+            .into_iter()
+            .find(|cell| cell.button == Button::Action(Action::Ocr))
+            .unwrap()
+            .area;
+        editor.image.rect = IntRect::default();
+
+        // Feed the real Win32 message loop without showing or focusing the window.
+        let window = NativeWindow::popup(area, 0).unwrap();
+        let handle = window.0 as usize;
+        let canvas = Canvas::new(area).unwrap();
+        let (service, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (finished, completion) = mpsc::channel();
+        let mut recognized = None;
+        let result = thread::scope(|scope| {
+            let driver = scope.spawn(move || {
+                let hwnd = handle as HWND;
+                let _close = CloseOnExit(hwnd);
+                let post = |msg, key, x, y| {
+                    assert_ne!(unsafe { PostMessageW(hwnd, msg, key, (y << 16) | x) }, 0);
+                };
+                let (x, y) = (selection.x as isize, selection.y as isize);
+                let (right, bottom) = (selection.right() as isize, selection.bottom() as isize);
+                post(WM_LBUTTONDOWN, 1, x, y);
+                post(WM_MOUSEMOVE, 1, right, bottom);
+                post(WM_LBUTTONUP, 0, right, bottom);
+
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    // The command receiver stands in for the service. With no work
+                    // submitted here, the service cannot load an OCR engine.
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(400), commands.recv())
+                            .await
+                            .is_err(),
+                        "the idle selection submitted capture work"
+                    );
+                    let x = (button.x + button.width / 2) as isize;
+                    let y = (button.y + button.height / 2) as isize;
+                    for cancel in [true, false] {
+                        post(WM_LBUTTONDOWN, 1, x, y);
+                        post(WM_LBUTTONUP, 0, x, y);
+                        let command = tokio::time::timeout(WAIT, commands.recv()).await.unwrap();
+                        let Some(Command::CaptureWork(CaptureWork::Recognize(png, mut reply))) =
+                            command
+                        else {
+                            panic!("提取文字 did not submit a recognition request");
+                        };
+                        let image = bs_core::validate_image_payload(&png).unwrap();
+                        assert_eq!((image.width, image.height), (520, 340));
+                        if cancel {
+                            post(WM_KEYDOWN, VK_ESCAPE as usize, 0, 0);
+                            tokio::time::timeout(WAIT, reply.closed()).await.unwrap();
+                        } else {
+                            assert!(
+                                reply
+                                    .send(Ok(RecognizedText {
+                                        text: "识别结果".into(),
+                                        lines: Vec::new(),
+                                        engine: "测试 OCR".into(),
+                                    }))
+                                    .is_ok()
+                            );
+                        }
+                    }
+                });
+                completion.recv_timeout(WAIT).unwrap();
+            });
+            let result = message_loop(editor, &window, canvas, Some(service), |action, _, text| {
+                assert_eq!(action, Action::Ocr);
+                recognized = text;
+                Ok(())
+            });
+            let _ = finished.send(());
+            driver.join().unwrap();
+            result
+        });
+        let (action, image) = result.unwrap().unwrap();
+        assert_eq!(action, Action::Ocr);
+        assert_eq!(image.rect, selection);
+        assert_eq!(recognized.unwrap().text, "识别结果");
+    }
+
+    #[test]
+    fn editor_preview_stays_in_the_buffer_on_short_high_dpi_displays() {
+        for available in [
+            IntRect::new(0, 0, 1280, 800),
+            IntRect::new(-300, 0, 300, 240),
+        ] {
+            for crop in [true, false] {
+                let (window, image, _) = editor_viewport(available, 800, 32000, 4., crop);
+                assert!(!image.is_empty());
+                let client = IntRect::new(0, 0, window.width, window.height);
+                assert_eq!(client.intersect(image), Some(image));
+            }
+        }
+    }
+
+    #[test]
+    fn translation_clicks_reuse_the_image_until_the_selection_or_annotations_change() {
+        let area = IntRect::new(0, 0, 900, 500);
+        let mut editor = Editor::new(
+            Source::Desktop(bs_platform::DesktopSnapshot {
+                bounds: area,
+                width: area.width as u32,
+                height: area.height as u32,
+                rgba: vec![255; (area.width * area.height * 4) as usize],
+            }),
+            area,
+            String::new(),
+        );
+        editor.image.rect = IntRect::new(100, 80, 300, 180);
+        let translate = |editor: &mut Editor, requests: &mut u32| {
+            if !editor.toggle_cached_translation() {
+                *requests += 1;
+                editor.cache_translation(CapturedFrame {
+                    width: editor.image.rect.width as u32,
+                    height: editor.image.rect.height as u32,
+                    rgba: [24, 41, 66, 255]
+                        .repeat((editor.image.rect.width * editor.image.rect.height) as usize),
+                });
+            }
+        };
+        let label = |editor: &Editor| {
+            editor
+                .toolbar()
+                .cells
+                .into_iter()
+                .find(|cell| cell.button == Button::Action(Action::Translate))
+                .unwrap()
+                .label
+        };
+        let mut requests = 0;
+        translate(&mut editor, &mut requests);
+        assert_eq!(label(&editor), "查看原文");
+        assert!(
+            editor
+                .toolbar()
+                .cells
+                .iter()
+                .filter(|c| matches!(c.button, Button::Tool(_) | Button::Undo))
+                .all(|c| !c.enabled)
+        );
+        let pixels = editor.visible_translation().unwrap().rgba.as_ptr();
+        translate(&mut editor, &mut requests);
+        assert_eq!(label(&editor), "查看译图");
+        assert!(editor.visible_translation().is_none());
+        assert!(
+            editor
+                .toolbar()
+                .cells
+                .iter()
+                .any(|c| matches!(c.button, Button::Tool(_)) && c.enabled)
+        );
+        translate(&mut editor, &mut requests);
+        assert_eq!(editor.visible_translation().unwrap().rgba.as_ptr(), pixels);
+        assert_eq!(editor.revision, 0);
+        assert_eq!(requests, 1);
+
+        let origin = IntPoint::new(100, 80);
+        editor.drag = Some(Drag::Resize(origin, editor.image.rect, ResizeHandle::Move));
+        editor.pointer = IntPoint::new(116, 83);
+        editor.motion();
+        assert!(editor.visible_translation().is_none());
+        assert!(editor.cached_translation().is_none());
+        editor.drag = None;
+        translate(&mut editor, &mut requests);
+        translate(&mut editor, &mut requests);
+        editor.gesture = Some(Gesture {
+            tool: Tool::Rectangle,
+            points: vec![IntPoint::new(138, 106), IntPoint::new(170, 152)],
+            style: editor.style,
+            content: String::new(),
+        });
+        editor.pointer = IntPoint::new(170, 152);
+        editor.release();
+        assert_eq!(label(&editor), "翻译");
+        assert_eq!(editor.revision, 2);
+        translate(&mut editor, &mut requests);
+        assert_eq!(requests, 3);
+    }
+
+    #[test]
+    fn long_editor_crop_handles_keep_full_width_and_cannot_cross() {
+        let area = IntRect::new(0, 0, 800, 500);
+        let mut editor = Editor::new(
+            Source::Pinned(std::sync::Arc::new(CapturedFrame {
+                width: 800,
+                height: 500,
+                rgba: vec![255; 800 * 500 * 4],
+            })),
+            area,
+            String::new(),
+        );
+        let bounds = IntRect::new(350, 100, 100, 300);
+        editor.crop_bounds = Some(bounds);
+        editor.image.rect = bounds;
+        let top = IntPoint::new(375, 100);
+        assert_eq!(editor.selection_handle(top), Some(ResizeHandle::Top));
+        editor.drag = Some(Drag::Resize(top, bounds, ResizeHandle::Top));
+        editor.pointer = IntPoint::new(405, 130);
+        editor.motion();
+        assert_eq!(editor.image.rect, IntRect::new(350, 130, 100, 270));
+        editor.pointer = IntPoint::new(405, 450);
+        editor.motion();
+        assert_eq!(editor.image.rect, IntRect::new(350, 399, 100, 1));
+    }
+
+    #[test]
+    fn overlay_and_editor_remain_visible_and_capturable_after_focus_loss() {
+        let area = IntRect::new(0, 0, 800, 500);
+        let window = NativeWindow::popup(area, 0).unwrap();
+        let editor = NativeWindow::editor(area).unwrap();
+        for hwnd in [window.0, editor.0] {
+            // Show outside the virtual desktop without activation to exercise visibility.
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    -30000,
+                    -30000,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+            let mut affinity = u32::MAX;
+            assert_ne!(unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }, 0);
+            assert_eq!(affinity, WDA_NONE);
+            unsafe {
+                SendMessageW(hwnd, WM_ACTIVATE, WA_INACTIVE as _, 0);
+                SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
+                assert_ne!(IsWindowVisible(hwnd), 0);
+            }
+        }
+    }
+
+    /// Runs on a private Win32 desktop, so focus/capture never reaches the user's session.
+    #[test]
+    fn isolated_native_overlay() {
+        if std::env::var("BABELSNAP_PRIVATE_DESKTOP_TEST").as_deref() != Ok("1") {
+            return;
+        }
+        let area = IntRect::new(0, 0, 1024, 680);
+        let window = NativeWindow::popup(area, 0).unwrap();
+        let frame = bs_platform::DesktopSnapshot {
+            bounds: area,
+            width: 1024,
+            height: 680,
+            rgba: vec![255; 1024 * 680 * 4],
+        };
+        let mut e = Editor::new(Source::Desktop(frame), area, String::new());
+        window.show(true);
+        e.image.rect = IntRect::new(40, 40, 800, 380);
+        e.tool = Some(Tool::Rectangle);
+        e.style.filled = true;
+        e.pointer = IntPoint::new(100, 100);
+        e.click(window.0).unwrap();
+        e.pointer = IntPoint::new(200, 180);
+        e.release();
+        e.tool = None;
+        e.pointer = IntPoint::new(134, 145);
+        e.click(window.0).unwrap();
+        e.pointer = IntPoint::new(143, 152);
+        e.motion();
+        assert_eq!(e.image.document.items()[0].bounds().x, 100);
+        assert_eq!(e.preview_doc().items()[0].bounds().x, 109);
+        e.release();
+        let mut canvas = Canvas::new(area).unwrap();
+        canvas.paint(window.0, &e).unwrap();
+        assert_eq!(canvas.sample(e.pointer), Some([255; 3]));
+        assert!(e.image.document.undo());
+        assert_eq!(
+            e.image.document.items()[0].bounds(),
+            IntRect::new(100, 100, 100, 80)
+        );
+        e.pointer = IntPoint::new(200, 180);
+        e.click(window.0).unwrap();
+        e.pointer = IntPoint::new(212, 190);
+        e.motion();
+        e.release();
+        assert_eq!(e.image.document.items()[0].bounds().width, 112);
+        assert!(e.image.document.undo());
+        assert!(e.image.document.remove_item(e.selected.unwrap()));
+        assert!(e.image.document.undo());
+        e.tool = Some(Tool::Text);
+        e.pointer = IntPoint::new(350, 160);
+        e.click(window.0).unwrap();
+        let child = e.edit.as_ref().unwrap().0;
+        unsafe {
+            SendMessageW(child, WM_IME_STARTCOMPOSITION, 0, 0);
+            assert_eq!(edit_command(child, VK_RETURN), None);
+            SendMessageW(child, WM_IME_ENDCOMPOSITION, 0, 0);
+            assert_eq!(edit_command(child, VK_RETURN), None);
+            assert_eq!(edit_command(child, VK_ESCAPE), Some(false));
+            SetWindowTextW(child, w!("中文选词"));
+        }
+        e.finish_text(true);
+        assert!(
+            matches!(&e.image.document.items()[1].kind,bs_core::AnnotationKind::LaidOutText{text,..} if text=="中文选词")
+        );
+        e.click(window.0).unwrap();
+        e.finish_text(false);
+        assert_eq!(e.image.document.items().len(), 2);
+        super::super::win_scroll_host::test_native_layer(area);
+    }
+}

@@ -1,0 +1,224 @@
+use std::{
+    io,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+    time::Duration,
+};
+
+use bs_core::APP_NAME;
+use bs_platform::{TrayCommand, TrayConfig, TrayHandle};
+use slint::{
+    CloseRequestResponse, ComponentHandle, Timer, Weak,
+    winit_030::{WinitWindowAccessor, winit},
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::{MainWindow, commands::Command, ui_bridge};
+
+#[derive(Default)]
+pub(crate) struct TrayState {
+    handle: Option<Box<dyn TrayHandle>>,
+    english: bool,
+    pub initialized: bool,
+}
+
+impl TrayState {
+    pub fn is_supported(&self) -> bool {
+        self.handle.as_ref().is_some_and(|tray| tray.is_supported())
+    }
+
+    pub fn set_language(&mut self, english: bool) {
+        if self.english != english {
+            self.english = english;
+            if let Some(tray) = &self.handle {
+                let _ = tray.set_language(english);
+            }
+        }
+    }
+
+    pub fn take_handle(&mut self) -> Option<Box<dyn TrayHandle>> {
+        self.handle.take()
+    }
+}
+
+pub(crate) type SharedTray = Arc<Mutex<TrayState>>;
+
+pub(crate) fn bind_close(window: &MainWindow, tray: SharedTray, quitting: Arc<AtomicBool>) {
+    let weak = window.as_weak();
+    window.window().on_close_requested(move || {
+        if let Some(window) = weak.upgrade()
+            && window.get_ready()
+            && window.get_settings().close_to_tray
+            && tray.lock().expect("tray state poisoned").is_supported()
+            && !quitting.load(Ordering::Acquire)
+        {
+            let weak = window.as_weak();
+            // Slint applies HideWindow after the callback returns.
+            Timer::single_shot(Duration::ZERO, move || {
+                if weak.upgrade().is_some_and(|ui| !ui.window().is_visible()) {
+                    bs_platform::trim_working_set();
+                }
+            });
+        } else {
+            quit(&quitting);
+        }
+        CloseRequestResponse::HideWindow
+    });
+}
+
+pub(crate) fn start_tray(
+    window: &MainWindow,
+    tray: SharedTray,
+    quitting: Arc<AtomicBool>,
+    sender: UnboundedSender<Command>,
+) -> io::Result<Option<JoinHandle<()>>> {
+    let weak = window.as_weak();
+    let callback = Arc::new(move |command| match command {
+        TrayCommand::OpenWindow => wake(&weak, &quitting),
+        TrayCommand::UnloadLocalModel => {
+            let _ = sender.send(Command::UnloadLocalRuntime);
+        }
+        #[cfg(target_os = "macos")]
+        TrayCommand::Capture => {
+            let _ = weak.upgrade_in_event_loop(|ui| ui.invoke_capture_now());
+        }
+        #[cfg(target_os = "macos")]
+        TrayCommand::ToggleSelection => {
+            let _ = weak
+                .upgrade_in_event_loop(|ui| ui.invoke_selection_pause(!ui.get_selection_paused()));
+        }
+        TrayCommand::Quit => {
+            let quitting = quitting.clone();
+            let _ = slint::invoke_from_event_loop(move || quit(&quitting));
+        }
+    });
+    let english = ui_bridge::english(window);
+    let setup = move || {
+        let result = tray_config(english)
+            .and_then(|config| bs_platform::start_tray(config, callback).map_err(io::Error::other));
+        let mut state = tray.lock().expect("tray state poisoned");
+        if let Ok(Some(handle)) = result {
+            let _ = handle.set_language(state.english);
+            state.handle = Some(handle);
+        } else if let Err(error) = result {
+            eprintln!("{APP_NAME}: {error}");
+        }
+        state.initialized = true;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        setup();
+        Ok(None)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::thread::Builder::new()
+            .name("babelsnap-tray-setup".into())
+            .spawn(setup)
+            .map(Some)
+    }
+}
+
+fn tray_config(english: bool) -> io::Result<TrayConfig> {
+    let pixels = slint::Image::load_from_data(include_bytes!("../assets/icon.png"), Some("png"))
+        .ok()
+        .and_then(|image| image.to_rgba8())
+        .ok_or_else(|| io::Error::other("could not decode the embedded tray icon"))?;
+    Ok(TrayConfig {
+        tooltip: APP_NAME.into(),
+        icon_rgba: pixels.as_bytes().into(),
+        icon_width: pixels.width(),
+        icon_height: pixels.height(),
+        #[cfg(target_os = "macos")]
+        icon_png: include_bytes!("../assets/icon.png").to_vec(),
+        icon_ico: include_bytes!("../assets/icon.ico").to_vec(),
+        english,
+    })
+}
+
+pub(crate) fn quit(quitting: &AtomicBool) {
+    if !quitting.swap(true, Ordering::AcqRel)
+        && let Err(error) = slint::quit_event_loop()
+    {
+        eprintln!("{APP_NAME}: {error}");
+    }
+}
+
+pub(crate) fn wake(window: &Weak<MainWindow>, quitting: &Arc<AtomicBool>) {
+    let quitting = quitting.clone();
+    let _ = window.upgrade_in_event_loop(move |window| {
+        if !quitting.load(Ordering::Acquire)
+            && let Err(error) = show(&window, true)
+        {
+            eprintln!("{APP_NAME}: {error}");
+        }
+    });
+}
+
+pub(crate) fn show(window: &MainWindow, focus: bool) -> Result<(), slint::PlatformError> {
+    #[cfg(target_os = "windows")]
+    if !window.window().is_visible() {
+        // Slint retains the last outer position when it destroys a hidden native window.
+        let position = window.window().position();
+        let size = window.window().size();
+        if size.width > 0
+            && size.height > 0
+            && let Some((x, y)) =
+                bs_platform::clamp_window_position(position.x, position.y, size.width, size.height)
+        {
+            window
+                .window()
+                .set_position(slint::PhysicalPosition::new(x, y));
+        }
+    }
+    window.show()?;
+    if (focus || cfg!(target_os = "windows"))
+        && window
+            .window()
+            .with_winit_window(|native| prepare_native_window(native, focus))
+            .is_none()
+    {
+        let weak = window.as_weak();
+        // Slint may defer native window creation until the event loop's next resume.
+        slint::spawn_local(async move {
+            if let Some(window) = weak.upgrade()
+                && let Ok(native) = window.window().winit_window().await
+                && window.window().is_visible()
+            {
+                prepare_native_window(&native, focus);
+            }
+        })
+        .map_err(|error| slint::PlatformError::OtherError(Box::new(error)))?;
+    }
+    Ok(())
+}
+
+fn prepare_native_window(native: &winit::window::Window, focus: bool) {
+    if focus && native.is_minimized() == Some(true) {
+        native.set_minimized(false);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = native.window_handle()
+            && let RawWindowHandle::Win32(handle) = handle.as_raw()
+        {
+            crate::capture::set_brand_icon(handle.hwnd.get() as _);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(position) = native.outer_position() {
+        let size = native.outer_size();
+        if let Some((x, y)) =
+            bs_platform::clamp_window_position(position.x, position.y, size.width, size.height)
+        {
+            native.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+        }
+    }
+    if focus {
+        native.focus_window();
+    }
+}

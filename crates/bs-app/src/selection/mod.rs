@@ -1,0 +1,374 @@
+mod queue;
+mod settings;
+#[cfg(test)]
+mod tests;
+mod windows;
+use crate::{
+    commands::TranslationOutcome,
+    controller::{AppError, AppResult, AppService},
+};
+use bs_core::{
+    ModelKind, ModuleId, SelectionSettings, SelectionTriggerMode,
+    selection::{ActionKind, SelectionInput, SelectionTriggerStateMachine},
+};
+use bs_platform::{
+    GlobalHotkeyHost, PlatformError, SelectionHookHost, SelectionSample, SelectionTarget,
+};
+pub(crate) use queue::{Display, Status, Update};
+use queue::{Queue, Request};
+pub(crate) use settings::{Change, paint_settings};
+use std::{sync::Arc, time::Instant};
+use tokio::sync::mpsc::UnboundedSender;
+pub(crate) use windows::{Floating, window_attributes};
+
+pub(crate) const MODULE: ModuleId = ModuleId::SelectionTranslate;
+pub(crate) enum Operation {
+    Change(Change),
+    Recording(bool),
+    RefreshApps,
+    Hover(u64),
+    Retry(u64, Option<String>, Option<String>),
+    Dismiss(u64),
+}
+pub(crate) struct Coordinator {
+    hook: SelectionHookHost,
+    hotkey: GlobalHotkeyHost,
+    epoch: u64,
+    recording: bool,
+    rejected_shortcut: Option<Status>,
+    listen: bool,
+    settings: Option<SelectionSettings>,
+    machine: SelectionTriggerStateMachine,
+    gesture_target: Option<SelectionTarget>,
+    origin: Instant,
+    queue: Queue,
+    hover: Option<Request>,
+    updates: UnboundedSender<Update>,
+}
+impl Coordinator {
+    pub fn new(updates: UnboundedSender<Update>, listen: bool) -> Self {
+        Self {
+            hook: Default::default(),
+            hotkey: Default::default(),
+            epoch: 0,
+            recording: false,
+            rejected_shortcut: None,
+            listen,
+            settings: None,
+            machine: Default::default(),
+            gesture_target: None,
+            origin: Instant::now(),
+            queue: Default::default(),
+            hover: None,
+            updates,
+        }
+    }
+    pub fn sync(&mut self, service: &AppService) -> AppResult<Status> {
+        self.queue.cancel();
+        self.hover = None;
+        self.machine = Default::default();
+        self.gesture_target = None;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.hook.disable();
+        self.hotkey.unregister_all();
+        self.settings = None;
+        let s = service.settings.selection()?;
+        if !service.settings.labs()?.is_enabled(MODULE) || !s.enabled || s.is_paused {
+            return Ok(Status::Notice("selection-paused"));
+        }
+        if self.recording && s.mode == SelectionTriggerMode::SelectThenHotkey {
+            return Ok(Status::Notice("selection-recording"));
+        }
+        let mode = s.mode;
+        self.settings = Some(s.clone());
+        let tx = self.updates.clone();
+        let epoch = self.epoch;
+        let callback = Arc::new(move |sample| {
+            let _ = tx.send(Update::Input(epoch, sample));
+        });
+        if self.listen {
+            if mode == SelectionTriggerMode::SelectThenHotkey {
+                if let Err(error) = self.hotkey.register(
+                    2,
+                    &s.hotkey,
+                    Arc::new(move |_| {
+                        if let Some(sample) = bs_platform::foreground_sample() {
+                            callback(sample)
+                        }
+                    }),
+                ) {
+                    self.hotkey.unregister_all();
+                    return Ok(match error {
+                        PlatformError::Unavailable(_) if cfg!(target_os = "macos") => {
+                            Status::Notice("selection-mac-access")
+                        }
+                        PlatformError::HotkeyConflict => Status::HotkeyConflict {
+                            shortcut: s.hotkey,
+                            retained: false,
+                        },
+                        PlatformError::Unavailable(msg)
+                            if cfg!(target_os = "linux") && msg.contains("Portal") =>
+                        {
+                            Status::Notice("selection-portal")
+                        }
+                        PlatformError::Unsupported(_) => Status::Notice("selection-unsupported"),
+                        _ => Status::Notice("selection-hotkey-failed"),
+                    });
+                }
+            } else if let Err(error) = self.hook.configure(Some(&s), callback) {
+                if cfg!(target_os = "linux")
+                    && matches!(error, bs_platform::PlatformError::Unavailable(_))
+                {
+                    return Ok(Status::Notice("selection-use-hotkey"));
+                }
+                if cfg!(target_os = "macos") {
+                    return Ok(Status::Notice("selection-mac-access"));
+                }
+                return Ok(Status::Notice(if cfg!(windows) {
+                    "selection-hooks-failed"
+                } else {
+                    "selection-unsupported"
+                }));
+            }
+        }
+        Ok(Status::Notice(match mode {
+            SelectionTriggerMode::SelectThenHotkey => "selection-hotkey",
+            SelectionTriggerMode::DoubleCtrlC => "selection-keyboard",
+            SelectionTriggerMode::HoldModifierDrag => "selection-both",
+            _ => "selection-mouse",
+        }))
+    }
+    pub fn session_id(&self) -> u64 {
+        self.queue.session_id
+    }
+    pub async fn shutdown(&mut self) {
+        self.hook.disable();
+        self.hotkey.unregister_all();
+        self.queue.cancel();
+        self.queue.drain().await;
+    }
+    /// Reports whether the controller needs to publish a new settings snapshot.
+    pub fn operation(
+        &mut self,
+        op: Operation,
+        service: &Arc<AppService>,
+        emit: &impl Fn(Display),
+    ) -> AppResult<bool> {
+        match op {
+            Operation::Change(change) => {
+                if let Change::Hotkey(key) = &change
+                    && self.recording
+                    && self.listen
+                    && cfg!(any(windows, target_os = "linux", target_os = "macos"))
+                    && !service.settings.selection()?.is_paused
+                    && service.settings.labs()?.is_enabled(MODULE)
+                    && let Err(error) =
+                        GlobalHotkeyHost::default().register(2, key, Arc::new(|_| {}))
+                {
+                    let status = match error {
+                        PlatformError::HotkeyConflict => Status::HotkeyConflict {
+                            shortcut: key.clone(),
+                            retained: true,
+                        },
+                        _ => Status::Notice("selection-shortcut-retained"),
+                    };
+                    self.rejected_shortcut = Some(status);
+                    return Ok(true);
+                }
+                change.save(service)?;
+                emit(Display::Close);
+                emit(Display::Status(self.sync(service)?));
+                return Ok(true);
+            }
+            Operation::Recording(v) => {
+                if v != self.recording {
+                    self.recording = v;
+                    emit(Display::Close);
+                    let status = self.sync(service)?;
+                    let status = if v {
+                        status
+                    } else {
+                        self.rejected_shortcut.take().unwrap_or(status)
+                    };
+                    emit(Display::Status(status));
+                }
+            }
+            Operation::RefreshApps => match bs_platform::list_running_visible_apps() {
+                Ok(apps) => emit(Display::Apps(apps)),
+                Err(_) => emit(Display::notice("selection-apps-failed")),
+            },
+            Operation::Hover(id) if id == self.queue.generation => {
+                if let Some(request) = self.hover.take() {
+                    self.queue
+                        .submit(service.clone(), request, self.updates.clone())
+                }
+            }
+            Operation::Retry(id, target, model_id) if id == self.queue.session_id => {
+                if let Some(mut req) = self.queue.request.clone() {
+                    let changed = if let Some(model_id) = &model_id {
+                        if req.text.is_none() {
+                            return Ok(false);
+                        }
+                        let snapshot = service.snapshot()?;
+                        let asset = snapshot.pool.asset(model_id)?;
+                        if asset.kind != ModelKind::Translation || !snapshot.model_ready(asset) {
+                            return Err(AppError::Message("selection-translation-failed"));
+                        }
+                        let mut binding = snapshot.pool.bindings()[&MODULE].clone();
+                        binding.translation_model_id.clone_from(model_id);
+                        service.select_module_binding(binding, true)?;
+                        true
+                    } else {
+                        false
+                    };
+                    if let Some(t) = target {
+                        req.target = t;
+                    }
+                    req.model_id = model_id;
+                    self.queue.retry(service.clone(), req, self.updates.clone());
+                    return Ok(changed);
+                }
+            }
+            Operation::Dismiss(id) if id == self.queue.session_id => {
+                self.queue.cancel();
+                self.hover = None;
+                emit(Display::Close);
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+    fn input(
+        &mut self,
+        service: &Arc<AppService>,
+        sample: SelectionSample,
+        emit: &impl Fn(Display),
+    ) -> AppResult<()> {
+        if self.settings.is_none() {
+            return Ok(());
+        }
+        if matches!(
+            sample.input,
+            SelectionInput::Down | SelectionInput::OtherButtonDown
+        ) && (self.hover.is_some() || self.queue.request.is_some())
+        {
+            emit(Display::Outside(sample.point));
+        }
+        if sample.input == SelectionInput::OtherButtonDown {
+            return Ok(());
+        }
+        let Some(app) = bs_platform::app_info(sample.target) else {
+            self.machine = Default::default();
+            self.gesture_target = None;
+            if sample.input == SelectionInput::Hotkey {
+                emit(Display::notice("selection-target"));
+            }
+            return Ok(());
+        };
+        self.trigger(service, sample, app, emit)
+    }
+    fn trigger(
+        &mut self,
+        service: &Arc<AppService>,
+        sample: SelectionSample,
+        app: bs_core::selection::ForegroundAppInfo,
+        emit: &impl Fn(Display),
+    ) -> AppResult<()> {
+        let Some(settings) = &self.settings else {
+            return Ok(());
+        };
+        if self.gesture_target != Some(sample.target) {
+            self.machine = Default::default();
+            self.gesture_target = Some(sample.target);
+        }
+        let time = sample
+            .time
+            .saturating_duration_since(self.origin)
+            .as_millis() as u64;
+        let Some(action) = self
+            .machine
+            .handle(settings, &app, sample.input, sample.point, time)
+        else {
+            return Ok(());
+        };
+        let req = Request {
+            sample: SelectionSample {
+                point: action.position,
+                ..sample
+            },
+            app,
+            direct: action.kind == ActionKind::DirectCopy,
+            text: None,
+            target: service.binding(MODULE)?.target_language,
+            model_id: None,
+        };
+        if action.kind == ActionKind::Hover {
+            self.queue.cancel();
+            self.hover = Some(req);
+            emit(Display::Hover(self.queue.generation, action.position));
+        } else {
+            self.hover = None;
+            self.queue
+                .submit(service.clone(), req, self.updates.clone());
+        }
+        Ok(())
+    }
+    pub fn update(
+        &mut self,
+        update: Update,
+        service: &Arc<AppService>,
+        emit: &impl Fn(Display),
+    ) -> AppResult<bool> {
+        match update {
+            Update::Input(epoch, sample) if epoch == self.epoch => {
+                self.input(service, sample, emit)?
+            }
+            Update::Acquired(id, text) if id == self.queue.generation => {
+                if let Some(req) = &mut self.queue.request {
+                    req.text = Some(text.clone());
+                    emit(Display::Busy(
+                        self.queue.session_id,
+                        req.sample.point,
+                        text,
+                        req.target.clone(),
+                    ));
+                }
+            }
+            Update::Finished(id, result) if id == self.queue.generation => match result {
+                Ok(entry) => {
+                    let history_id = service.record_translation(&entry)?;
+                    emit(Display::Done(
+                        self.queue.session_id,
+                        TranslationOutcome { entry, history_id },
+                    ));
+                    return Ok(true);
+                }
+                Err(e) => {
+                    let code = match e {
+                        AppError::Message(code) => code,
+                        AppError::Storage(
+                            bs_storage::StorageError::TranslationModelUnconfirmed(_),
+                        )
+                        | AppError::Provider(bs_providers::ProviderError::ConfirmationRequired(
+                            _,
+                        )) => "selection-confirm",
+                        _ => "selection-translation-failed",
+                    };
+                    let notify = self.queue.request.as_ref().is_some_and(|req| {
+                        req.text.is_none()
+                            && self.settings.as_ref().is_some_and(|settings| {
+                                matches!(
+                                    settings.mode,
+                                    SelectionTriggerMode::SelectThenHotkey
+                                        | SelectionTriggerMode::SelectionHoverIcon
+                                )
+                            })
+                    });
+                    emit(Display::Failed(self.queue.session_id, code, notify));
+                }
+            },
+            _ => {}
+        }
+        Ok(false)
+    }
+}

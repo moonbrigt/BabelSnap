@@ -1,0 +1,261 @@
+mod capture;
+mod commands;
+mod controller;
+mod desktop;
+mod feedback;
+mod hotkey_recorder;
+mod io_ui;
+mod io_work;
+mod jobs;
+mod labels;
+mod model_files;
+mod model_view;
+mod models;
+mod pool_ui;
+mod selection;
+mod translation_ui;
+mod ui_bridge;
+mod ui_events;
+mod view_model;
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    cell::Cell,
+    io,
+    process::ExitCode,
+    rc::Rc,
+    sync::{Arc, OnceLock, atomic::AtomicBool},
+    time::{Duration, Instant},
+};
+
+use bs_core::{APP_NAME, APP_VERSION, CliOptions, parse_cli_args};
+use bs_platform::{
+    PlatformId, SingleInstanceOutcome, acquire_single_instance, current_platform,
+    current_process_rss_bytes, platform_label,
+};
+use bs_storage::AppDataPaths;
+use slint::{BackendSelector, ComponentHandle, SharedString, Timer, TimerMode, Weak};
+use {bs_capture as _, bs_docs as _, bs_ocr as _};
+
+slint::include_modules!();
+
+fn main() -> ExitCode {
+    let started = Instant::now();
+    bs_platform::enable_per_monitor_dpi_awareness();
+    match parse_cli_args(std::env::args_os().skip(1)) {
+        Ok(CliOptions::Help) => {
+            println!(
+                "{APP_NAME} {APP_VERSION}\n\
+                 Usage: bs-app [--isolated] [--data-root <path>] [--smoke-exit-ms <ms> | --smoke-tray-exit-ms <ms>]\n\
+                 --isolated                 Require an explicit data directory\n\
+                 --data-root <path>         Override the data directory\n\
+                 --smoke-exit-ms <ms>       Report startup and RSS, then exit after the delay\n\
+                 --smoke-tray-exit-ms <ms>  Report foreground and tray RSS, then exit\n\
+                 -h, --help                Show this help"
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(CliOptions::Run {
+            startup,
+            smoke_exit_ms,
+            smoke_tray_exit_ms,
+        }) => match AppDataPaths::resolve(&startup) {
+            Ok(paths) => match run_app(paths, smoke_exit_ms, smoke_tray_exit_ms, started) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("{APP_NAME}: {error}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(error) => argument_error(&error.to_string()),
+        },
+        Err(error) => argument_error(&error),
+    }
+}
+
+fn argument_error(error: &str) -> ExitCode {
+    eprintln!("{APP_NAME}: {error}\nTry --help for usage.");
+    ExitCode::from(2)
+}
+
+fn run_app(
+    paths: AppDataPaths,
+    smoke_exit_ms: Option<u64>,
+    smoke_tray_exit_ms: Option<u64>,
+    started: Instant,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let quitting = Arc::new(AtomicBool::new(false));
+    let primary_window = Arc::new(OnceLock::<Weak<MainWindow>>::new());
+    let wake_window = primary_window.clone();
+    let wake_quitting = quitting.clone();
+    let outcome = acquire_single_instance(
+        &paths.data_root,
+        Arc::new(move || {
+            if let Some(window) = wake_window.get() {
+                desktop::wake(window, &wake_quitting);
+            }
+            // Earlier wake signals are covered by the primary's initial show.
+        }),
+    )?;
+    let SingleInstanceOutcome::Primary(_instance) = outcome else {
+        return Ok(());
+    };
+
+    let connection = ui_bridge::Connection::start(paths.clone())?;
+    let mut backend =
+        BackendSelector::new().with_winit_window_attributes_hook(selection::window_attributes);
+    if std::env::var_os("SLINT_BACKEND").is_none() {
+        backend = backend.renderer_name("software".into());
+    }
+    backend.select()?;
+    let window = MainWindow::new()?;
+    window.set_app_version(APP_VERSION.into());
+    window.set_architecture(format!("{} · {}", platform_label(), std::env::consts::ARCH).into());
+    window.set_data_root(paths.data_root.to_string_lossy().as_ref().into());
+    window.set_is_isolated(paths.is_isolated);
+    window.set_cjk_font_family(
+        match current_platform() {
+            PlatformId::Windows => "Microsoft YaHei UI",
+            PlatformId::Linux => "Noto Sans CJK SC",
+            PlatformId::MacOs => "PingFang SC",
+            PlatformId::Other => "",
+        }
+        .into(),
+    );
+
+    let ready_at = Arc::new(OnceLock::new());
+    let tray = desktop::SharedTray::default();
+    connection.attach(&window, started, ready_at.clone(), tray.clone());
+    desktop::bind_close(&window, tray.clone(), quitting.clone());
+    desktop::show(&window, false)?;
+    let startup_ms = started.elapsed().as_millis();
+    let _ = primary_window.set(window.as_weak());
+    let tray_setup =
+        desktop::start_tray(&window, tray.clone(), quitting.clone(), connection.sender())?;
+    let _rss_timer = rss_timer(&window);
+    let smoke = Rc::new(Cell::new(Ok(())));
+    let _tray_smoke = if let Some(delay) = smoke_tray_exit_ms {
+        smoke.set(Err("tray smoke did not finish"));
+        Some(tray_smoke(
+            &window,
+            tray.clone(),
+            quitting,
+            startup_ms,
+            delay,
+            smoke.clone(),
+        ))
+    } else {
+        if let Some(delay) = smoke_exit_ms {
+            smoke.set(Err("could not measure workbench startup and RSS"));
+            let smoke = smoke.clone();
+            Timer::single_shot(Duration::from_millis(delay), move || {
+                if let (Some(ready_ms), Some(rss_mb)) = (ready_at.get(), rss_megabytes()) {
+                    println!(
+                        "BABELSNAP_SMOKE platform={} startup_ms={startup_ms} rss_mb={rss_mb} ready_ms={ready_ms}",
+                        platform_label()
+                    );
+                    smoke.set(Ok(()));
+                }
+                desktop::quit(&quitting);
+            });
+        }
+        None
+    };
+    let result = slint::run_event_loop_until_quit();
+    let hide = window.hide();
+    drop(connection);
+    if let Some(worker) = tray_setup {
+        let _ = worker.join();
+    }
+    let handle = tray.lock().expect("tray state poisoned").take_handle();
+    drop(handle);
+    result?;
+    hide?;
+    smoke.get().map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn rss_timer(window: &MainWindow) -> Timer {
+    let weak = window.as_weak();
+    let rss_timer = Timer::default();
+    rss_timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+        if let Some(window) = weak.upgrade()
+            && window.window().is_visible()
+            && window.get_active_page() == UiPage::General
+            && !window.get_pool_open()
+        {
+            window.set_rss_label(rss_label());
+        }
+    });
+    rss_timer
+}
+
+fn tray_smoke(
+    window: &MainWindow,
+    tray: desktop::SharedTray,
+    quitting: Arc<AtomicBool>,
+    startup_ms: u128,
+    delay: u64,
+    smoke: Rc<Cell<Result<(), &'static str>>>,
+) -> Rc<Timer> {
+    let window = window.as_weak();
+    let timer = Rc::new(Timer::default());
+    let weak_timer = Rc::downgrade(&timer);
+    // Let the native window render and wait for tray registration before measuring.
+    timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+        let supported = {
+            let tray = tray.lock().expect("tray state poisoned");
+            if !tray.initialized {
+                return;
+            }
+            tray.is_supported()
+        };
+        if let Some(timer) = weak_timer.upgrade() {
+            timer.stop();
+        }
+        if !supported {
+            smoke.set(Err("tray smoke requires an active system tray"));
+            desktop::quit(&quitting);
+            return;
+        }
+        let Some((window, fg_rss_mb)) = window.upgrade().zip(rss_megabytes()) else {
+            smoke.set(Err("tray smoke could not measure foreground RSS"));
+            desktop::quit(&quitting);
+            return;
+        };
+        if window.hide().is_err() {
+            smoke.set(Err("tray smoke could not hide the main window"));
+            desktop::quit(&quitting);
+            return;
+        }
+        bs_platform::trim_working_set();
+        let quitting = quitting.clone();
+        let smoke = smoke.clone();
+        Timer::single_shot(Duration::from_millis(delay), move || {
+            if let Some(bg_rss_mb) = rss_megabytes() {
+                println!(
+                    "BABELSNAP_TRAY_SMOKE platform={} startup_ms={startup_ms} fg_rss_mb={fg_rss_mb} bg_rss_mb={bg_rss_mb}",
+                    platform_label()
+                );
+                smoke.set(Ok(()));
+            } else {
+                smoke.set(Err("tray smoke could not measure background RSS"));
+            }
+            desktop::quit(&quitting);
+        });
+    });
+    timer
+}
+
+fn rss_megabytes() -> Option<String> {
+    let bytes = current_process_rss_bytes()?;
+    Some(format!("{:.2}", bytes as f64 / 1_000_000.0))
+}
+
+fn rss_label() -> SharedString {
+    rss_megabytes()
+        .map(|mb| format!("{mb} MB").into())
+        .unwrap_or_default()
+}

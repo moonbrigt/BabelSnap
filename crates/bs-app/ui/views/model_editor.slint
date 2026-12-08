@@ -1,0 +1,369 @@
+import { EditorState, EditValues, PresetGroup, PresetItem, ProviderChoice } from "../types.slint";
+import { DownloadProgress, I18n, Palette, Metrics, SettingInput, SettingPicker, Card, ChoiceButton, ActionButton, SectionTitle, Hint } from "../theme.slint";
+
+component Field inherits VerticalLayout {
+    in property <string> label;
+    spacing: 4px;
+    Hint { text: root.label; }
+    @children
+}
+
+component Presets inherits VerticalLayout {
+    in property <[PresetGroup]> groups;
+    callback apply(PresetItem);
+    spacing: 4px;
+    for group in root.groups: HorizontalLayout {
+        alignment: start;
+        spacing: 5px;
+        for preset in group.items: ActionButton {
+            label: preset.label;
+            activated => { root.apply(preset); }
+        }
+    }
+}
+
+export component ModelEditor inherits Card {
+    in property <EditorState> editor;
+    in property <[PresetGroup]> presets;
+    in property <[ProviderChoice]> providers;
+    in property <[string]> provider-names;
+    in property <int> provider-index;
+    in property <[string]> models;
+    in property <bool> loading;
+    in property <bool> saving;
+    in property <bool> testing;
+    private property <bool> dirty;
+    private property <string> name: root.editor.name;
+    private property <string> endpoint: root.editor.endpoint;
+    private property <string> remote: root.editor.remote;
+    private property <string> first;
+    private property <string> second;
+    private property <bool> keep-secret: root.editor.saved-secret && root.endpoint == root.editor.endpoint;
+    callback provider(string);
+    callback preset(PresetItem);
+    callback invalidated();
+    callback save(EditValues);
+    callback fetch(EditValues);
+    callback test(string);
+    callback cancel-test();
+
+    changed editor => {
+        root.name = root.editor.name;
+        root.endpoint = root.editor.endpoint;
+        root.remote = root.editor.remote;
+        root.first = "";
+        root.second = "";
+        root.dirty = false;
+    }
+    function values() -> EditValues {
+        return {
+            id: root.editor.id, provider: root.editor.provider, name: root.name,
+            endpoint: root.endpoint, remote: root.remote, first: root.first, second: root.second,
+        };
+    }
+    function credentials-changed() {
+        root.dirty = true;
+        root.invalidated();
+    }
+    VerticalLayout {
+        padding: Metrics.card-inset;
+        spacing: 12px;
+        if root.editor.id == "": Field {
+            label: I18n.t("服务类型", "Provider");
+            SettingPicker {
+                height: Metrics.h-lg;
+                model: root.provider-names;
+                current-index: root.provider-index;
+                enabled: !root.saving;
+                field-label: I18n.t("服务类型", "Provider");
+                selected => { root.provider(root.providers[self.current-index].key); }
+            }
+        }
+        if root.presets.length > 0: Presets {
+            groups: root.presets;
+            apply(preset) => {
+                if !root.saving {
+                    if preset.provider == root.editor.provider {
+                        if root.endpoint != preset.endpoint {
+                            root.first = "";
+                            root.second = "";
+                        }
+                        root.endpoint = preset.endpoint;
+                        if preset.remote != "" { root.remote = preset.remote; }
+                        root.credentials-changed();
+                    } else {
+                        root.preset(preset);
+                    }
+                }
+            }
+        }
+        if root.editor.editable-name: Field {
+            label: I18n.t("显示名称", "Display name");
+            SettingInput {
+                text <=> root.name;
+                enabled: !root.saving;
+                field-label: I18n.t("显示名称", "Display name");
+                edited => { root.dirty = true; }
+            }
+        }
+        if root.editor.show-endpoint: Field {
+            label: I18n.t("服务地址", "Endpoint");
+            SettingInput {
+                text <=> root.endpoint;
+                placeholder-text: root.editor.default-endpoint;
+                enabled: !root.saving;
+                field-label: I18n.t("服务地址", "Endpoint");
+                edited => {
+                    root.first = ""; root.second = "";
+                    root.credentials-changed();
+                }
+            }
+        }
+        if root.editor.field1-label != "": HorizontalLayout {
+            spacing: 10px;
+            Field {
+                label: root.editor.field1-label;
+                horizontal-stretch: 1;
+                SettingInput {
+                    text <=> root.first;
+                    input-type: InputType.password;
+                    enabled: !root.saving;
+                    field-label: root.editor.field1-label;
+                    placeholder-text: root.keep-secret ? I18n.t("已加密保存，留空保留", "Encrypted · leave blank to keep") : "";
+                    edited => { root.credentials-changed(); }
+                }
+            }
+            if root.editor.field2-label != "": Field {
+                label: root.editor.field2-label;
+                horizontal-stretch: 1;
+                SettingInput {
+                    text <=> root.second;
+                    input-type: InputType.password;
+                    enabled: !root.saving;
+                    field-label: root.editor.field2-label;
+                    placeholder-text: root.keep-secret ? I18n.t("已加密保存，留空保留", "Encrypted · leave blank to keep") : "";
+                    edited => { root.credentials-changed(); }
+                }
+            }
+        }
+        if root.editor.uses-remote: Field {
+            label: I18n.t("远程模型名称", "Remote model name");
+            HorizontalLayout {
+                spacing: 7px;
+                SettingInput {
+                    horizontal-stretch: 1;
+                    text <=> root.remote;
+                    enabled: !root.saving;
+                    field-label: I18n.t("远程模型名称", "Remote model name");
+                    edited => { root.dirty = true; }
+                }
+                if root.editor.can-fetch: ActionButton {
+                    label: root.loading ? I18n.t("正在拉取…", "Fetching…") : I18n.t("拉取模型", "Fetch models");
+                    enabled: !root.loading && !root.saving && !root.testing;
+                    activated => { root.fetch(root.values()); }
+                }
+            }
+            if root.models.length > 0: SettingPicker {
+                height: Metrics.h-lg;
+                model: root.models;
+                current-index: -1;
+                enabled: !root.saving;
+                field-label: I18n.t("选择已拉取的模型", "Select a fetched model");
+                selected => { root.remote = self.current-value; root.dirty = true; }
+            }
+        }
+        if root.editor.supports-region: Field {
+            label: I18n.t("服务区域（可选）", "Service region (optional)");
+            SettingInput {
+                text <=> root.remote;
+                enabled: !root.saving;
+                placeholder-text: root.editor.region-placeholder;
+                field-label: I18n.t("服务区域", "Service region");
+                edited => { root.dirty = true; }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            ActionButton {
+                large: true;
+                label: root.saving ? I18n.t("正在保存…", "Saving…") : I18n.t("保存", "Save");
+                primary: true;
+                enabled: !root.saving && !root.testing;
+                activated => { root.save(root.values()); }
+            }
+            if root.editor.can-test: ActionButton {
+                label: root.testing ? I18n.t("取消测试", "Cancel test") : I18n.t("测试连接", "Test connection");
+                enabled: root.testing || (!root.dirty && !root.saving && !root.loading);
+                activated => { if root.testing { root.cancel-test(); } else { root.test(root.editor.id); } }
+            }
+            if root.dirty && root.editor.can-test: Hint {
+                text: I18n.t("保存后可测试当前配置。", "Save to test this configuration.");
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component DiscoveryEditor inherits Card {
+    in property <[PresetGroup]> presets;
+    in property <[string]> models;
+    in property <bool> loading;
+    in property <bool> saving;
+    callback invalidated();
+    callback discover(string, string);
+    callback register(string, string, string);
+
+    VerticalLayout {
+        padding: Metrics.card-inset;
+        spacing: 12px;
+        Hint {
+            text: I18n.t("从回环地址发现 Ollama 或 LM Studio 模型，然后注册到当前模型池。",
+                "Discover models on a loopback Ollama or LM Studio server, then register one in this pool.");
+        }
+        Presets {
+            groups: root.presets;
+            apply(preset) => {
+                if !root.saving {
+                    endpoint.text = preset.endpoint;
+                    key.text = "";
+                    root.invalidated();
+                }
+            }
+        }
+        Field {
+            label: I18n.t("本机服务地址", "Local server URL");
+            endpoint := SettingInput {
+                text: root.presets.length > 0 ? root.presets[0].items[0].endpoint : "";
+                enabled: !root.saving;
+                field-label: I18n.t("本机服务地址", "Local server URL");
+                edited => { key.text = ""; root.invalidated(); }
+            }
+        }
+        Field {
+            label: I18n.t("API 密钥（可选）", "API key (optional)");
+            key := SettingInput {
+                input-type: InputType.password;
+                enabled: !root.saving;
+                field-label: I18n.t("API 密钥（可选）", "API key (optional)");
+                edited => { root.invalidated(); }
+            }
+        }
+        HorizontalLayout {
+            alignment: start;
+            ActionButton {
+                label: root.loading ? I18n.t("正在发现…", "Discovering…") : I18n.t("发现模型", "Discover models");
+                enabled: !root.loading && !root.saving;
+                activated => { root.discover(endpoint.text, key.text); }
+            }
+        }
+        if root.models.length > 0: Field {
+            label: I18n.t("发现的模型", "Discovered models");
+            choice := SettingPicker {
+                height: Metrics.h-lg;
+                model: root.models;
+                enabled: !root.saving;
+                current-index: -1;
+                field-label: I18n.t("发现的模型", "Discovered models");
+            }
+            HorizontalLayout {
+                alignment: start;
+                ActionButton {
+                    label: I18n.t("注册模型", "Register model");
+                    primary: true;
+                    enabled: !root.saving && choice.current-index >= 0;
+                    activated => { root.register(endpoint.text, choice.current-value, key.text); }
+                }
+            }
+        }
+    }
+}
+
+export component ModelFileEditor inherits Card {
+    in property <EditorState> editor;
+    in property <bool> downloading;
+    in property <bool> ocr;
+    in property <bool> saving;
+    in property <int> percent;
+    callback download(string, bool);
+    callback cancel();
+    callback import-file(string, string);
+    callback remove-file(string);
+    private property <bool> confirm-remove;
+
+    VerticalLayout {
+        padding: Metrics.card-inset;
+        spacing: 12px;
+        SectionTitle { text: root.editor.name; }
+        if root.editor.installed && root.editor.local-file != "": Hint { text: root.editor.local-file; }
+        if root.editor.package && !root.downloading: VerticalLayout {
+            spacing: 4px;
+            Hint {
+                text: root.editor.installed
+                    ? I18n.t("模型包已安装", "Model package installed")
+                    : I18n.t("模型包未安装：以下文件缺失或不完整。", "Model package not installed. These files are missing or incomplete.");
+            }
+            for name in root.editor.missing-files: Hint { text: name; }
+        }
+        if root.downloading: Hint {
+            text: I18n.t("正在下载", "Downloading") + (root.percent >= 0 ? " · " + root.percent + "%" : "");
+        }
+        if root.downloading: DownloadProgress { percent: root.percent; }
+        HorizontalLayout {
+            spacing: 7px;
+            alignment: start;
+            if root.editor.id != "" && (!root.editor.installed || root.editor.package) && !root.downloading && !root.confirm-remove: ActionButton {
+                label: root.editor.installed ? I18n.t("校验并补齐", "Verify and repair") : I18n.t("下载", "Download");
+                primary: true;
+                enabled: !root.saving;
+                activated => { root.download(root.editor.id, false); }
+            }
+            if root.editor.mirror && !root.editor.installed && !root.downloading: ActionButton {
+                label: I18n.t("使用镜像", "Use mirror");
+                activated => { root.download(root.editor.id, true); }
+            }
+            if root.downloading: ActionButton {
+                label: I18n.t("取消下载", "Cancel download");
+                activated => { root.cancel(); }
+            }
+            if (root.editor.installed || root.editor.package) && !root.downloading: ActionButton {
+                label: root.confirm-remove ? I18n.t("确认移除", "Confirm removal") : I18n.t("移除模型文件", "Remove model file");
+                danger: true;
+                enabled: !root.saving;
+                activated => {
+                    if root.confirm-remove {
+                        root.confirm-remove = false;
+                        root.remove-file(root.editor.id);
+                    } else {
+                        root.confirm-remove = true;
+                    }
+                }
+            }
+            if root.confirm-remove: ChoiceButton {
+                label: I18n.t("取消", "Cancel");
+                activated => { root.confirm-remove = false; }
+            }
+        }
+        if root.editor.package && !root.downloading: Hint {
+            text: I18n.t("手动导入时，粘贴包含模型包的文件夹路径，或粘贴单个 .onnx／字典文件路径。RapidOCR 还需本机 ONNX Runtime。", "Paste the path of a folder containing the model files, or the path of one .onnx or dictionary file. RapidOCR also needs ONNX Runtime.");
+        }
+        if !root.downloading && !root.confirm-remove: Field {
+            label: root.editor.package ? I18n.t("模型包文件或文件夹路径", "Model file or folder path") : root.ocr
+                ? I18n.t("ONNX 模型文件路径", "ONNX model file path")
+                : I18n.t("GGUF 模型文件路径", "GGUF model file path");
+            HorizontalLayout {
+                spacing: 8px;
+                path := SettingInput {
+                    horizontal-stretch: 1;
+                    field-label: root.editor.package ? I18n.t("模型包文件或文件夹路径", "Model file or folder path")
+                        : root.ocr ? I18n.t("ONNX 文件路径", "ONNX file path") : I18n.t("GGUF 文件路径", "GGUF file path");
+                }
+                ActionButton {
+                    label: I18n.t("导入", "Import");
+                    enabled: path.text != "" && !root.saving;
+                    activated => { root.import-file(root.editor.id, path.text); }
+                }
+            }
+        }
+    }
+}

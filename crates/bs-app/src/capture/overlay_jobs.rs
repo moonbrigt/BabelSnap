@@ -1,0 +1,100 @@
+use super::{CaptureWork, Result, coordinator::receive, image, work::RecognizedText};
+use crate::commands::Command;
+use bs_platform::CapturedFrame;
+use std::sync::mpsc;
+use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    UI::WindowsAndMessaging::{PostMessageW, WM_APP},
+};
+
+pub(super) const READY: u32 = WM_APP + 43;
+pub(super) enum Outcome {
+    Text(RecognizedText),
+    Image(CapturedFrame),
+}
+pub(super) type Reply = (u64, Result<Outcome>);
+
+/// Dropping the ticket wakes the waiting worker, which drops the service reply receiver.
+pub(super) struct Jobs {
+    service: UnboundedSender<Command>,
+    tx: mpsc::Sender<Reply>,
+    rx: mpsc::Receiver<Reply>,
+    ticket: Option<oneshot::Sender<()>>,
+    serial: u64,
+}
+impl Jobs {
+    pub fn new(service: UnboundedSender<Command>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            service,
+            tx,
+            rx,
+            ticket: None,
+            serial: 0,
+        }
+    }
+    pub fn cancel(&mut self) {
+        self.ticket.take();
+        self.serial += 1;
+    }
+    pub fn start(&mut self, hwnd: HWND, frame: CapturedFrame, translate: bool) -> Result<()> {
+        self.cancel();
+        let serial = self.serial;
+        let service = self.service.clone();
+        let tx = self.tx.clone();
+        let window = hwnd as usize;
+        let (stop, cancelled) = oneshot::channel();
+        self.ticket = Some(stop);
+        std::thread::Builder::new()
+            .name("capture-action".into())
+            .spawn(move || {
+                let work = async {
+                    let mut png = Vec::new();
+                    image::encode(&mut png, &frame)?;
+                    if translate {
+                        let (reply, rx) = oneshot::channel();
+                        service
+                            .send(Command::CaptureWork(CaptureWork::Translate(png, reply)))
+                            .map_err(|_| "翻译服务已关闭")?;
+                        let r = receive(rx).await?;
+                        if (r.translated_width, r.translated_height) != (frame.width, frame.height)
+                        {
+                            return Err("译图尺寸与选区不符".into());
+                        }
+                        Ok(Outcome::Image(CapturedFrame {
+                            width: r.translated_width,
+                            height: r.translated_height,
+                            rgba: r.translated_rgba,
+                        }))
+                    } else {
+                        let (reply, rx) = oneshot::channel();
+                        service
+                            .send(Command::CaptureWork(CaptureWork::Recognize(png, reply)))
+                            .map_err(|_| "识别服务已关闭")?;
+                        receive(rx).await.map(Outcome::Text)
+                    }
+                };
+                let result = match tokio::runtime::Builder::new_current_thread().build() {
+                    Ok(rt) => rt.block_on(async {
+                        tokio::select! { biased; _ = cancelled => None, r = work => Some(r) }
+                    }),
+                    Err(_) => Some(Err("无法启动截图工作线程".into())),
+                };
+                if let Some(result) = result
+                    && tx.send((serial, result)).is_ok()
+                {
+                    unsafe {
+                        PostMessageW(window as HWND, READY, 0, 0);
+                    }
+                }
+            })
+            .map_err(|_| "无法启动截图工作线程")?;
+        Ok(())
+    }
+    pub fn take(&mut self) -> Option<Result<Outcome>> {
+        self.rx
+            .try_iter()
+            .find_map(|(serial, result)| (serial == self.serial).then_some(result))
+    }
+}

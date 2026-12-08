@@ -1,0 +1,89 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  ORT_VERSION: "1.29.0"
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Verify formatting, lints, and tests
+        shell: pwsh
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+
+      - name: Build Windows Release binary
+        shell: pwsh
+        run: cargo build --release --locked -p bs-app
+
+      - name: Package portable Windows archive with ONNX Runtime
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $stage = Join-Path $env:RUNNER_TEMP "BabelSnap-$tag-windows-x64"
+          $ortZip = Join-Path $env:RUNNER_TEMP "onnxruntime-win-x64-$env:ORT_VERSION.zip"
+          $ortDir = Join-Path $env:RUNNER_TEMP "ort-extract"
+          $distDir = Join-Path $PWD "dist"
+          New-Item -ItemType Directory -Force -Path $stage, $ortDir, $distDir | Out-Null
+
+          Copy-Item "target\release\bs-app.exe" (Join-Path $stage "BabelSnap.exe") -Force
+          Copy-Item "LICENSE" (Join-Path $stage "LICENSE") -Force
+          Copy-Item "README.md" (Join-Path $stage "README.md") -Force
+
+          $ortUrl = "https://github.com/microsoft/onnxruntime/releases/download/v$env:ORT_VERSION/onnxruntime-win-x64-$env:ORT_VERSION.zip"
+          Invoke-WebRequest -Uri $ortUrl -OutFile $ortZip
+          Expand-Archive -Path $ortZip -DestinationPath $ortDir -Force
+          $ortRoot = Join-Path $ortDir "onnxruntime-win-x64-$env:ORT_VERSION"
+          Copy-Item (Join-Path $ortRoot "lib\onnxruntime.dll") (Join-Path $stage "onnxruntime.dll") -Force
+          if (Test-Path (Join-Path $ortRoot "LICENSE")) {
+            Copy-Item (Join-Path $ortRoot "LICENSE") (Join-Path $stage "LICENSE-ONNXRUNTIME.txt") -Force
+          }
+
+          $zipName = "BabelSnap-$tag-windows-x64.zip"
+          $zipPath = Join-Path $distDir $zipName
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Encoding ascii (Join-Path $distDir "SHA256SUMS.txt")
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $sums = Join-Path $PWD "dist\SHA256SUMS.txt"
+          $exists = $true
+          gh release view "$env:RELEASE_TAG" *> $null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          if ($exists) {
+            gh release upload "$env:RELEASE_TAG" "$env:ZIP_PATH" "$sums" --clobber
+          } else {
+            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "$sums" `
+              --title "BabelSnap $env:RELEASE_TAG" `
+              --generate-notes
+          }

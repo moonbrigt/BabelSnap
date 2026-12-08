@@ -1,0 +1,47 @@
+import { UiPage } from "types.slint";
+import { Palette } from "theme.slint";
+
+component PageStroke inherits Path {
+    width: 16px;
+    height: 16px;
+    viewbox-width: 16;
+    viewbox-height: 16;
+    fill: transparent;
+    stroke-width: 1.35px;
+}
+
+export component PageIcon inherits Rectangle {
+    in property <UiPage> page;
+    in property <bool> model-pool;
+    in property <color> ink: Palette.muted;
+    width: 16px;
+    height: 16px;
+    if root.page == UiPage.capture: PageStroke {
+        stroke: root.ink;
+        commands: "M6 2H2V6 M10 2H14V6 M14 10V14H10 M6 14H2V10 M5.5 8H10.5 M8 5.5V10.5";
+    }
+    if root.page == UiPage.io: PageStroke {
+        stroke: root.ink;
+        commands: "M1 3.5H9 M5 1V3.5 M7.6 3.5Q7 8.6 1.5 11 M3 5.8Q4.4 8.6 7.4 9.6 M8.2 14.5L11.4 6.8 14.8 14.5 M9.4 12H13.5";
+    }
+    if root.page == UiPage.selection: PageStroke {
+        stroke: root.ink;
+        commands: "M3 1.8L12.8 8.5 8.4 9.1 10.6 13.7 8.2 14.6 6.2 10.1 3.2 13Z";
+    }
+    if root.page == UiPage.history: PageStroke {
+        stroke: root.ink;
+        commands: "M14.2 8A6.2 6.2 0 1 1 1.8 8A6.2 6.2 0 1 1 14.2 8Z M8 4V8L11 9.6";
+    }
+    if root.page == UiPage.labs && !root.model-pool: PageStroke {
+        stroke: root.ink;
+        commands: "M5.3 1.6H10.7 M6.3 1.8V6.1L2.3 12.4Q1.6 14.2 3.6 14.2H12.4Q14.4 14.2 13.7 12.4L9.7 6.1V1.8 M4.6 9.3H11.4";
+    }
+    if root.page == UiPage.general: PageStroke {
+        stroke: root.ink;
+        commands: "M1.5 4.5H5 M8.5 4.5H14.5 M6.8 2.5A2 2 0 1 0 6.8 6.5A2 2 0 1 0 6.8 2.5Z M1.5 11.5H8.4 M12.4 11.5H14.5 M10.5 9.5A2 2 0 1 0 10.5 13.5A2 2 0 1 0 10.5 9.5Z";
+    }
+    if root.model-pool: PageStroke {
+        stroke: root.ink;
+        commands: "M1.4 5L8 1.8 14.6 5 8 8.3Z M1.4 8L8 11.3 14.6 8 M1.4 11.2L8 14.5 14.6 11.2";
+    }
+}

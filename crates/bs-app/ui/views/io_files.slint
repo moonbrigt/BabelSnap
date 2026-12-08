@@ -1,0 +1,233 @@
+import { ScrollView } from "std-widgets.slint";
+import { I18n, Palette, Metrics, SettingInput, TabStrip, SegmentedTab, Card, IconChoiceButton, ChoiceButton, Glyph, CopyButton, ActionButton, Badge, Hint } from "../theme.slint";
+
+export struct DocumentRow {
+    ticket: int, name: string, format: string, status: string,
+    pending: bool, busy: bool, cancelling: bool, complete: bool, failed: bool,
+}
+
+export global IoFiles {
+    in property <bool> native-picker;
+    in property <bool> image-selected;
+    in property <bool> image-busy;
+    in property <bool> has-image;
+    in property <image> original-image;
+    in property <image> translated-image;
+    in property <image> fitted-preview;
+    callback resize-preview(image, int, int);
+    in-out property <bool> show-original;
+    in-out property <float> zoom: 1;
+    in property <string> image-source;
+    in property <string> image-status;
+    in property <bool> document-can-submit: true;
+    in property <bool> has-completed;
+    in property <[DocumentRow]> documents;
+
+    callback pick-image();
+    callback paste-image();
+    callback clear-image();
+    callback translate-image();
+    callback extract-text();
+    callback copy-image() -> bool;
+    callback pin-image();
+    callback save-image();
+    callback pick-document();
+    callback choose-path(string, bool);
+    callback submit-document(int);
+    callback cancel-document(int);
+    callback open-document(int);
+    callback remove-document(int);
+    callback clear-completed();
+    callback open-results();
+}
+
+// Preserve path entry as a secondary chooser on platforms without a native dialog.
+component PathChooser inherits PopupWindow {
+    in property <bool> for-image;
+    width: 310px;
+    height: 104px;
+    Card { VerticalLayout {
+        padding: 12px; spacing: 6px;
+        entry := SettingInput { placeholder-text: I18n.t("文件路径", "File path"); accepted => { IoFiles.choose-path(self.text, root.for-image); root.close(); } }
+        ActionButton { label: I18n.t("打开文件", "Open file"); primary: true; enabled: entry.text != "";
+            activated => { IoFiles.choose-path(entry.text, root.for-image); root.close(); }
+        }
+    } }
+}
+
+component PasteButton inherits ActionButton {
+    width: 220px;
+    large: true;
+    label: I18n.t("从剪贴板中粘贴", "Paste from clipboard");
+    leading-inset: 35px;
+    Path {
+        x: (parent.width - caption-measure.preferred-width - 24px) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 16px; height: 16px; viewbox-width: 24; viewbox-height: 24;
+        stroke: Palette.ink; stroke-width: 1.8px;
+        commands: "M8 5 H5 V21 H19 V5 H16 M9 3 H15 V7 H9 Z M8 11 H16 M8 15 H14";
+    }
+    caption-measure := Text { visible: false; text: root.label; font-size: Metrics.body-type; font-weight: 500; }
+}
+
+component DropCard inherits Card {
+    in property <bool> for-image;
+    vertical-stretch: 1;
+    min-height: 240px;
+    function browse() {
+        if !IoFiles.native-picker { chooser.show(); }
+        else if root.for-image { IoFiles.pick-image(); } else { IoFiles.pick-document(); }
+    }
+    chooser := PathChooser { for-image: root.for-image; }
+    HorizontalLayout {
+        padding: 10px;
+        Rectangle {
+            horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
+            border-radius: 8px;
+            background: area.has-hover ? Palette.canvas : Palette.paper;
+            VerticalLayout {
+                alignment: center; spacing: 8px;
+                HorizontalLayout { alignment: center;
+                    Path { width: 64px; height: 52px; viewbox-width: 76; viewbox-height: 60;
+                        fill: Palette.canvas; stroke: Palette.muted; stroke-width: 1.8px;
+                        commands: "M23 47 H18 C10 47 5 41 5 34 C5 27 10 21 17 20 C19 10 27 5 37 5 C47 5 55 11 58 21 C66 21 71 27 71 34 C71 42 65 47 57 47 H51 M38 52 V25 M28 35 L38 25 L48 35";
+                    }
+                }
+                Text { text: root.for-image ? I18n.t("拖放图片", "Drag and drop") : I18n.t("拖放文档", "Drag and drop");
+                    color: Palette.ink; font-size: 18px; font-weight: 700; horizontal-alignment: center; }
+                Hint { text: root.for-image ? I18n.t("将图片拖放到此处，或点击浏览", "Drop an image here, or click to browse")
+                    : I18n.t("将文档拖放到此处，或点击浏览", "Drop a document here, or click to browse");
+                    horizontal-alignment: center; }
+            }
+            area := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.browse(); } }
+        }
+        Rectangle { width: 1px; Rectangle { y: parent.height * 0.12; height: parent.height * 0.76; background: Palette.line; } }
+        right := Rectangle {
+            horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
+            VerticalLayout {
+                alignment: center; padding-left: 8px; padding-right: 8px; spacing: 10px;
+                Hint { text: I18n.t("或选择一个文件", "Or choose a file"); horizontal-alignment: center; }
+                HorizontalLayout { alignment: center;
+                    ActionButton { width: 220px; large: true; primary: true; label: I18n.t("浏览文件", "Browse files"); activated => { root.browse(); } }
+                }
+                if root.for-image: HorizontalLayout { alignment: center;
+                    PasteButton { activated => { IoFiles.paste-image(); } }
+                }
+                Hint { min-width: 0px; text: root.for-image ? I18n.t("支持的文件类型：.jpg、.jpeg、.png、.webp、.bmp", "Supported file types: .jpg, .jpeg, .png, .webp, .bmp")
+                    : I18n.t("支持的文件类型：.docx、.pptx、.xlsx、.pdf（单个上限 50 MiB）", "Supported file types: .docx, .pptx, .xlsx, .pdf (50 MiB per file)");
+                    font-size: 12px; horizontal-alignment: center; }
+            }
+        }
+    }
+}
+
+component SmoothPreview inherits Image {
+    in property <image> full-image;
+    private property <{frame: image, w: int, h: int}> request: {
+        frame: full-image, w: round(self.width / 1phx), h: round(self.height / 1phx),
+    };
+    function refresh() { IoFiles.resize-preview(request.frame, request.w, request.h); }
+    init => { root.refresh(); }
+    changed request => { root.refresh(); }
+    source: IoFiles.fitted-preview.width > 0 ? IoFiles.fitted-preview : full-image;
+    image-fit: contain;
+    image-rendering: smooth;
+}
+
+export component ImageTranslationView inherits VerticalLayout {
+    in property <bool> can-translate;
+    private property <image> preview: IoFiles.show-original ? IoFiles.original-image : IoFiles.translated-image;
+    vertical-stretch: 1;
+    if !IoFiles.image-selected: DropCard { for-image: true; }
+    if IoFiles.image-selected: Card { vertical-stretch: 1;
+        VerticalLayout { padding: 12px; spacing: 10px;
+            toolbar := Rectangle {
+                private property <bool> wrap-actions: modes.preferred-width + actions.preferred-width + 8px > self.width;
+                height: wrap-actions ? 72px : 34px;
+                modes := TabStrip { x: 0px; y: 0px; width: self.preferred-width;
+                    SegmentedTab { compact: true; label: I18n.t("原位译图", "Translated"); selected: !IoFiles.show-original; enabled: IoFiles.has-image; activated => { IoFiles.show-original = false; } }
+                    SegmentedTab { compact: true; label: I18n.t("原图", "Original"); selected: IoFiles.show-original; enabled: IoFiles.original-image.width > 0; activated => { IoFiles.show-original = true; } }
+                }
+                actions := HorizontalLayout {
+                    x: toolbar.width - self.width; y: toolbar.wrap-actions ? 37px : 0px;
+                    width: self.preferred-width; height: Metrics.h-md; spacing: 4px;
+                    IconChoiceButton { icon-only: toolbar.width < 510px; glyph: Glyph.ocr-scan; label: I18n.t("提取文字", "Extract text"); enabled: IoFiles.image-source != ""; activated => { IoFiles.extract-text(); } }
+                    CopyButton { icon-only: toolbar.width < 510px; label: I18n.t("复制图片", "Copy image"); enabled: root.preview.width > 0; copy-requested => { return IoFiles.copy-image(); } }
+                    IconChoiceButton { icon-only: toolbar.width < 510px; glyph: Glyph.save; label: I18n.t("保存图片", "Save image"); enabled: root.preview.width > 0; activated => { IoFiles.save-image(); } }
+                    IconChoiceButton { icon-only: toolbar.width < 510px; glyph: Glyph.pin; label: I18n.t("钉图", "Pin"); enabled: IoFiles.has-image; activated => { IoFiles.pin-image(); } }
+                    IconChoiceButton { icon-only: toolbar.width < 510px; glyph: IoFiles.image-busy ? Glyph.close : Glyph.retry; label: IoFiles.image-busy ? I18n.t("取消", "Cancel") : I18n.t("重新翻译", "Retry");
+                        enabled: IoFiles.image-busy || root.can-translate; activated => { IoFiles.translate-image(); } }
+                    IconChoiceButton { icon-only: toolbar.width < 510px; glyph: Glyph.swap-image; label: I18n.t("换一张", "Clear"); activated => { IoFiles.clear-image(); } }
+                }
+            }
+            canvas := Rectangle { vertical-stretch: 1; clip: true; background: Palette.canvas; border-radius: 8px;
+                private property <length> natural-w: root.preview.width * 1phx;
+                private property <length> natural-h: root.preview.height * 1phx;
+                private property <float> fit: max(0, min(1, (self.width - 32px) / max(1px, natural-w), (self.height - 32px) / max(1px, natural-h)));
+                private property <length> image-w: natural-w * fit * IoFiles.zoom;
+                private property <length> image-h: natural-h * fit * IoFiles.zoom;
+                scroll := ScrollView {
+                    mouse-drag-pan-enabled: IoFiles.zoom > 1;
+                    content-width: max(canvas.width - 16px, canvas.image-w + 16px);
+                    content-height: max(canvas.height - 16px, canvas.image-h + 16px);
+                    SmoothPreview {
+                        x: (max(scroll.visible-width, scroll.content-width) - self.width) / 2;
+                        y: (max(scroll.visible-height, scroll.content-height) - self.height) / 2;
+                        width: canvas.image-w; height: canvas.image-h; full-image: root.preview;
+                    }
+                }
+                if IoFiles.image-busy || IoFiles.image-status != "": Rectangle {
+                    x: 12px; y: 12px; width: min(parent.width - 24px, status.preferred-width + 20px); height: 29px;
+                    background: Palette.paper; border-radius: 8px; border-width: 1px; border-color: Palette.line-strong;
+                    status := Hint { x: 10px; width: parent.width - 20px; height: parent.height; vertical-alignment: center;
+                        overflow: elide; text: IoFiles.image-busy ? I18n.t("正在识别与翻译…", "Recognizing and translating…") : IoFiles.image-status; }
+                }
+                if root.preview.width > 0: Rectangle {
+                    x: parent.width - self.width - 12px; y: parent.height - self.height - 12px;
+                    width: controls.preferred-width + 4px; height: 32px;
+                    background: Palette.paper; border-radius: 8px; border-width: 1px; border-color: Palette.line-strong;
+                    controls := HorizontalLayout { padding: 2px;
+                        ChoiceButton { compact: true; label: "−"; accessible-label: I18n.t("缩小", "Zoom out"); enabled: IoFiles.zoom > 1; activated => { IoFiles.zoom -= 0.5; } }
+                        ChoiceButton { compact: true; label: IoFiles.zoom == 1 ? I18n.t("适应", "Fit") : round(IoFiles.zoom * 100) + "%";
+                            accessible-label: I18n.t("适应画布", "Fit to canvas"); activated => { IoFiles.zoom = 1; } }
+                        ChoiceButton { compact: true; label: "+"; accessible-label: I18n.t("放大", "Zoom in"); enabled: IoFiles.zoom < 4; activated => { IoFiles.zoom += 0.5; } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component DocumentTranslationView inherits VerticalLayout {
+    in property <bool> can-translate;
+    chooser := PathChooser {}
+    vertical-stretch: 1; spacing: 8px;
+    if IoFiles.documents.length == 0: DropCard {}
+    HorizontalLayout { spacing: 6px;
+        if IoFiles.documents.length > 0: ActionButton { label: I18n.t("添加文档", "Browse files");
+            activated => { if IoFiles.native-picker { IoFiles.pick-document(); } else { chooser.show(); } }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        ActionButton { label: I18n.t("打开结果目录", "Open results folder"); activated => { IoFiles.open-results(); } }
+        if IoFiles.has-completed: ActionButton { label: I18n.t("清空已完成", "Clear completed"); activated => { IoFiles.clear-completed(); } }
+    }
+    if IoFiles.documents.length > 0: ScrollView { vertical-stretch: 1;
+        VerticalLayout { spacing: 8px; alignment: start;
+            for job in IoFiles.documents: Card {
+                VerticalLayout { padding: 14px; spacing: 8px;
+                    HorizontalLayout { spacing: 8px;
+                        VerticalLayout { alignment: center; Badge { label: job.format; } }
+                        Text { text: job.name; min-width: 0px; horizontal-stretch: 1; font-size: 15px; color: Palette.ink; vertical-alignment: center; overflow: elide; }
+                        if !job.failed: VerticalLayout { alignment: center; Badge { label: job.status; ready: job.complete; } }
+                        if job.failed: VerticalLayout { alignment: center; Badge { label: I18n.t("失败", "Failed"); } }
+                        if job.pending: ActionButton { label: I18n.t("开始翻译", "Translate"); enabled: root.can-translate && IoFiles.document-can-submit; activated => { IoFiles.submit-document(job.ticket); } }
+                        if job.busy: ChoiceButton { label: I18n.t("取消", "Cancel"); enabled: !job.cancelling; activated => { IoFiles.cancel-document(job.ticket); } }
+                        if job.complete: ActionButton { label: I18n.t("打开译文", "Open translation"); activated => { IoFiles.open-document(job.ticket); } }
+                        if !job.busy: ChoiceButton { label: I18n.t("移除", "Remove"); activated => { IoFiles.remove-document(job.ticket); } }
+                    }
+                    if job.failed: Hint { text: job.status; color: Palette.danger; }
+                }
+            }
+        }
+    }
+}

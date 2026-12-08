@@ -1,0 +1,39 @@
+[package]
+name = "bs-providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bs-core.workspace = true
+bs-platform.workspace = true
+bs-storage.workspace = true
+async-trait = "0.1"
+base64 = "0.22"
+encoding_rs = "0.8"
+getrandom = "0.4.3"
+hex = "0.4"
+hmac = "0.12"
+html-escape = "0.2"
+md-5 = "0.10"
+mime = "0.3"
+percent-encoding = "2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2", "charset", "multipart"] }
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+time = { version = "0.3", features = ["formatting", "macros"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-util = "0.7"
+url = "2"
+zeroize = "1.8.2"
+
+[dev-dependencies]
+tempfile = "3"
+time = { version = "0.3", features = ["parsing"] }
+tokio = { version = "1", features = ["io-util"] }
+
+[[test]]
+name = "local_llama"
+harness = false

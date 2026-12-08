@@ -1,0 +1,604 @@
+use super::{Result, image};
+#[cfg(windows)]
+use super::{
+    coordinator::SessionLease,
+    native::{hwnd, monitor_scale, wide, work_area},
+    win_overlay,
+};
+use crate::{PinWindow, commands::Command};
+use bs_core::IntPoint;
+#[cfg(windows)]
+use bs_core::IntRect;
+use bs_platform::CapturedFrame;
+use slint::{ComponentHandle, PhysicalSize, winit_030::WinitWindowAccessor};
+use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
+use tokio::sync::mpsc::UnboundedSender;
+#[cfg(windows)]
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+#[cfg(windows)]
+struct PinTranslation {
+    original: Arc<CapturedFrame>,
+    translated: Option<Arc<CapturedFrame>>,
+    showing_translated: bool,
+}
+
+#[cfg(windows)]
+impl PinTranslation {
+    fn new(original: Arc<CapturedFrame>) -> Self {
+        Self {
+            original,
+            translated: None,
+            showing_translated: false,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        if self.showing_translated {
+            "查看原文"
+        } else if self.translated.is_some() {
+            "查看译图"
+        } else {
+            "原位翻译"
+        }
+    }
+
+    fn toggle(&mut self) -> Option<Arc<CapturedFrame>> {
+        let translated = self.translated.as_ref()?;
+        self.showing_translated = !self.showing_translated;
+        Some(if self.showing_translated {
+            translated.clone()
+        } else {
+            self.original.clone()
+        })
+    }
+
+    fn complete(&mut self, translated: CapturedFrame) -> Arc<CapturedFrame> {
+        let frame = Arc::new(translated);
+        self.translated = Some(frame.clone());
+        self.showing_translated = true;
+        frame
+    }
+
+    fn apply_edit(
+        &mut self,
+        before: &CapturedFrame,
+        edited: CapturedFrame,
+    ) -> Option<Arc<CapturedFrame>> {
+        if (before.width, before.height) == (edited.width, edited.height)
+            && before.rgba == edited.rgba
+        {
+            return None;
+        }
+        let original = Arc::new(edited);
+        *self = Self::new(original.clone());
+        Some(original)
+    }
+}
+
+#[cfg(windows)]
+fn menu(ui: &PinWindow, translate_label: &str) {
+    let Some(hwnd) = hwnd(ui.window()) else {
+        return;
+    };
+    let Some(p) = bs_platform::cursor_position() else {
+        return;
+    };
+    let action = unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        for (id, text) in [
+            (2, "复制 (Ctrl+C)"),
+            (1, "编辑标注"),
+            (5, "提取文字"),
+            (6, translate_label),
+            (7, "重置 100%"),
+            (3, "另存为…"),
+            (4, "关闭 (Esc)"),
+        ] {
+            AppendMenuW(
+                menu,
+                if ui.get_busy() && matches!(id, 1 | 5 | 6) {
+                    MF_GRAYED
+                } else {
+                    MF_STRING
+                },
+                id,
+                wide(text).as_ptr(),
+            );
+        }
+        let id = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            p.x,
+            p.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        DestroyMenu(menu);
+        id
+    };
+    match action {
+        1 => ui.invoke_edit(),
+        2 => ui.invoke_copy_from_menu(),
+        3 => ui.invoke_save(),
+        4 => ui.invoke_close_pin(),
+        5 => ui.invoke_extract(),
+        6 => ui.invoke_translate_image(),
+        7 => ui.invoke_reset_zoom(),
+        _ => {}
+    }
+}
+#[cfg(windows)]
+fn bind_edit(
+    ui: &PinWindow,
+    frame: Rc<RefCell<Arc<CapturedFrame>>>,
+    translation: Rc<RefCell<PinTranslation>>,
+    directory: PathBuf,
+) {
+    let weak = ui.as_weak();
+    let menu_translation = translation.clone();
+    ui.on_context_menu(move || {
+        if let Some(ui) = weak.upgrade() {
+            let label = menu_translation.borrow().label();
+            menu(&ui, label);
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_edit(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        if ui.get_busy() {
+            return;
+        }
+        let Some(lease) = SessionLease::acquire() else {
+            return;
+        };
+        let pos = ui.window().position();
+        let size = ui.window().size();
+        let bounds = IntRect::new(pos.x, pos.y, size.width as _, size.height as _);
+        let viewport = work_area(bounds, bounds);
+        let snapshot = frame.borrow().clone();
+        let source = image::Source::Pinned(snapshot.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let directory = directory.clone();
+        let run = std::thread::Builder::new()
+            .name("pin-editor".into())
+            .spawn(move || {
+                let edited = win_overlay::edit_pinned(source, viewport, &directory)
+                    .and_then(|result| result.map(|(_, image)| image.materialize()).transpose());
+                let _ = tx.send(edited);
+            });
+        if run.is_err() {
+            ui.set_message("无法启动钉图编辑器".into());
+            return;
+        }
+        ui.set_busy(true);
+        let frame = frame.clone();
+        let translation = translation.clone();
+        let weak = ui.as_weak();
+        let _ = slint::spawn_local(async move {
+            let result = rx.await.unwrap_or_else(|_| Err("钉图编辑器已关闭".into()));
+            if let Some(ui) = weak.upgrade() {
+                ui.set_busy(false);
+                match result {
+                    Ok(Some(updated)) => {
+                        if let Some(updated) =
+                            translation.borrow_mut().apply_edit(&snapshot, updated)
+                        {
+                            ui.set_photo(image::display(&updated));
+                            frame.replace(updated);
+                            ui.set_is_translated(false);
+                            ui.set_can_switch_frame(false);
+                        }
+                        ui.set_message("".into());
+                    }
+                    Err(e) => ui.set_message(e.into()),
+                    Ok(None) => {}
+                }
+            }
+            drop(lease);
+        });
+    });
+}
+
+pub fn open(
+    frame: CapturedFrame,
+    origin: IntPoint,
+    directory: PathBuf,
+    sender: UnboundedSender<Command>,
+) -> Result<PinWindow> {
+    open_frames(frame, None, origin, directory, sender)
+}
+
+/// A completed translation carries both full-resolution frames into the pin.
+pub(crate) fn open_frames(
+    original: CapturedFrame,
+    translated: Option<(CapturedFrame, bool)>,
+    origin: IntPoint,
+    directory: PathBuf,
+    sender: UnboundedSender<Command>,
+) -> Result<PinWindow> {
+    let ui = PinWindow::new().map_err(|e| e.to_string())?;
+    let (width, height) = (original.width, original.height);
+    let original = Arc::new(original);
+    let (translated, show_translated) = translated
+        .map(|(f, show)| (Some(Arc::new(f)), show))
+        .unwrap_or_default();
+    let shown = translated
+        .as_ref()
+        .filter(|_| show_translated)
+        .unwrap_or(&original);
+    ui.set_photo(image::display(shown));
+    ui.set_is_translated(show_translated);
+    let frame = Rc::new(RefCell::new(shown.clone()));
+    #[cfg(windows)]
+    {
+        ui.set_windows_chrome(true);
+        ui.set_can_switch_frame(translated.is_some());
+        bind_caption(&ui);
+        let translation = Rc::new(RefCell::new(PinTranslation {
+            original,
+            translated,
+            showing_translated: show_translated,
+        }));
+        bind_edit(&ui, frame.clone(), translation.clone(), directory.clone());
+        bind_work(&ui, frame.clone(), translation, sender);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (origin, sender);
+        ui.set_action_bar(true);
+        super::slint_overlay::bind_pin_editor(&ui, frame.clone());
+        if let Some(translated) = translated {
+            let weak = ui.as_weak();
+            let frame = frame.clone();
+            ui.set_can_switch_frame(true);
+            ui.on_translate_image(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                if !Arc::ptr_eq(&frame.borrow(), &original)
+                    && !Arc::ptr_eq(&frame.borrow(), &translated)
+                {
+                    ui.set_can_switch_frame(false);
+                    return;
+                }
+                let next = if ui.get_is_translated() {
+                    &original
+                } else {
+                    &translated
+                };
+                ui.set_is_translated(!ui.get_is_translated());
+                ui.set_photo(image::display(next));
+                frame.replace(next.clone());
+            });
+        }
+    }
+    let weak = ui.as_weak();
+    ui.on_drag(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.window().with_winit_window(|w| {
+                let _ = w.drag_window();
+            });
+        }
+    });
+    let weak = ui.as_weak();
+    let timer = slint::Timer::default();
+    #[cfg(windows)]
+    let zoom = Rc::new(std::cell::Cell::new(1.0));
+    #[cfg(windows)]
+    let resized_zoom = zoom.clone();
+    let resize = Rc::new(move |factor: f64| {
+        let Some(ui) = weak.upgrade() else { return };
+        #[cfg(windows)]
+        if ui.window().is_maximized() {
+            ui.window().set_maximized(false);
+        }
+        #[cfg(windows)]
+        resized_zoom.set(factor);
+        ui.window()
+            .set_size(pin_size(width, height, factor, header_px(&ui)));
+        ui.set_zoom_label(format!("{:.0}%", factor * 100.).into());
+        let label = ui.as_weak();
+        timer.start(
+            slint::TimerMode::SingleShot,
+            std::time::Duration::from_millis(1200),
+            move || {
+                if let Some(ui) = label.upgrade() {
+                    ui.set_zoom_label("".into());
+                }
+            },
+        );
+    });
+    let reset = resize.clone();
+    ui.on_reset_zoom(move || reset(1.));
+    let weak = ui.as_weak();
+    ui.on_zoom(move |up| {
+        if let Some(ui) = weak.upgrade() {
+            let factor = f64::from(ui.window().size().width) / f64::from(width);
+            resize((factor + if up { 0.1 } else { -0.1 }).clamp(0.2, 4.));
+        }
+    });
+    let weak = ui.as_weak();
+    let copied = frame.clone();
+    ui.on_copy(move || {
+        let Some(ui) = weak.upgrade() else {
+            return false;
+        };
+        match image::copy(&copied.borrow()) {
+            Ok(()) => {
+                ui.set_message("".into());
+                true
+            }
+            Err(e) => {
+                ui.set_message(e.into());
+                false
+            }
+        }
+    });
+    let weak = ui.as_weak();
+    let saved = frame.clone();
+    ui.on_save(move || {
+        if let Some(ui) = weak.upgrade() {
+            #[cfg(windows)]
+            let result = super::native::save_png_dialog(&directory, &saved.borrow());
+            #[cfg(not(windows))]
+            let result = image::save(&directory, |out| image::encode(out, &saved.borrow()))
+                .map(|p| p.display().to_string());
+            ui.set_message(result.unwrap_or_else(|e| e).into());
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_close_pin(move || {
+        if let Some(ui) = weak.upgrade() {
+            let _ = ui.hide();
+        }
+    });
+    #[cfg(windows)]
+    {
+        zoom.set(show_at_capture(&ui, width, height, origin)?);
+        let weak = ui.as_weak();
+        // Slint can create the native HWND after show() returns.
+        let mut icon_pending = true;
+        ui.window().on_winit_window_event(move |window, event| {
+            use slint::winit_030::{EventResult, winit::event::WindowEvent};
+            if icon_pending
+                && matches!(event, WindowEvent::RedrawRequested)
+                && let Some(handle) = hwnd(window)
+            {
+                super::native::set_brand_icon(handle);
+                icon_pending = false;
+            }
+            if matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
+                icon_pending = true;
+                // Winit applies the monitor's suggested logical size after this
+                // callback. Keep the source zoom and resize only the caption.
+                let weak = weak.clone();
+                let zoom = zoom.clone();
+                slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                    if let Some(ui) = weak.upgrade()
+                        && !ui.window().is_maximized()
+                    {
+                        ui.window()
+                            .set_size(pin_size(width, height, zoom.get(), header_px(&ui)));
+                    }
+                });
+            }
+            EventResult::Propagate
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let initial = (700. / f64::from(width))
+            .min(600. / f64::from(height))
+            .min(1.);
+        ui.show().map_err(|e| e.to_string())?;
+        ui.window().set_size(pin_size(width, height, initial, 0));
+    }
+    Ok(ui)
+}
+
+fn header_px(ui: &PinWindow) -> u32 {
+    #[cfg(windows)]
+    {
+        (ui.get_header_height() * ui.window().scale_factor()).round() as u32
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ui;
+        0
+    }
+}
+
+fn pin_size(width: u32, height: u32, scale: f64, header: u32) -> PhysicalSize {
+    PhysicalSize::new(
+        (f64::from(width) * scale).round().max(1.) as u32,
+        (f64::from(height) * scale).round().max(1.) as u32 + header,
+    )
+}
+
+#[cfg(windows)]
+fn show_at_capture(ui: &PinWindow, width: u32, height: u32, origin: IntPoint) -> Result<f64> {
+    use windows_sys::Win32::Foundation::POINT;
+    let anchor = IntRect::new(origin.x, origin.y, 1, 1);
+    let area = work_area(
+        anchor,
+        IntRect::new(origin.x, origin.y, width as i32, height as i32),
+    );
+    let dpi = monitor_scale(POINT {
+        x: origin.x,
+        y: origin.y,
+    });
+    let header = (ui.get_caption_height() * dpi).round() as u32;
+    let image_height = (0.9 * f64::from(area.height) - f64::from(header)).max(1.);
+    let zoom = (0.9 * f64::from(area.width) / f64::from(width))
+        .min(image_height / f64::from(height))
+        .min(1.);
+    let size = pin_size(width, height, zoom, header);
+    let position = slint::PhysicalPosition::new(
+        origin
+            .x
+            .clamp(area.x, (area.right() - size.width as i32).max(area.x)),
+        (origin.y - header as i32).clamp(area.y, (area.bottom() - size.height as i32).max(area.y)),
+    );
+    ui.window().set_position(position);
+    ui.window().set_size(size);
+    ui.show().map_err(|e| e.to_string())?;
+    // Slint initially reports a scale of 1 before Winit pumps its first
+    // events. Keep the size calculated from the target Windows monitor.
+    ui.window().set_position(position);
+    ui.window().set_size(size);
+    if let Some(hwnd) = hwnd(ui.window()) {
+        super::native::pin_shadow(hwnd);
+    }
+    Ok(zoom)
+}
+
+#[cfg(windows)]
+fn bind_caption(ui: &PinWindow) {
+    let weak = ui.as_weak();
+    ui.on_minimize(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.window().set_minimized(true);
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_maximize(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.window().set_maximized(!ui.window().is_maximized());
+        }
+    });
+}
+
+#[cfg(windows)]
+fn bind_work(
+    ui: &PinWindow,
+    frame: Rc<RefCell<Arc<CapturedFrame>>>,
+    translation: Rc<RefCell<PinTranslation>>,
+    sender: UnboundedSender<Command>,
+) {
+    use super::{CaptureWork, coordinator::receive};
+    use tokio::sync::oneshot;
+    for translate in [false, true] {
+        let weak = ui.as_weak();
+        let sender = sender.clone();
+        let frame = frame.clone();
+        let translation = translation.clone();
+        let action = move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_busy() {
+                return;
+            }
+            if translate && let Some(shown) = translation.borrow_mut().toggle() {
+                ui.set_photo(image::display(&shown));
+                frame.replace(shown);
+                ui.set_is_translated(!ui.get_is_translated());
+                ui.set_message("".into());
+                return;
+            }
+            let snapshot = frame.borrow().clone();
+            let sender = sender.clone();
+            let weak = ui.as_weak();
+            let translation = translation.clone();
+            let frame = frame.clone();
+            ui.set_busy(true);
+            ui.set_message(
+                if translate {
+                    "正在翻译…"
+                } else {
+                    "正在识别文字…"
+                }
+                .into(),
+            );
+            let _ = slint::spawn_local(async move {
+                let result: Result<()> = async {
+                    let mut png = Vec::new();
+                    image::encode(&mut png, &snapshot)?;
+                    if translate {
+                        let (tx, rx) = oneshot::channel();
+                        sender
+                            .send(Command::CaptureWork(CaptureWork::Translate(png, tx)))
+                            .map_err(|_| "翻译服务已关闭")?;
+                        let r = receive(rx).await?;
+                        if let Some(ui) = weak.upgrade()
+                            && ui.window().is_visible()
+                            && Arc::ptr_eq(&snapshot, &frame.borrow())
+                        {
+                            if (r.translated_width, r.translated_height)
+                                != (snapshot.width, snapshot.height)
+                            {
+                                return Err("译图尺寸与钉图不符".into());
+                            }
+                            let shown = translation.borrow_mut().complete(CapturedFrame {
+                                width: r.translated_width,
+                                height: r.translated_height,
+                                rgba: r.translated_rgba,
+                            });
+                            ui.set_photo(image::display(&shown));
+                            frame.replace(shown);
+                            ui.set_is_translated(true);
+                            ui.set_can_switch_frame(true);
+                        }
+                    } else {
+                        let (tx, rx) = oneshot::channel();
+                        sender
+                            .send(Command::CaptureWork(CaptureWork::Recognize(png, tx)))
+                            .map_err(|_| "识别服务已关闭")?;
+                        let text = receive(rx).await?;
+                        if weak.upgrade().is_some_and(|ui| ui.window().is_visible()) {
+                            super::ocr_window::open((*snapshot).clone(), text, sender)?;
+                        }
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_busy(false);
+                    ui.set_message(result.err().unwrap_or_default().into());
+                }
+            });
+        };
+        if translate {
+            ui.on_translate_image(action);
+        } else {
+            ui.on_extract(action);
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_translation_is_reused_and_only_an_actual_edit_invalidates_it() {
+        let sample = |color| CapturedFrame {
+            width: 1,
+            height: 1,
+            rgba: vec![color, color, color, 255],
+        };
+        let original = Arc::new(sample(35));
+        let mut pin = PinTranslation::new(original.clone());
+        let mut requests = 0;
+        let mut translate = |pin: &mut PinTranslation| {
+            pin.toggle().unwrap_or_else(|| {
+                requests += 1;
+                pin.complete(sample(78))
+            })
+        };
+        assert_eq!(pin.label(), "原位翻译");
+        let translated = translate(&mut pin);
+        assert_eq!(pin.label(), "查看原文");
+        assert!(Arc::ptr_eq(&translate(&mut pin), &original));
+        assert_eq!(pin.label(), "查看译图");
+        assert!(Arc::ptr_eq(&translate(&mut pin), &translated));
+        assert!(pin.apply_edit(&translated, sample(78)).is_none());
+        assert!(Arc::ptr_eq(&translate(&mut pin), &original));
+        assert!(Arc::ptr_eq(&translate(&mut pin), &translated));
+        assert!(pin.apply_edit(&translated, sample(120)).is_some());
+        assert_eq!(pin.label(), "原位翻译");
+        assert!(!Arc::ptr_eq(&translate(&mut pin), &translated));
+        assert_eq!(requests, 2);
+    }
+}

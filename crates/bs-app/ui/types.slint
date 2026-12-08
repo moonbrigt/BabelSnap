@@ -1,0 +1,89 @@
+export enum UiPage { labs, general, capture, io, selection, history }
+export enum PoolKind { translation, ocr }
+export enum EditorMode { list, configure, create, discover, file }
+export enum UpdateState { idle, current, available, no-release, unavailable }
+
+export struct LabCardItem {
+    page: UiPage,
+    title: string,
+    description: string,
+    category: string,
+    enabled: bool,
+}
+export struct LabCardPair { first: LabCardItem, second: LabCardItem, has-second: bool }
+export struct GeneralState {
+    start-on-login: bool,
+    close-to-tray: bool,
+    hide-on-capture: bool,
+    results-directory: string,
+    retention: int,
+}
+export struct ActiveBindingInfo {
+    translation: string,
+    ocr: string,
+    source-index: int,
+    target-index: int,
+    unconfirmed: bool,
+}
+export struct ModelRowItem {
+    id: string,
+    name: string,
+    badge: string,
+    description: string,
+    summary: string,
+    status: string,
+    ready: bool,
+    selectable: bool,
+    current: bool,
+    needs-confirmation: bool,
+    configurable: bool,
+    testable: bool,
+    removable: bool,
+    downloadable: bool,
+}
+export struct ModelGroup { title: string, rows: [ModelRowItem] }
+export struct PresetItem { label: string, provider: string, endpoint: string, remote: string }
+export struct PresetGroup { items: [PresetItem] }
+export struct ProviderChoice { key: string, label: string }
+export struct EditValues {
+    id: string, provider: string, name: string, endpoint: string,
+    remote: string, first: string, second: string,
+}
+export struct EditorState {
+    id: string,
+    provider: string,
+    name: string,
+    endpoint: string,
+    default-endpoint: string,
+    remote: string,
+    field1-label: string,
+    field2-label: string,
+    region-placeholder: string,
+    saved-secret: bool,
+    show-endpoint: bool,
+    uses-remote: bool,
+    can-fetch: bool,
+    supports-region: bool,
+    can-test: bool,
+    editable-name: bool,
+    installing: bool,
+    installed: bool,
+    local-file: string,
+    mirror: bool,
+    package: bool,
+    missing-files: [string],
+}
+export struct HistoryRowItem {
+    id: string,
+    preview: string,
+    source: string,
+    date: string,
+}
+export struct HistoryDetail {
+    id: string,
+    source: string,
+    source-text: string,
+    translation: string,
+    summary: string,
+    path: string,
+}

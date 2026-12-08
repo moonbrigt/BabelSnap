@@ -1,0 +1,500 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use bs_core::{
+    CoreError, GeneralSettings, HistoryEntry, HistoryQuery, HistoryRetention, LabsState,
+    ModelAsset, ModelInstallState, ModelKind, ModelPoolState, ModelSource, ModuleBinding, ModuleId,
+    NewHistoryEntry, ProviderRegistry, UiLanguage, catalog::RAPID_MULTILANG,
+};
+use bs_docs::{DocsError, DocumentJobQueue};
+use bs_ocr::{OcrPoolRouter, RapidOcrSlot};
+use bs_platform::{OsAutoStart, PlatformError};
+use bs_providers::{
+    LocalLlamaRuntime, ModelDiscoveryService, ModelDownloadError, ModelDownloadService,
+    ProviderError, TranslationHttpClient, TranslationRouter,
+};
+use bs_storage::{
+    AppDataPaths, JsonSettingsStore, MarkdownExport, ResultExportService, SecretStore,
+    SqliteHistoryStore, StorageError,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    #[error(transparent)]
+    Core(#[from] CoreError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
+    #[error(transparent)]
+    Download(#[from] ModelDownloadError),
+    #[error(transparent)]
+    Docs(#[from] DocsError),
+    #[error("无法更新开机启动设置：{0}")]
+    AutoStart(#[from] PlatformError),
+    #[error("已保存到 {}。历史记录中的文件链接更新失败。", .0.display())]
+    ExportHistoryLink(PathBuf, #[source] StorageError),
+    #[error("{0}")]
+    Message(&'static str),
+}
+
+pub type AppResult<T> = Result<T, AppError>;
+
+pub struct AppSnapshot {
+    pub capture: bs_core::CaptureSettings,
+    pub selection: bs_core::SelectionSettings,
+    pub general: GeneralSettings,
+    pub labs: LabsState,
+    pub pool: ModelPoolState,
+    pub(crate) model_files: ModelFiles,
+    pub configured: BTreeSet<String>,
+    pub unconfirmed_translation_modules: BTreeSet<ModuleId>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ModelFiles {
+    pub rapid_missing: BTreeMap<String, Vec<&'static str>>,
+    unavailable: BTreeSet<String>,
+}
+
+impl AppSnapshot {
+    pub(crate) fn model_ready(&self, asset: &ModelAsset) -> bool {
+        matches!(
+            asset.install_state,
+            ModelInstallState::Ready | ModelInstallState::Imported
+        ) && !self.model_files.unavailable.contains(&asset.id)
+            && (ProviderRegistry::required_keys(asset).is_empty()
+                || self.configured.contains(&asset.id))
+    }
+
+    pub(crate) fn ocr_engine(&self, binding: &ModuleBinding) -> Option<(&str, &str)> {
+        let asset = self.pool.asset(binding.ocr_model_id.as_deref()?).ok()?;
+        if self.model_files.unavailable.contains(&asset.id)
+            && let Some(fallback) = OcrPoolRouter::missing_files_fallback(asset)
+        {
+            return Some(fallback);
+        }
+        Some((&asset.id, &asset.name))
+    }
+}
+
+pub enum GeneralChange {
+    Language(UiLanguage),
+    StartOnLogin(bool),
+    CloseToTray(bool),
+    ResultsDirectory(PathBuf),
+    Retention(HistoryRetention),
+}
+
+pub struct AppService {
+    pub(crate) paths: AppDataPaths,
+    pub(crate) settings: Arc<JsonSettingsStore>,
+    pub(crate) secrets: Arc<SecretStore>,
+    pub(crate) downloads: Arc<ModelDownloadService>,
+    pub(crate) rapid_ocr: RapidOcrSlot,
+    history: Mutex<Option<Arc<SqliteHistoryStore>>>,
+    network: OnceLock<Arc<Network>>,
+    pub(crate) documents: OnceLock<DocumentJobQueue>,
+}
+
+pub(crate) struct Network {
+    pub http: Arc<TranslationHttpClient>,
+    pub router: Arc<TranslationRouter>,
+    pub ocr: Arc<OcrPoolRouter>,
+    pub runtime: Arc<LocalLlamaRuntime>,
+    pub discovery: ModelDiscoveryService,
+}
+
+impl AppService {
+    pub fn open(paths: AppDataPaths) -> AppResult<Self> {
+        let secrets = SecretStore::using_platform(&paths);
+        Self::with_store(paths, secrets)
+    }
+
+    pub(crate) fn with_store(paths: AppDataPaths, secrets: SecretStore) -> AppResult<Self> {
+        let settings = Arc::new(JsonSettingsStore::open(&paths)?);
+        let downloads = Arc::new(ModelDownloadService::new(&paths, settings.clone()));
+        let rapid_ocr = RapidOcrSlot::new(
+            &paths.models_dir,
+            Duration::from_secs(settings.general()?.rapidocr_idle_unload_secs),
+        );
+        let service = Self {
+            paths,
+            settings,
+            secrets: Arc::new(secrets),
+            downloads,
+            rapid_ocr,
+            history: Mutex::new(None),
+            network: OnceLock::new(),
+            documents: OnceLock::new(),
+        };
+        service.restore_installed_rapid()?;
+        Ok(service)
+    }
+
+    pub(crate) fn network(&self) -> AppResult<Arc<Network>> {
+        // The workbench can open and read local settings without initializing TLS.
+        if let Some(network) = self.network.get() {
+            return Ok(network.clone());
+        }
+        let http = Arc::new(TranslationHttpClient::new()?);
+        let runtime = Arc::new(LocalLlamaRuntime::new(
+            &self.paths.data_root,
+            http.clone(),
+            &self.settings.general()?,
+        ));
+        let router = TranslationRouter::new(
+            self.settings.clone(),
+            self.secrets.clone(),
+            http.clone(),
+            runtime.clone(),
+        );
+        Ok(self
+            .network
+            .get_or_init(|| {
+                Arc::new(Network {
+                    http: http.clone(),
+                    router: Arc::new(router),
+                    ocr: Arc::new(OcrPoolRouter::new(
+                        self.settings.clone(),
+                        self.secrets.clone(),
+                        http.clone(),
+                        self.rapid_ocr.clone(),
+                    )),
+                    runtime,
+                    discovery: ModelDiscoveryService::new(http),
+                })
+            })
+            .clone())
+    }
+
+    pub(crate) fn current_network(&self) -> Option<&Arc<Network>> {
+        self.network.get()
+    }
+
+    pub(crate) fn history(&self) -> AppResult<Arc<SqliteHistoryStore>> {
+        let mut ready = self
+            .history
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        if let Some(history) = ready.as_ref() {
+            return Ok(history.clone());
+        }
+        let history = Arc::new(SqliteHistoryStore::new(&self.paths));
+        history.initialize()?;
+        history.purge_expired(self.settings.general()?.history_retention, now_ms())?;
+        *ready = Some(history.clone());
+        Ok(history)
+    }
+
+    pub(crate) fn model_files(&self) -> AppResult<ModelFiles> {
+        Ok(self.inspect_model_files(&self.settings.pool()?))
+    }
+
+    fn inspect_model_files(&self, pool: &ModelPoolState) -> ModelFiles {
+        let rapid_missing: BTreeMap<_, Vec<_>> = pool
+            .assets()
+            .iter()
+            .filter_map(|asset| {
+                let manifest = bs_core::catalog::rapid_package(&asset.id)?;
+                Some((
+                    asset.id.clone(),
+                    self.rapid_ocr.missing_files(manifest).collect(),
+                ))
+            })
+            .collect();
+        let unavailable = pool
+            .assets()
+            .iter()
+            .filter(|asset| asset.source == ModelSource::LocalManaged)
+            .filter(|asset| {
+                if asset.has_rapid_package() {
+                    return !rapid_missing[&asset.id].is_empty();
+                }
+                if asset.provider_key == RAPID_MULTILANG {
+                    return !self.rapid_ocr.extension_files_present(asset);
+                }
+                !asset.local_file_path.as_ref().is_some_and(|path| {
+                    path.metadata()
+                        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+                })
+            })
+            .map(|asset| asset.id.clone())
+            .collect();
+        ModelFiles {
+            rapid_missing,
+            unavailable,
+        }
+    }
+
+    pub fn snapshot(&self) -> AppResult<AppSnapshot> {
+        let mut pool = self.settings.pool()?;
+        let model_files = self.inspect_model_files(&pool);
+        let mut assets = pool.assets().to_vec();
+        for asset in &mut assets {
+            if asset.is_downloadable() && self.downloads.is_downloading(&asset.id) {
+                asset.install_state = ModelInstallState::Downloading;
+            } else if asset.has_rapid_package() {
+                asset.install_state = if !model_files.unavailable.contains(&asset.id) {
+                    ModelInstallState::Ready
+                } else {
+                    ModelInstallState::NotInstalled
+                };
+            }
+        }
+        if assets != pool.assets() {
+            pool = ModelPoolState::new(assets, pool.bindings().clone())?;
+        }
+        let configured = self.secrets.configured_models(Some(pool.assets()))?;
+        Ok(AppSnapshot {
+            capture: self.settings.capture()?,
+            selection: self.settings.selection()?,
+            general: self.settings.general()?,
+            labs: self.settings.labs()?,
+            pool,
+            model_files,
+            configured,
+            unconfirmed_translation_modules: self.settings.unconfirmed_translation_modules()?,
+        })
+    }
+
+    pub fn set_lab(&self, module: ModuleId, enabled: bool) -> AppResult<()> {
+        self.settings
+            .save_labs(&self.settings.labs()?.with_toggle(module, enabled))?;
+        Ok(())
+    }
+
+    pub async fn update_general(&self, change: GeneralChange) -> AppResult<()> {
+        let mut general = self.settings.general()?;
+        let mut purge = false;
+        match change {
+            GeneralChange::Language(value) => general.ui_language = value,
+            GeneralChange::StartOnLogin(value) => {
+                general.start_on_login = value;
+                if !self.paths.is_isolated {
+                    let executable = std::env::current_exe().map_err(PlatformError::from)?;
+                    let startup = OsAutoStart::new(bs_core::APP_NAME, executable, false);
+                    return self.save_start_on_login(&startup, &general);
+                }
+            }
+            GeneralChange::CloseToTray(value) => general.close_to_tray = value,
+            GeneralChange::ResultsDirectory(value) => {
+                if !value.is_absolute() {
+                    return Err(CoreError::InvalidResultsDirectory.into());
+                }
+                std::fs::create_dir_all(&value).map_err(StorageError::from)?;
+                general.results_directory = value;
+            }
+            GeneralChange::Retention(value) => {
+                general.history_retention = value;
+                purge = true;
+            }
+        }
+        self.settings.save_general(&general)?;
+        if purge {
+            self.history()?
+                .purge_expired(general.history_retention, now_ms())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_start_on_login(
+        &self,
+        startup: &OsAutoStart,
+        general: &GeneralSettings,
+    ) -> AppResult<()> {
+        startup.persist_enabled(general.start_on_login, || {
+            self.settings.save_general(general)?;
+            Ok(())
+        })
+    }
+
+    pub fn select_module_binding(
+        &self,
+        binding: ModuleBinding,
+        confirm_translation: bool,
+    ) -> AppResult<()> {
+        if binding.ocr_model_id != self.binding(binding.module_id)?.ocr_model_id
+            && let Some(id) = &binding.ocr_model_id
+        {
+            let snapshot = self.snapshot()?;
+            let asset = snapshot.pool.asset(id)?;
+            if asset.kind == ModelKind::Ocr && !snapshot.model_ready(asset) {
+                return Err(AppError::Message("ocr-not-ready"));
+            }
+        }
+        self.settings.bind_module(binding, confirm_translation)?;
+        Ok(())
+    }
+
+    pub fn binding(&self, module: ModuleId) -> AppResult<ModuleBinding> {
+        self.settings
+            .pool()?
+            .bindings()
+            .get(&module)
+            .cloned()
+            .ok_or(CoreError::InvalidBinding.into())
+    }
+
+    pub fn record_translation(&self, entry: &NewHistoryEntry) -> AppResult<Option<String>> {
+        Ok(self
+            .history()?
+            .record(entry, self.settings.general()?.history_retention, now_ms())?)
+    }
+
+    pub fn search_history(&self, query: &HistoryQuery) -> AppResult<Vec<HistoryEntry>> {
+        let history = self.history()?;
+        history.purge_expired(self.settings.general()?.history_retention, now_ms())?;
+        Ok(history.search(query)?)
+    }
+
+    pub fn delete_history(&self, id: &str) -> AppResult<()> {
+        self.history()?.delete(id)?;
+        Ok(())
+    }
+
+    pub fn clear_history(&self) -> AppResult<()> {
+        self.history()?.clear_all()?;
+        Ok(())
+    }
+
+    pub fn save_text_markdown(
+        &self,
+        entry: NewHistoryEntry,
+        history_id: Option<&str>,
+    ) -> AppResult<PathBuf> {
+        let history = history_id
+            .map(|id| self.history().map(|history| (history, id)))
+            .transpose()?;
+        let path = ResultExportService::save_markdown(
+            &self.settings.general()?.results_directory,
+            &MarkdownExport {
+                created_at_utc_ms: now_ms(),
+                source_language: entry.source_language,
+                target_language: entry.target_language,
+                model_name: entry.translation_model,
+                source_text: entry.source_text,
+                translated_text: entry.translated_text,
+            },
+        )?;
+        if let Some((history, id)) = history {
+            history
+                .set_result_file(id, &path)
+                .map_err(|error| AppError::ExportHistoryLink(path.clone(), error))?;
+        }
+        Ok(path)
+    }
+
+    pub fn open_results_directory(&self) -> AppResult<()> {
+        let directory = self.settings.general()?.results_directory;
+        std::fs::create_dir_all(&directory).map_err(StorageError::from)?;
+        Self::open_path_in_os(&directory)
+    }
+
+    pub fn open_external_url(url: &str) -> AppResult<()> {
+        if !bs_core::is_allowed_release_url(url) {
+            return Err(AppError::Message("open-path"));
+        }
+        #[cfg(windows)]
+        {
+            use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr::null};
+            use windows_sys::Win32::UI::{
+                Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
+            };
+            let wide: Vec<_> = OsStr::new(url).encode_wide().chain([0]).collect();
+            let result = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    null(),
+                    wide.as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if result as isize <= 32 {
+                return Err(AppError::Message("open-path"));
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            use std::process::Stdio;
+            let mut child = std::process::Command::new(if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            })
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| AppError::Message("open-path"))?;
+            tokio::task::spawn_blocking(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
+    }
+
+    pub fn open_path_in_os(path: &Path) -> AppResult<()> {
+        let path = std::path::absolute(path).map_err(|_| AppError::Message("missing-path"))?;
+        if !path.exists() {
+            return Err(AppError::Message("missing-path"));
+        }
+        #[cfg(windows)]
+        {
+            use std::{os::windows::ffi::OsStrExt, ptr::null};
+            use windows_sys::Win32::UI::{
+                Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
+            };
+            let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+            // The path is a NUL-terminated UTF-16 string kept alive throughout the call.
+            let result = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    null(),
+                    wide.as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if result as isize <= 32 {
+                return Err(AppError::Message("open-path"));
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            use std::process::Stdio;
+            let mut child = std::process::Command::new(if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            })
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| AppError::Message("open-path"))?;
+            tokio::task::spawn_blocking(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}

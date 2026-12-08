@@ -1,0 +1,162 @@
+import { ScrollView } from "std-widgets.slint";
+import { HistoryDetail, HistoryRowItem } from "../types.slint";
+import { I18n, Palette, Metrics, Card, ChoiceButton, ActionButton, PageHeader, TabStrip, SegmentedTab, SettingInput, SettingPicker, Divider, WorkbenchText, SectionTitle, Badge, Hint, CopyButton } from "../theme.slint";
+
+component ReadingWell inherits Rectangle {
+    in property <string> title;
+    in property <string> content;
+    background: Palette.canvas;
+    border-radius: 8px;
+    vertical-stretch: 1;
+    preferred-height: 0px;
+    VerticalLayout {
+        padding: 14px; spacing: 8px;
+        SectionTitle { text: root.title; }
+        WorkbenchText { field-label: root.title; text: root.content; read-only: true; }
+    }
+}
+
+component HistoryRow inherits Rectangle {
+    in property <HistoryRowItem> item;
+    in property <bool> active;
+    callback selected();
+    height: 72px;
+    ChoiceButton {
+        width: 100%; min-height: root.height; max-height: root.height;
+        accessible-label: root.item.source + " · " + root.item.date + " · " + root.item.preview;
+        accessible-checkable: true; accessible-checked: root.active;
+        activated => { root.selected(); }
+        Rectangle {
+            x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px;
+            border-radius: Metrics.r-sm;
+            background: root.active ? Palette.canvas : transparent;
+            VerticalLayout {
+                padding: 10px; spacing: 4px;
+                HorizontalLayout {
+                    spacing: 6px; cross-axis-alignment: center;
+                    Badge { label: root.item.source; }
+                    Hint { text: root.item.date; horizontal-stretch: 1; horizontal-alignment: right; wrap: no-wrap; overflow: elide; }
+                }
+                Text {
+                    text: root.item.preview; color: Palette.ink; overflow: elide;
+                    font-size: Metrics.body-type; font-weight: root.active ? 700 : 500;
+                }
+            }
+        }
+    }
+}
+
+export component HistoryView inherits VerticalLayout {
+    in-out property <string> search;
+    in-out property <int> filter-index;
+    in-out property <bool> confirming;
+    in property <int> retention-index;
+    in property <[HistoryRowItem]> rows;
+    in property <HistoryDetail> detail;
+    in property <bool> has-more;
+    callback query(string, int);
+    callback retent(int);
+    callback select(string);
+    callback load-more();
+    callback clear();
+    callback copy() -> bool;
+    callback open-file();
+    callback delete();
+    spacing: 12px;
+
+    PageHeader {
+        title: I18n.t("历史记录", "History");
+        if root.confirming: Hint {
+            text: I18n.t("清空全部记录？已导出的文件会保留。", "Clear all entries? Exported files are kept.");
+        }
+        if !root.confirming: SettingPicker {
+            width: 124px; field-label: I18n.t("历史保留期", "History retention");
+            model: I18n.retention; current-index: root.retention-index;
+            selected => { root.retent(self.current-index); }
+        }
+        if root.confirming: ChoiceButton { label: I18n.t("取消", "Cancel"); activated => { root.confirming = false; } }
+        ActionButton {
+            label: root.confirming ? I18n.t("确认清空", "Confirm clear") : I18n.t("清空历史", "Clear history");
+            danger: root.confirming;
+            activated => {
+                if root.confirming { root.confirming = false; root.clear(); }
+                else { root.confirming = true; }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 12px; cross-axis-alignment: center;
+        SettingInput {
+            text <=> root.search;
+            placeholder-text: I18n.t("搜索原文、译文或模型…", "Search source, translation or model…");
+            field-label: self.placeholder-text;
+            edited(text) => { root.query(text, root.filter-index); }
+        }
+        TabStrip {
+            for item[index] in [
+                I18n.t("全部", "All"), I18n.t("截图", "Capture"), I18n.t("文字", "Text"),
+                I18n.t("图片", "Image"), I18n.t("文档", "Document"), I18n.t("划词", "Selection"),
+            ]: SegmentedTab {
+                label: item; selected: root.filter-index == index;
+                activated => { root.filter-index = index; root.query(root.search, index); }
+            }
+        }
+    }
+    if root.rows.length == 0: Card {
+        vertical-stretch: 1;
+        VerticalLayout {
+            alignment: center; spacing: 6px;
+            SectionTitle { text: I18n.t("暂无历史记录", "No history entries"); horizontal-alignment: center; }
+            Hint {
+                text: root.search != "" || root.filter-index != 0
+                    ? I18n.t("试试其他关键词或类别。", "Try a different search or category.")
+                    : I18n.t("开启历史保留后，完成的翻译会显示在这里。", "With history retention enabled, completed translations appear here.");
+                horizontal-alignment: center;
+            }
+        }
+    }
+    if root.rows.length > 0: HorizontalLayout {
+        vertical-stretch: 1; spacing: 12px;
+        Card {
+            min-width: 174px; preferred-width: 0px; max-width: 300px; horizontal-stretch: 1;
+            VerticalLayout {
+                padding: 6px;
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: start;
+                        for item[index] in root.rows: VerticalLayout {
+                            if index > 0: Divider {}
+                            HistoryRow { item: item; active: root.detail.id == item.id; selected => { root.select(item.id); } }
+                        }
+                    }
+                }
+                if root.has-more: ActionButton { label: I18n.t("加载更多", "Load more"); activated => { root.load-more(); } }
+            }
+        }
+        Card {
+            horizontal-stretch: 2; preferred-width: 0px;
+            if root.detail.id == "": Hint {
+                text: I18n.t("选择一条记录以查看详情。", "Select an entry to see its details.");
+                vertical-alignment: center; horizontal-alignment: center;
+            }
+            if root.detail.id != "": VerticalLayout {
+                padding: Metrics.card-inset; spacing: 12px;
+                HorizontalLayout {
+                    spacing: 8px; cross-axis-alignment: center;
+                    Badge { label: root.detail.source; }
+                    Hint { text: root.detail.summary; horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    CopyButton { outlined: true; compact: false; label: I18n.t("复制译文", "Copy translation"); enabled: root.detail.translation != ""; copy-requested => { return root.copy(); } }
+                    ActionButton { label: I18n.t("打开文件", "Open file"); enabled: root.detail.path != ""; activated => { root.open-file(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    ChoiceButton { label: I18n.t("删除", "Delete"); danger: true; activated => { root.delete(); } }
+                }
+                ReadingWell { title: I18n.t("原文", "Source"); content: root.detail.source-text; }
+                ReadingWell { title: I18n.t("译文", "Translation"); content: root.detail.translation; }
+            }
+        }
+    }
+}

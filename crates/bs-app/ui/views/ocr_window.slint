@@ -1,0 +1,198 @@
+import { ScrollView } from "std-widgets.slint";
+import { TabStrip, SegmentedTab, ActionIcon, Glyph, IconChoiceButton, ChoiceButton, Card, Divider, Metrics, Palette, WorkbenchText, CopyButton, ActivityStrip } from "../theme.slint";
+
+export struct OcrRow {
+    text: string, left: float, top: float, w: float, h: float, paragraph: bool,
+}
+
+component PanelHeader inherits HorizontalLayout {
+    in property <Glyph> glyph;
+    in property <string> label;
+    spacing: 6px; height: 22px; alignment: start; cross-axis-alignment: center;
+    ActionIcon { glyph: root.glyph; ink: Palette.muted; width: 13px; height: 13px; }
+    Text { text: root.label; color: Palette.muted; font-size: Metrics.hint-type; }
+}
+
+export component OcrResultWindow inherits Window {
+    in property <[OcrRow]> rows;
+    in property <bool> line-comparison-available: rows.length > 0;
+    in-out property <bool> editing;
+    callback sync-rows();
+    public function show-comparison() {
+        if root.editing {
+            root.sync-rows();
+            root.hovered-row = -1;
+            root.hovered-box = -1;
+            root.selected = -1;
+            root.editing = false;
+        }
+    }
+    out property <bool> comparing: !editing && !reading-translation && !has-translation && line-comparison-available;
+    private property <int> hovered-row: -1;
+    private property <int> hovered-box: -1;
+    private property <int> selected: -1;
+    out property <int> active-line: hovered-box >= 0 ? hovered-box : hovered-row >= 0 ? hovered-row : selected;
+    callback copy-line(string) -> bool;
+    in property <image> original;
+    in property <bool> native-preview;
+    in property <image> translated;
+    in property <bool> has-translation;
+    in-out property <bool> show-translation: true;
+    in-out property <bool> reading-translation;
+    in-out property <string> source-text;
+    in-out property <string> translated-text;
+    out property <string> content: reading-translation ? translated-text : source-text;
+    in property <string> status: "识别完成";
+    in property <string> engine-label;
+    out property <length> preview-width: preview.width;
+    out property <length> preview-height: preview.height;
+    in property <bool> busy;
+    callback copy-all() -> bool;
+    callback translate-text();
+    icon: @image-url("../../assets/icon.png");
+    title: root.has-translation ? "原位译图 · BabelSnap" : "提取文字 · BabelSnap";
+    preferred-width: 1040px; preferred-height: 600px;
+    min-width: 720px; min-height: 400px;
+    background: Palette.canvas;
+    HorizontalLayout {
+        x: 0px; width: root.width; height: root.height;
+        padding: 12px; spacing: 12px;
+        Card {
+            width: root.has-translation ? parent.width - 24px : (parent.width - 36px) * 0.58;
+            VerticalLayout {
+                padding: 10px; spacing: 6px;
+                PanelHeader { glyph: Glyph.picture; label: root.has-translation && root.show-translation ? "译图预览" : "原图预览"; }
+                Divider {}
+                preview := Rectangle {
+                    background: Palette.canvas;
+                    vertical-stretch: 1;
+                    photo := Image {
+                        private property <float> aspect: max(1, self.source.width) / max(1, self.source.height);
+                        width: min(parent.width, parent.height * aspect, root.native-preview ? self.source.width * 1phx : parent.width);
+                        height: self.width / aspect;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        image-fit: contain; image-rendering: smooth;
+                        source: root.has-translation && root.show-translation ? root.translated : root.original;
+                    }
+                    for line[i] in root.rows: Rectangle {
+                        visible: root.comparing && line.w > 0 && line.h > 0;
+                        x: photo.x + line.left * photo.width; y: photo.y + line.top * photo.height;
+                        width: line.w * photo.width; height: line.h * photo.height;
+                        border-width: root.active-line == i ? 1.5px : 1px;
+                        border-color: root.active-line == i ? #2563EB : #2563EB38;
+                        background: root.active-line == i ? #2563EB2E : transparent;
+                        animate background, border-color { duration: 90ms; easing: ease-out; }
+                        TouchArea {
+                            accessible-role: button; accessible-label: line.text;
+                            changed has-hover => {
+                                if self.has-hover { root.hovered-box = i; }
+                                else if root.hovered-box == i { root.hovered-box = -1; }
+                            }
+                            clicked => { root.selected = i; }
+                        }
+                    }
+                }
+                if root.has-translation: ChoiceButton {
+                    label: root.show-translation ? "恢复原图" : "查看译图"; outlined: true;
+                    activated => { root.show-translation = !root.show-translation; }
+                }
+            }
+        }
+        if !root.has-translation: Card {
+            if root.busy: ActivityStrip { width: parent.width - 24px; }
+            VerticalLayout {
+                padding: 10px; spacing: 6px;
+                HorizontalLayout {
+                    cross-axis-alignment: center;
+                    PanelHeader { glyph: Glyph.ocr-scan; label: root.reading-translation ? "翻译文本" : "识别文本"; }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.line-comparison-available && !root.reading-translation: TabStrip {
+                        SegmentedTab { compact: true; label: "逐行对照"; selected: !root.editing; activated => { root.show-comparison(); } }
+                        SegmentedTab { compact: true; label: "全文编辑"; selected: root.editing; activated => { root.editing = true; } }
+                    }
+                }
+                Divider {}
+                if root.translated-text != "" || root.reading-translation: HorizontalLayout {
+                    alignment: start;
+                    ChoiceButton { label: "识别原文"; selected: !root.reading-translation; activated => { root.reading-translation = false; } }
+                    ChoiceButton { label: "翻译结果"; selected: root.reading-translation; activated => { root.reading-translation = true; } }
+                }
+                if root.comparing: scroll := ScrollView {
+                    vertical-stretch: 1; content-width: self.visible-width;
+                    VerticalLayout {
+                        alignment: start; spacing: 2px;
+                        for line[i] in root.rows: row := Rectangle {
+                            private property <length> gap: line.paragraph ? 10px : 0px;
+                            height: max(36px, label.preferred-height + 20px) + gap;
+                            private property <bool> reveal: root.hovered-box == i;
+                            private property <bool> selected-line: root.selected == i;
+                            changed selected-line => { if self.selected-line { keys.focus(); } }
+                            changed reveal => {
+                                if self.reveal {
+                                    if row.y + scroll.content-y < 0px { scroll.content-y = -row.y; }
+                                    else if row.y + row.height + scroll.content-y > scroll.visible-height {
+                                        scroll.content-y = min(0px, scroll.visible-height - row.y - row.height);
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                y: row.gap; height: parent.height - row.gap; border-radius: 6px;
+                                background: root.active-line == i ? Palette.tint : transparent;
+                                animate background { duration: 90ms; easing: ease-out; }
+                                label := Text {
+                                    x: 10px; width: max(1px, parent.width - 48px); height: parent.height;
+                                    text: line.text; font-size: 15px; color: Palette.ink;
+                                    wrap: word-wrap; vertical-alignment: center;
+                                }
+                                keys := FocusScope {
+                                    focus-changed-event => { if self.has-focus { root.selected = i; } }
+                                    key-pressed(e) => {
+                                        if e.text == Key.Return { copy-row.activated(); return accept; }
+                                        return reject;
+                                    }
+                                }
+                                touch := TouchArea {
+                                    accessible-role: button; accessible-label: line.text;
+                                    changed has-hover => {
+                                        if self.has-hover { root.hovered-row = i; }
+                                        else if root.hovered-row == i { root.hovered-row = -1; }
+                                    }
+                                    clicked => { root.selected = i; }
+                                    copy-row := CopyButton {
+                                        visible: root.active-line == i || self.confirmed;
+                                        icon-only: true;
+                                        width: 28px; height: 28px;
+                                        x: parent.width - self.width - 4px; y: (parent.height - self.height) / 2;
+                                        label: "复制此行"; copy-requested => { root.selected = i; return root.copy-line(line.text); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !root.comparing && !root.reading-translation: WorkbenchText {
+                    text-size: 15px;
+                    text <=> root.source-text; read-only: root.busy;
+                    field-label: "识别原文";
+                    edited => { root.translated-text = ""; }
+                }
+                if root.reading-translation: WorkbenchText {
+                    text-size: 15px;
+                    text <=> root.translated-text; 
+                    field-label: "翻译结果";
+                }
+                Divider {}
+                if root.engine-label != "": Text {
+                    text: root.engine-label; color: Palette.muted; font-size: Metrics.hint-type; wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 6px; cross-axis-alignment: center;
+                    Text { text: root.status; horizontal-stretch: 1; color: Palette.muted; font-size: Metrics.hint-type; overflow: elide; }
+                    CopyButton { outlined: true; label: "复制全文"; enabled: root.content != ""; copy-requested => { return root.copy-all(); } }
+                    IconChoiceButton { glyph: Glyph.translate; label: "翻译文字"; primary: true; enabled: !root.busy && root.source-text != ""; activated => { root.translate-text(); } }
+                }
+            }
+        }
+    }
+}
