@@ -34,6 +34,7 @@ pub(crate) fn page(module: ModuleId) -> UiPage {
         ModuleId::IoTranslate => UiPage::Io,
         ModuleId::SelectionTranslate => UiPage::Selection,
         ModuleId::History => UiPage::History,
+        ModuleId::Developer => UiPage::Developer,
     }
 }
 
@@ -43,6 +44,7 @@ pub(crate) fn module(page: UiPage) -> Option<ModuleId> {
         UiPage::Io => Some(ModuleId::IoTranslate),
         UiPage::Selection => Some(ModuleId::SelectionTranslate),
         UiPage::History => Some(ModuleId::History),
+        UiPage::Developer => Some(ModuleId::Developer),
         UiPage::Labs | UiPage::General => None,
     }
 }
@@ -119,6 +121,7 @@ pub(crate) fn labs(
                 (1, "翻译", "Translation")
             }
             ModuleId::History => (2, "历史记录", "History"),
+            ModuleId::Developer => (3, feature.category_zh, feature.category_en),
         };
         let item = LabCardItem {
             page: page(feature.id),

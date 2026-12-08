@@ -168,6 +168,19 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             last_model_files: None,
             checking_update: false,
         };
+        if let Err(error) = controller
+            .service
+            .settings
+            .labs()
+            .map_err(AppError::from)
+            .and_then(|labs| {
+                controller
+                    .service
+                    .configure_diagnostics(labs.is_enabled(ModuleId::Developer))
+            })
+        {
+            (controller.publish)(Event::Error(error));
+        }
         controller.refresh();
         controller.sync_selection();
         let mut progress = controller.service.downloads.subscribe();
@@ -258,11 +271,12 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             }
             Command::CaptureWork(work) => work.start(service.clone()),
             Command::Lab(module, enabled) => {
-                service.set_lab(module, enabled)?;
-                if module == SELECTION {
+                let result = service.set_lab(module, enabled);
+                if module == SELECTION && result.is_ok() {
                     self.sync_selection();
                 }
                 self.refresh();
+                result?;
             }
             Command::General(change) => {
                 let retention = matches!(change, GeneralChange::Retention(_));

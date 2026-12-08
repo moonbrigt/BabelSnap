@@ -3,6 +3,8 @@ import { I18n, Metrics, Palette, Card, ChoiceButton, ActionButton, Divider, Hint
 import { UpdateState } from "types.slint";
 import { PageIcon } from "page_icon.slint";
 import { LabsView } from "views/labs.slint";
+import { DeveloperView } from "views/developer.slint";
+import { DiagnosticRow } from "types.slint";
 import { GeneralView } from "views/general.slint";
 import { IoTranslateView } from "views/io_translate.slint";
 import { IoFiles } from "views/io_files.slint";
@@ -13,7 +15,7 @@ export { SelectionPopup } from "views/selection_popup.slint";
 import { ModelPoolView } from "views/model_pool.slint";
 
 export { I18n, UiPage, LabCardItem, LabCardPair, GeneralState, ActiveBindingInfo, ModelRowItem, ModelGroup, EditorMode, EditorState, EditValues, PoolKind, PresetGroup, PresetItem, ProviderChoice, HistoryRowItem, HistoryDetail }
-export { IoFiles }
+export { IoFiles, DiagnosticRow }
 export { UpdateState }
 export { CaptureOverlay } from "views/capture_overlay.slint";
 export { PinWindow } from "views/pin_window.slint";
@@ -45,6 +47,16 @@ export component MainWindow inherits Window {
     in property <string> data-root;
     in property <string> cjk-font-family;
     in property <string> rss-label;
+    in property <string> diagnostic-rss;
+    in property <string> diagnostic-path;
+    in property <string> diagnostic-logs;
+    in property <bool> diagnostic-disk-write-failed;
+    in property <[DiagnosticRow]> diagnostic-rows;
+    callback copy-diagnostics() -> bool;
+    callback open-diagnostics();
+    callback clear-diagnostics();
+    callback refresh-diagnostics();
+    callback poll-diagnostics();
     in property <bool> is-isolated;
     in property <bool> ready;
     in property <UiPage> active-page: UiPage.labs;
@@ -411,6 +423,21 @@ export component MainWindow inherits Window {
                             category <=> root.lab-category;
                             filter(text, category) => { root.filter-labs(text, category); }
                             toggle(page, value) => { root.toggle-lab(page, value); }
+                        }
+                        if root.ready && !root.pool-open && root.active-page == UiPage.developer: DeveloperView {
+                            version: root.app-version;
+                            architecture: root.architecture;
+                            isolated: root.is-isolated;
+                            rss: root.diagnostic-rss;
+                            log-path: root.diagnostic-path;
+                            logs: root.diagnostic-logs;
+                            disk-write-failed: root.diagnostic-disk-write-failed;
+                            environment-rows: root.diagnostic-rows;
+                            copy => { return root.copy-diagnostics(); }
+                            open => { root.open-diagnostics(); }
+                            clear => { root.clear-diagnostics(); }
+                            refresh => { root.refresh-diagnostics(); }
+                            poll => { root.poll-diagnostics(); }
                         }
                         if root.ready && !root.pool-open && root.active-page == UiPage.general: GeneralView {
                             settings: root.settings;

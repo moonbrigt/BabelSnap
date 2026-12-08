@@ -12,6 +12,8 @@ pub(crate) use native::set_brand_icon;
 mod ocr_window;
 pub(crate) use ocr_window::open_for as open_ocr_result;
 #[cfg(windows)]
+mod frame_stats;
+#[cfg(windows)]
 mod overlay_jobs;
 #[cfg(target_os = "windows")]
 mod painting;

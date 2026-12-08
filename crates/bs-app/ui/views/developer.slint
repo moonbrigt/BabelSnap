@@ -1,0 +1,122 @@
+import { DiagnosticRow } from "../types.slint";
+import { ActionButton, Card, CopyButton, Hint, I18n, Metrics, PageHeader, Palette, RowLabel, SectionTitle, WorkbenchText } from "../theme.slint";
+
+component EnvironmentRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+
+    spacing: 12px;
+    Text {
+        text: root.label;
+        width: 116px;
+        wrap: word-wrap;
+        color: Palette.muted;
+        font-size: Metrics.body-type;
+        vertical-alignment: top;
+    }
+    RowLabel {
+        text: root.value;
+        font-weight: 400;
+        horizontal-stretch: 1;
+        min-width: 0px;
+        wrap: char-wrap;
+    }
+}
+
+export component DeveloperView inherits VerticalLayout {
+    in property <string> version;
+    in property <string> architecture;
+    in property <bool> isolated;
+    in property <string> rss;
+    in property <[DiagnosticRow]> environment-rows;
+    in property <string> log-path;
+    in property <string> logs;
+    in property <bool> disk-write-failed;
+
+    callback copy() -> bool;
+    callback open();
+    callback clear();
+    callback refresh();
+    callback poll();
+
+    spacing: Metrics.group-gap;
+
+    Timer { interval: 250ms; running: true; triggered => { root.poll(); } }
+
+    PageHeader {
+        title: I18n.t("开发者模式", "Developer mode");
+        CopyButton {
+            label: I18n.t("复制诊断摘要", "Copy diagnostics");
+            copy-requested => { return root.copy(); }
+        }
+        ActionButton {
+            label: I18n.t("打开日志目录", "Open logs");
+            activated => { root.open(); }
+        }
+        ActionButton {
+            label: I18n.t("清空日志", "Clear");
+            activated => { root.clear(); }
+        }
+    }
+
+    Card {
+        vertical-stretch: 0;
+        VerticalLayout {
+            padding: Metrics.card-inset;
+            spacing: 6px;
+            SectionTitle { text: I18n.t("运行环境摘要", "Environment"); }
+            Rectangle { height: 2px; }
+            EnvironmentRow { label: I18n.t("版本", "Version"); value: "v" + root.version; }
+            EnvironmentRow {
+                label: I18n.t("平台与模式", "Platform & mode");
+                value: root.architecture + " · " + (root.isolated ? I18n.t("隔离模式", "Isolated") : I18n.t("标准模式", "Standard"));
+            }
+            EnvironmentRow { label: I18n.t("内存", "Memory"); value: "RSS " + (root.rss == "" ? "—" : root.rss); }
+            for row in root.environment-rows: EnvironmentRow {
+                label: row.label;
+                value: row.value;
+            }
+            EnvironmentRow { label: I18n.t("日志路径", "Log path"); value: root.log-path; }
+        }
+    }
+    Card {
+        vertical-stretch: 1;
+        VerticalLayout {
+            padding: Metrics.card-inset;
+            spacing: 12px;
+            HorizontalLayout {
+                spacing: 12px;
+                cross-axis-alignment: center;
+                VerticalLayout {
+                    spacing: 4px;
+                    horizontal-stretch: 1;
+                    SectionTitle { text: I18n.t("脱敏诊断日志", "Sanitized logs"); }
+                    Hint {
+                        text: I18n.t("仅记录阶段与耗时，不含原文、译文、剪贴板或凭据", "Records stages and timings. Excludes source text, translations, clipboard contents, and credentials.");
+                    }
+                }
+                ActionButton { label: I18n.t("刷新", "Refresh"); activated => { root.refresh(); } }
+            }
+            if root.disk-write-failed: Hint {
+                color: Palette.warning;
+                text: I18n.t("部分诊断日志未能写入磁盘。可复制诊断摘要以保留内存中的记录。", "Some diagnostic logs could not be saved to disk. Copy diagnostics to keep the recent entries.");
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 90px;
+                background: Palette.canvas;
+                border-radius: Metrics.r-sm;
+                VerticalLayout {
+                    padding: 12px;
+                    WorkbenchText {
+                        text: root.logs;
+                        text-size: Metrics.body-type;
+                        field-label: I18n.t("脱敏诊断日志", "Sanitized logs");
+                        placeholder: I18n.t("还没有诊断日志。使用划词、截图或识别后，记录会显示在这里。", "No diagnostics yet. Selection, capture, and OCR activity will appear here.");
+                        read-only: true;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,5 +1,6 @@
 use super::{native::*, win_overlay::Editor};
-use bs_core::{AnnotationKind, IntRect};
+use bs_capture::Fonts;
+use bs_core::{AnnotationDocument, AnnotationItem, AnnotationKind, IntPoint, IntRect};
 use std::ptr::{null, null_mut};
 use windows_sys::{
     Win32::{
@@ -86,22 +87,84 @@ pub(super) fn value(hwnd: HWND) -> Vec<u16> {
     buf
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct TextLayout {
+    rect: IntRect,
+    logical_width: i32,
+    logical_height: i32,
+}
+
+impl TextLayout {
+    pub(super) fn from_item(item: &AnnotationItem, raster_scale: f32) -> Option<Self> {
+        let AnnotationKind::LaidOutText {
+            rect, mask_size, ..
+        } = item.kind
+        else {
+            return None;
+        };
+        Some(Self {
+            rect,
+            logical_width: (mask_size.0 as f32 / raster_scale).round().max(1.) as i32,
+            logical_height: (mask_size.1 as f32 / raster_scale).round().max(1.) as i32,
+        })
+    }
+
+    fn geometry(self, width: i32, height: i32) -> IntRect {
+        let scale = |value, original, logical| {
+            (f64::from(value) * f64::from(original) / f64::from(logical))
+                .round()
+                .max(1.) as i32
+        };
+        IntRect::new(
+            self.rect.x,
+            self.rect.y,
+            scale(width, self.rect.width, self.logical_width),
+            scale(height, self.rect.height, self.logical_height),
+        )
+    }
+}
+
+pub(super) fn edit_viewport(e: &Editor, viewport: IntRect, scale: f32) -> IntRect {
+    if e.crop_bounds.is_none() {
+        return viewport;
+    }
+    let [top, bottom] = e.crop_handle_bands(scale);
+    viewport.clamp_to(IntRect::new(
+        viewport.x,
+        top.bottom(),
+        viewport.width,
+        bottom.y - top.bottom(),
+    ))
+}
+
 pub(super) fn layout(e: &mut Editor, restyle: bool) -> Result<()> {
     let Some(child) = e.edit.as_ref().map(|w| w.0) else {
         return Ok(());
     };
     let s = e.scale();
-    let size = (e.style.font_size * s).round().max(1.) as i32;
-    let g = e.gesture.as_mut().ok_or("文字标注已结束")?;
-    g.style = e.style;
-    g.style.font_size = size as f32;
+    let g = e.gesture.as_ref().ok_or("文字标注已结束")?;
+    let size = g.style.font_size.round().max(1.) as i32;
     let anchor = g.points[0];
     let x = anchor.x - e.offset_x;
     let y = anchor.y - e.offset;
-    let r = e.local_selection();
-    let max_w = (r.right() - x).min(e.screen.right() - x).max(1);
-    let max_h = (r.bottom() - y).min(e.screen.bottom() - y).max(1);
-    let c = e.style.color;
+    let viewport = e.local_selection().clamp_to(e.screen);
+    let edit_viewport = edit_viewport(e, viewport, s);
+    let (max_w, max_h) = if let Some(existing) = e.existing_text {
+        let source = e.image.source.bounds();
+        let logical_height = (i64::from(source.bottom() - anchor.y)
+            * i64::from(existing.logical_height)
+            / i64::from(existing.rect.height)) as i32;
+        (
+            (source.right() - anchor.x).max(existing.logical_width),
+            logical_height.max(existing.logical_height),
+        )
+    } else {
+        (
+            (viewport.right() - x).max(1),
+            (viewport.bottom() - y).max(1),
+        )
+    };
+    let c = g.style.color;
     unsafe {
         SetPropW(
             child,
@@ -171,6 +234,13 @@ pub(super) fn layout(e: &mut Editor, restyle: bool) -> Result<()> {
             .max((size as f32 * 1.8).ceil() as i32)
             .min(max_w)
     };
+    let width = e.existing_text.map_or(width, |previous| {
+        if previous.rect.width == previous.logical_width {
+            width.max(previous.logical_width)
+        } else {
+            previous.logical_width
+        }
+    });
     let mut client = RECT::default();
     unsafe {
         GetClientRect(child, &mut client);
@@ -180,51 +250,107 @@ pub(super) fn layout(e: &mut Editor, restyle: bool) -> Result<()> {
         }
     }
     let lines = unsafe { SendMessageW(child, EM_GETLINECOUNT, 0, 0) } as i32;
+    let min_h = e
+        .existing_text
+        .map_or(1, |previous| previous.logical_height);
     let height = lines
         .saturating_mul(tm.tmHeight)
         .saturating_add(1)
-        .clamp(1, max_h);
+        .clamp(min_h, max_h);
     let pad = (3. * s).round() as i32;
-    let outline = IntRect::new(x - pad, y - pad, width + 2 * pad, height + 2 * pad)
-        .clamp_to(r)
-        .clamp_to(e.screen);
-    if e.edit_box != Some(outline)
+    let outline =
+        IntRect::new(x - pad, y - pad, width + 2 * pad, height + 2 * pad).clamp_to(edit_viewport);
+    let outline = (!outline.is_empty()).then_some(outline);
+    if e.edit_box != outline
         || e.pattern.is_none()
         || width != client.right
         || height != client.bottom
     {
-        let pixels = e.image.source.preview(
-            IntRect::new(anchor.x, anchor.y, width, height),
-            &e.image.document,
-        )?;
+        let clip = IntRect::new(x, y, width, height).clamp_to(viewport);
         let mut surface = Surface::new(width, height)?;
-        for (dst, src) in surface
-            .pixels()
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(pixels.as_chunks::<4>().0)
-        {
-            dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
-        }
-        let brush = unsafe { CreatePatternBrush(surface.bitmap) };
-        if brush.is_null() {
+        paint_backdrop(e, &e.text_backdrop(), anchor, clip, &mut surface, width)?;
+        let brush = GdiObject(unsafe { CreatePatternBrush(surface.bitmap) });
+        if brush.0.is_null() {
             return Err("无法创建文字背景".into());
         }
         unsafe {
-            SetPropW(child, w!("BS.Pattern"), brush);
             MoveWindow(child, x, y, width, height, 0);
             set_format_rect(child, width, height);
+            let visible = clip.clamp_to(edit_viewport);
+            let visible = IntRect::new(visible.x - x, visible.y - y, visible.width, visible.height);
+            clip_edit(child, visible, width, height)?;
+            SetPropW(child, w!("BS.Pattern"), brush.0);
             SendMessageW(child, EM_SCROLLCARET, 0, 0);
         }
-        e.pattern = Some(GdiObject(brush));
-        e.edit_box = Some(outline);
+        e.pattern = Some(brush);
+        e.edit_box = outline;
     }
     unsafe {
         InvalidateRect(child, null(), 1);
     }
     Ok(())
 }
+fn clip_edit(child: HWND, visible: IntRect, width: i32, height: i32) -> Result<()> {
+    let region = if visible == IntRect::new(0, 0, width, height) {
+        null_mut()
+    } else {
+        let region =
+            unsafe { CreateRectRgn(visible.x, visible.y, visible.right(), visible.bottom()) };
+        if region.is_null() {
+            return Err("无法裁切文字输入框".into());
+        }
+        region
+    };
+    if unsafe { SetWindowRgn(child, region, 0) } == 0 {
+        if !region.is_null() {
+            unsafe {
+                DeleteObject(region);
+            }
+        }
+        return Err("无法裁切文字输入框".into());
+    }
+    Ok(())
+}
+
+fn paint_backdrop(
+    e: &Editor,
+    doc: &AnnotationDocument,
+    anchor: IntPoint,
+    clip: IntRect,
+    surface: &mut Surface,
+    width: i32,
+) -> Result<()> {
+    if clip.is_empty() {
+        return Ok(());
+    }
+    let requested = IntRect::new(
+        clip.x + e.offset_x,
+        clip.y + e.offset,
+        clip.width,
+        clip.height,
+    );
+    let (sample, pixels) =
+        e.image
+            .source
+            .composite_region(e.image.rect, requested, doc, &mut Fonts::default())?;
+    let dst = surface.pixels();
+    for row in 0..requested.height {
+        let start =
+            ((requested.y + row - sample.y) * sample.width + requested.x - sample.x) as usize * 4;
+        let offset = ((requested.y + row - anchor.y) * width + requested.x - anchor.x) as usize * 4;
+        let len = requested.width as usize * 4;
+        for (dst, src) in dst[offset..offset + len]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(pixels[start..start + len].as_chunks::<4>().0)
+        {
+            *dst = [src[2], src[1], src[0], 255];
+        }
+    }
+    Ok(())
+}
+
 fn set_format_rect(child: HWND, width: i32, height: i32) {
     let bounds = rect(IntRect::new(0, 0, width, height));
     unsafe {
@@ -232,12 +358,17 @@ fn set_format_rect(child: HWND, width: i32, height: i32) {
     }
 }
 
+pub(super) fn text(hwnd: HWND) -> String {
+    String::from_utf16_lossy(&value(hwnd)).replace("\r\n", "\n")
+}
+
 pub(super) fn committed(
     hwnd: HWND,
-    origin: bs_core::IntPoint,
+    origin: IntPoint,
     raster_scale: f32,
+    existing: Option<TextLayout>,
 ) -> Result<Option<AnnotationKind>> {
-    let text = String::from_utf16_lossy(&value(hwnd)).replace("\r\n", "\n");
+    let text = text(hwnd);
     if text.trim().is_empty() {
         return Ok(None);
     }
@@ -245,8 +376,8 @@ pub(super) fn committed(
     unsafe {
         GetClientRect(hwnd, &mut r);
     }
-    // The edit client is already clipped to the image. Keep the complete logical
-    // text, but allocate coverage only for pixels the image can display.
+    // The client keeps its logical dimensions even when its window region is cropped.
+    // Reuse that layout before stretching the mask back into the edited geometry.
     let width = ((r.right as f32 * raster_scale).round() as i32).max(1);
     let height = ((r.bottom as f32 * raster_scale).round() as i32).max(1);
     let mut surface = Surface::new(width, height)?;
@@ -273,7 +404,10 @@ pub(super) fn committed(
         .map(|p| p[1])
         .collect();
     Ok(Some(AnnotationKind::LaidOutText {
-        rect: IntRect::new(origin.x, origin.y, r.right, r.bottom),
+        rect: existing.map_or_else(
+            || IntRect::new(origin.x, origin.y, r.right, r.bottom),
+            |layout| layout.geometry(r.right, r.bottom),
+        ),
         text,
         mask_size: (width as _, height as _),
         coverage: mask.into(),

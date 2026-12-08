@@ -4,7 +4,7 @@ use crate::{
     controller::{AppError, AppResult, AppService},
 };
 use bs_core::{HistorySourceKind, IntPoint, NewHistoryEntry, selection::ForegroundAppInfo};
-use bs_platform::{PlatformError, SELECTION_CLIPBOARD_TOO_LARGE, SelectionSample};
+use bs_platform::{PlatformError, SELECTION_CLIPBOARD_TOO_LARGE, SelectionSample, selection_diag};
 use bs_providers::TranslationRequest;
 use std::sync::Arc;
 use tokio::sync::{Semaphore, mpsc::UnboundedSender};
@@ -94,13 +94,16 @@ impl Queue {
         let token = self.token.clone();
         let generation = self.generation;
         let serial = self.serial.clone();
+        let queued = selection_diag::Timer::start();
         tokio::spawn(async move {
             let Ok(_permit) = serial.acquire().await else {
                 return;
             };
             if token.is_cancelled() {
+                queued.finish("worker_queue", "cancelled");
                 return;
             }
+            queued.finish("worker_queue", "ready");
             // Keep the serial permit through the blocking clipboard transaction, including restoration.
             let tx = updates.clone();
             let cancel = token.clone();
@@ -123,6 +126,7 @@ async fn run(
 ) -> AppResult<NewHistoryEntry> {
     let settings = service.settings.selection()?;
     if !request.app.allowed(&settings) || !service.settings.labs()?.is_enabled(MODULE) {
+        selection_diag::record("acquire", "paused_or_blocked", request.sample.time);
         return Err(AppError::Message("selection-paused"));
     }
     let text = match request.text {
@@ -131,11 +135,16 @@ async fn run(
             let cancel = token.clone();
             let sample = request.sample;
             tokio::task::spawn_blocking(move || {
-                let app = bs_platform::app_info(sample.target)
-                    .ok_or(AppError::Message("selection-target"))?;
+                let check = selection_diag::Timer::start();
+                let Some(app) = bs_platform::app_info(sample.target) else {
+                    check.finish("acquire_target", "target_unavailable");
+                    return Err(AppError::Message("selection-target"));
+                };
                 if !app.allowed(&settings) {
+                    check.finish("acquire_target", "blocked");
                     return Err(AppError::Message("selection-target"));
                 }
+                check.finish("acquire_target", "allowed");
                 bs_platform::acquire_selected_text(sample, request.direct, &|| {
                     cancel.is_cancelled()
                 })
@@ -165,7 +174,18 @@ async fn run(
         request.target,
         request.model_id,
     );
-    tokio::select! { biased; _=token.cancelled()=>Err(AppError::Message("selection-paused")), result=translate=>result }
+    let timing = selection_diag::Timer::start();
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => {
+            timing.finish("translation", "cancelled");
+            Err(AppError::Message("selection-paused"))
+        }
+        result = translate => {
+            timing.finish("translation", if result.is_ok() { "ok" } else { "failed" });
+            result
+        }
+    }
 }
 pub(crate) async fn translate_selection(
     service: &AppService,

@@ -257,6 +257,13 @@ pub(crate) fn paint_labs(ui: &MainWindow, snapshot: &AppSnapshot) {
 pub(crate) fn paint_binding(ui: &MainWindow, snapshot: &AppSnapshot) {
     let page = ui.get_active_page();
     ui.set_binding(vm::binding(snapshot, vm::module(page), english(ui)));
+    if page == UiPage::Developer {
+        ui.set_diagnostic_rows(vm::list(crate::developer::environment_rows(
+            &snapshot.labs,
+            &snapshot.pool,
+            english(ui),
+        )));
+    }
 }
 
 pub(crate) fn selected_history(state: &UiState) -> Option<&HistoryEntry> {

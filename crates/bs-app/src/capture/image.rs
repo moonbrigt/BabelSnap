@@ -1,5 +1,5 @@
 use super::Result;
-use bs_capture::{CaptureRenderer, TallPngEncoder};
+use bs_capture::{CaptureRenderer, Fonts, TallPngEncoder};
 use bs_core::{AnnotationDocument, IntRect};
 use bs_platform::{CapturedFrame, DesktopSnapshot};
 use std::{
@@ -23,52 +23,47 @@ impl Source {
         };
         IntRect::new(0, 0, w as _, h as _)
     }
-    /// A viewport through a mosaic must include every source pixel in its edge cells.
     pub fn preview(&self, r: IntRect, document: &AnnotationDocument) -> Result<Vec<u8>> {
-        #[cfg(any(windows, test))]
-        let bounds = self.bounds();
-        #[cfg(any(windows, test))]
-        let mut padded = r;
-        #[cfg(not(any(windows, test)))]
-        let padded = r;
-        #[cfg(any(windows, test))]
-        if matches!(self, Self::Scroll(_)) {
-            let mut grid = None;
-            for item in document.items() {
-                if let bs_core::AnnotationKind::Mosaic { block_size, .. } = item.kind {
-                    if grid.is_some_and(|prior| prior != block_size) {
-                        padded = bounds;
-                        break;
-                    }
-                    grid = Some(block_size);
-                    let n = block_size.max(1) as i32;
-                    let x = r.x / n * n;
-                    let y = r.y / n * n;
-                    let right = ((r.right() + n - 1) / n * n).min(bounds.right());
-                    let bottom = ((r.bottom() + n - 1) / n * n).min(bounds.bottom());
-                    padded = IntRect::new(x, y, right - x, bottom - y);
-                }
-            }
-        }
-        let mut pixels = self.pixels(padded);
-        CaptureRenderer::render_rgba(
-            padded.width as _,
-            padded.height as _,
-            &mut pixels,
-            &document.offset_copy(-padded.x, -padded.y),
-        )
-        .map_err(|e| e.to_string())?;
-        if padded == r {
+        let (sample, pixels) = self.composite_region(r, r, document, &mut Fonts::default())?;
+        if sample == r {
             return Ok(pixels);
         }
-        let skip = (r.x - padded.x) as usize * 4;
+        let skip = (r.x - sample.x) as usize * 4;
         Ok(pixels
-            .chunks_exact(padded.width as usize * 4)
-            .skip((r.y - padded.y) as usize)
+            .chunks_exact(sample.width as usize * 4)
+            .skip((r.y - sample.y) as usize)
             .take(r.height as usize)
             .flat_map(|row| row[skip..skip + r.width as usize * 4].iter().copied())
             .collect())
     }
+
+    /// Paint the requested part of a selection, retaining its mosaic grid and layer order.
+    /// Extra pixels outside the request are for sampling only.
+    pub fn composite_region(
+        &self,
+        selection: IntRect,
+        requested: IntRect,
+        document: &AnnotationDocument,
+        fonts: &mut Fonts,
+    ) -> Result<(IntRect, Vec<u8>)> {
+        #[cfg(any(windows, test))]
+        let selection = if matches!(self, Self::Scroll(_)) {
+            self.bounds()
+        } else {
+            selection
+        };
+        let translate = |r: IntRect, dx, dy| IntRect::new(r.x + dx, r.y + dy, r.width, r.height);
+        let local = translate(requested, -selection.x, -selection.y);
+        let bounds = IntRect::new(0, 0, selection.width, selection.height);
+        let doc = document.offset_copy(-selection.x, -selection.y);
+        let padded = CaptureRenderer::sample_bounds(local, bounds, &doc);
+        let sample = translate(padded, selection.x, selection.y);
+        let mut pixels = self.pixels(sample);
+        CaptureRenderer::render_rgba_region(padded, &mut pixels, &doc, fonts)
+            .map_err(|e| e.to_string())?;
+        Ok((sample, pixels))
+    }
+
     /// Read only requested rows, including across a scroll-strip seam.
     pub fn pixels(&self, r: IntRect) -> Vec<u8> {
         let mut out = Vec::with_capacity(r.width as usize * r.height as usize * 4);

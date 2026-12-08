@@ -1,7 +1,13 @@
 use super::{CaptureWork, Result, coordinator::receive, image, work::RecognizedText};
 use crate::commands::Command;
-use bs_platform::CapturedFrame;
-use std::sync::mpsc;
+use bs_platform::{
+    CapturedFrame,
+    diagnostics::{self, ErrorCode, Event},
+};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use windows_sys::Win32::{
     Foundation::HWND,
@@ -46,7 +52,15 @@ impl Jobs {
         let window = hwnd as usize;
         let (stop, cancelled) = oneshot::channel();
         self.ticket = Some(stop);
-        std::thread::Builder::new()
+        let ocr_started = if translate {
+            None
+        } else {
+            diagnostics::enabled().then(Instant::now)
+        };
+        if ocr_started.is_some() {
+            diagnostics::record(|| Event::capture_ocr(ErrorCode::Started, Duration::ZERO));
+        }
+        let spawned = std::thread::Builder::new()
             .name("capture-action".into())
             .spawn(move || {
                 let work = async {
@@ -81,6 +95,18 @@ impl Jobs {
                     }),
                     Err(_) => Some(Err("无法启动截图工作线程".into())),
                 };
+                if let Some(started) = ocr_started {
+                    diagnostics::record(|| {
+                        Event::capture_ocr(
+                            match &result {
+                                Some(Ok(_)) => ErrorCode::Ok,
+                                Some(Err(_)) => ErrorCode::Failed,
+                                None => ErrorCode::Cancelled,
+                            },
+                            started.elapsed(),
+                        )
+                    });
+                }
                 if let Some(result) = result
                     && tx.send((serial, result)).is_ok()
                 {
@@ -88,8 +114,13 @@ impl Jobs {
                         PostMessageW(window as HWND, READY, 0, 0);
                     }
                 }
-            })
-            .map_err(|_| "无法启动截图工作线程")?;
+            });
+        if spawned.is_err()
+            && let Some(started) = ocr_started
+        {
+            diagnostics::record(|| Event::capture_ocr(ErrorCode::Failed, started.elapsed()));
+        }
+        spawned.map_err(|_| "无法启动截图工作线程")?;
         Ok(())
     }
     pub fn take(&mut self) -> Option<Result<Outcome>> {

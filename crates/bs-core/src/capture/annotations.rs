@@ -1,5 +1,7 @@
 use super::{IntPoint, IntRect, ResizeHandle, apply_handle_drag};
 
+pub const MAX_ANNOTATION_SIZE: f32 = 2048.;
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RgbaColor {
     pub r: u8,
@@ -115,6 +117,13 @@ pub fn arrow_head(start: IntPoint, end: IntPoint, width: f32) -> [(f32, f32); 3]
     ]
 }
 impl AnnotationKind {
+    pub fn has_drawable_geometry(&self) -> bool {
+        match self {
+            Self::Rectangle { rect } | Self::Ellipse { rect } => !rect.is_empty(),
+            Self::Arrow { start, end } => start != end,
+            _ => true,
+        }
+    }
     pub fn bounds(&self) -> IntRect {
         use AnnotationKind::*;
         match self {
@@ -245,12 +254,50 @@ impl AnnotationItem {
             ArrowEndpoint::End => *end = point,
         }
     }
+    pub fn limit_raster_size(&mut self, projection: f32) {
+        let limit = display_size_limit(projection);
+        let size = match &mut self.kind {
+            AnnotationKind::Emoji { size, .. } => size,
+            AnnotationKind::Text { font_size, .. } => font_size,
+            AnnotationKind::Mosaic { stroke_width, .. } => stroke_width,
+            _ => &mut self.style.stroke_width,
+        };
+        *size = size.min(limit);
+    }
+
     pub fn resize(&mut self, handle: ResizeHandle, dx: i32, dy: i32, bounds: IntRect) {
+        self.resize_projected(handle, dx, dy, bounds, 1.);
+    }
+
+    pub fn resize_projected(
+        &mut self,
+        handle: ResizeHandle,
+        dx: i32,
+        dy: i32,
+        bounds: IntRect,
+        projection: f32,
+    ) {
         let old = self.bounds();
-        let new = apply_handle_drag(old, handle, dx, dy, bounds);
-        if old.is_empty() || new.is_empty() {
+        if old.is_empty() || old.intersect(bounds).is_none() {
             return;
         }
+        if let AnnotationKind::Emoji { center, size, .. } = &mut self.kind
+            && handle != ResizeHandle::Move
+        {
+            let limit = display_size_limit(projection);
+            let resized = resize_square(old, handle, dx, dy, bounds, limit);
+            *center = IntPoint::new(
+                resized.x + resized.width / 2,
+                resized.y + resized.height / 2,
+            );
+            *size = (resized.width as f32).min(limit);
+            return;
+        }
+        let mut new = apply_handle_drag(old, handle, dx, dy, bounds);
+        new.x = new.x.min(bounds.right() - 1);
+        new.y = new.y.min(bounds.bottom() - 1);
+        new.width = new.width.max(1);
+        new.height = new.height.max(1);
         let sx = f64::from(new.width) / f64::from(old.width);
         let sy = f64::from(new.height) / f64::from(old.height);
         let scale = if (sx - 1.).abs() > (sy - 1.).abs() {
@@ -287,10 +334,21 @@ impl AnnotationItem {
             },
             scale,
         );
+        if let AnnotationKind::Text { font_size, .. } = &mut self.kind {
+            *font_size = font_size.max(1.);
+        }
+        self.limit_raster_size(projection);
     }
     pub fn hits(&self, p: IntPoint) -> bool {
+        self.hits_with_slop(p, 2., 0.)
+    }
+
+    pub fn hits_with_slop(&self, p: IntPoint, slop: f64, minimum: f64) -> bool {
         use AnnotationKind::*;
-        let r = f64::from(self.style.stroke_width) / 2. + 2.;
+        if !self.kind.has_drawable_geometry() {
+            return false;
+        }
+        let r = (f64::from(self.style.stroke_width) / 2. + slop).max(minimum);
         match &self.kind {
             Rectangle { rect } => {
                 let a = IntPoint::new(rect.x, rect.y);
@@ -300,9 +358,6 @@ impl AnnotationItem {
                 (self.style.filled && rect.contains(p)) || path_hit(&[a, b, c, d, a], p, r)
             }
             Ellipse { rect } => {
-                if rect.is_empty() {
-                    return false;
-                }
                 let (rx, ry) = (f64::from(rect.width) / 2., f64::from(rect.height) / 2.);
                 let (dx, dy) = (
                     f64::from(p.x) - f64::from(rect.x) - rx,
@@ -323,30 +378,114 @@ impl AnnotationItem {
                     sides[i] = (nx - x) * (p.y as f32 - y) - (ny - y) * (p.x as f32 - x);
                 }
                 distance(p, *start, *end) <= r
-                    || (start != end
-                        && (sides.iter().all(|&v| v >= 0.) || sides.iter().all(|&v| v <= 0.)))
+                    || sides.iter().all(|&v| v >= 0.)
+                    || sides.iter().all(|&v| v <= 0.)
             }
             Brush { points } => path_hit(points, p, r),
             Mosaic {
                 points,
                 stroke_width,
                 ..
-            } => path_hit(points, p, f64::from(*stroke_width) / 2. + 2.),
+            } => path_hit(
+                points,
+                p,
+                (f64::from(*stroke_width) / 2. + slop).max(minimum),
+            ),
             Text { .. } | LaidOutText { .. } | Emoji { .. } => self.kind.bounds().contains(p),
         }
     }
 }
+fn display_size_limit(projection: f32) -> f32 {
+    let limit = MAX_ANNOTATION_SIZE / projection.max(1.);
+    if limit * projection > MAX_ANNOTATION_SIZE {
+        limit.next_down()
+    } else {
+        limit
+    }
+}
+
+fn resize_square(
+    old: IntRect,
+    handle: ResizeHandle,
+    dx: i32,
+    dy: i32,
+    bounds: IntRect,
+    limit: f32,
+) -> IntRect {
+    use ResizeHandle::*;
+    let x: i32 = match handle {
+        TopLeft | Left | BottomLeft => -1,
+        TopRight | Right | BottomRight => 1,
+        _ => 0,
+    };
+    let y: i32 = match handle {
+        TopLeft | Top | TopRight => -1,
+        BottomLeft | Bottom | BottomRight => 1,
+        _ => 0,
+    };
+    let axes = x.abs_diff(0) + y.abs_diff(0);
+    let signed_side = f64::from(old.width)
+        + (f64::from(x) * f64::from(dx) + f64::from(y) * f64::from(dy)) / f64::from(axes);
+    // The active edges flip together through the opposite anchor.
+    let flip = if signed_side < 0. { -1 } else { 1 };
+    let axis = |direction: i32, start: i32, end: i32, lo: i32, hi: i32| {
+        let center = (start + (end - start) / 2).clamp(lo, hi - 1);
+        let anchor = if direction < 0 { end } else { start }.clamp(lo, hi);
+        let sign = direction * flip;
+        let room = match sign {
+            -1 => anchor - lo,
+            1 => hi - anchor,
+            _ => (2 * (center - lo) + 1).min(2 * (hi - center)),
+        };
+        (anchor, center, sign, room)
+    };
+    let (ax, cx, sx, width) = axis(x, old.x, old.right(), bounds.x, bounds.right());
+    let (ay, cy, sy, height) = axis(y, old.y, old.bottom(), bounds.y, bounds.bottom());
+    let side =
+        (signed_side.abs().round() as i32).clamp(1, width.min(height).min(limit as i32).max(1));
+    let position = |anchor: i32, center: i32, direction: i32, lo: i32, hi: i32| {
+        let start = match direction {
+            -1 => anchor - side,
+            1 => anchor,
+            _ => center - side / 2,
+        };
+        start.clamp(lo, hi - side)
+    };
+    IntRect::new(
+        position(ax, cx, sx, bounds.x, bounds.right()),
+        position(ay, cy, sy, bounds.y, bounds.bottom()),
+        side,
+        side,
+    )
+}
+
 #[derive(Debug)]
-enum Undo {
-    Added,
-    Replaced(usize, AnnotationItem),
-    Removed(usize, AnnotationItem),
-    Cleared(Vec<AnnotationItem>),
+enum Change {
+    Insert(usize, AnnotationItem),
+    Remove(usize),
+    Replace(usize, AnnotationItem),
+    Restore(Vec<AnnotationItem>),
+}
+impl Change {
+    fn apply(self, items: &mut Vec<AnnotationItem>) -> Self {
+        match self {
+            Self::Insert(index, item) => {
+                items.insert(index, item);
+                Self::Remove(index)
+            }
+            Self::Remove(index) => Self::Insert(index, items.remove(index)),
+            Self::Replace(index, item) => {
+                Self::Replace(index, std::mem::replace(&mut items[index], item))
+            }
+            Self::Restore(previous) => Self::Restore(std::mem::replace(items, previous)),
+        }
+    }
 }
 #[derive(Default, Debug)]
 pub struct AnnotationDocument {
     items: Vec<AnnotationItem>,
-    undo: Vec<Undo>,
+    undo: Vec<Change>,
+    redo: Vec<Change>,
 }
 impl AnnotationDocument {
     /// Copy committed gestures into a viewport or cropped output coordinate system.
@@ -360,7 +499,7 @@ impl AnnotationDocument {
         }
         Self {
             items,
-            undo: Vec::new(),
+            ..Self::default()
         }
     }
     pub fn scaled_copy(&self, factor: f32) -> Self {
@@ -393,11 +532,10 @@ impl AnnotationDocument {
     }
     /// Commit the finished gesture. Pointer previews stay outside the document.
     pub fn push_gesture(&mut self, item: AnnotationItem) -> bool {
-        if self.items.iter().any(|v| v.id == item.id) {
+        if !item.kind.has_drawable_geometry() || self.items.iter().any(|v| v.id == item.id) {
             return false;
         }
-        self.items.push(item);
-        self.undo.push(Undo::Added);
+        self.commit(Change::Insert(self.items.len(), item));
         true
     }
     pub fn push(&mut self, item: AnnotationItem) -> bool {
@@ -410,13 +548,10 @@ impl AnnotationDocument {
         let Some(i) = self.items.iter().position(|v| v.id == item.id) else {
             return false;
         };
-        if self.items[i] == item {
+        if !item.kind.has_drawable_geometry() || self.items[i] == item {
             return false;
         }
-        self.undo.push(Undo::Replaced(
-            i,
-            std::mem::replace(&mut self.items[i], item),
-        ));
+        self.commit(Change::Replace(i, item));
         true
     }
     pub fn translate_item(&mut self, id: u64, dx: i32, dy: i32) -> bool {
@@ -470,26 +605,32 @@ impl AnnotationDocument {
         let Some(index) = self.items.iter().position(|i| i.id == id) else {
             return false;
         };
-        self.undo
-            .push(Undo::Removed(index, self.items.remove(index)));
+        self.commit(Change::Remove(index));
         true
     }
     pub fn clear(&mut self) {
         if !self.items.is_empty() {
-            self.undo
-                .push(Undo::Cleared(std::mem::take(&mut self.items)))
+            self.commit(Change::Restore(Vec::new()));
         }
     }
+    fn commit(&mut self, change: Change) {
+        self.undo.push(change.apply(&mut self.items));
+        self.redo.clear();
+    }
+
     pub fn undo(&mut self) -> bool {
-        match self.undo.pop() {
-            None => return false,
-            Some(Undo::Added) => {
-                self.items.pop();
-            }
-            Some(Undo::Replaced(i, item)) => self.items[i] = item,
-            Some(Undo::Removed(i, item)) => self.items.insert(i, item),
-            Some(Undo::Cleared(items)) => self.items = items,
-        }
+        let Some(change) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(change.apply(&mut self.items));
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(change) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push(change.apply(&mut self.items));
         true
     }
 }

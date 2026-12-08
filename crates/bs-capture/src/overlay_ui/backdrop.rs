@@ -94,4 +94,22 @@ impl Backdrop {
         }
         Ok(())
     }
+
+    /// Restore a rectangle of an unannotated frame before redrawing decorations.
+    pub fn restore(&self, frame: &mut Pixmap, area: IntRect, region: IntRect) {
+        let stride = self.dim.width() as usize * 4;
+        for y in area.y as usize..area.bottom() as usize {
+            let start = y * stride + area.x as usize * 4;
+            let end = start + area.width as usize * 4;
+            frame.data_mut()[start..end].copy_from_slice(&self.dim.data()[start..end]);
+        }
+        if let Some(clip) = area.intersect(region).and_then(|r| self.clip(r)) {
+            let len = clip.width as usize * 4;
+            for y in clip.y as usize..clip.bottom() as usize {
+                let src = (y * self.width + clip.x as usize) * 4;
+                let dst = y * stride + clip.x as usize * 4;
+                frame.data_mut()[dst..dst + len].copy_from_slice(&self.original[src..src + len]);
+            }
+        }
+    }
 }

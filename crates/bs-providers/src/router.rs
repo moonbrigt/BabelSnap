@@ -15,6 +15,8 @@ use crate::{
     adapters::{self, Context, TranslationAdapter},
 };
 
+use bs_platform::diagnostics::{ErrorCode, Operation, OperationKind};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranslationRequest {
     pub text: String,
@@ -109,11 +111,39 @@ impl TranslationRouter {
         request: &TranslationRequest,
         probe: bool,
     ) -> Result<TranslationResult, ProviderError> {
+        let started = Instant::now();
+        let mut diagnostics = Operation::start(
+            OperationKind::Translate,
+            request
+                .module_id
+                .or((!probe).then_some(ModuleId::IoTranslate)),
+            started,
+        );
+        let result = self
+            .translate_request(request, probe, started, &mut diagnostics)
+            .await;
+        if let Some(diagnostics) = diagnostics {
+            diagnostics.finish(
+                result
+                    .as_ref()
+                    .err()
+                    .map_or(ErrorCode::Ok, ProviderError::diagnostic_code),
+            );
+        }
+        result
+    }
+
+    async fn translate_request(
+        &self,
+        request: &TranslationRequest,
+        probe: bool,
+        started: Instant,
+        diagnostics: &mut Option<Operation>,
+    ) -> Result<TranslationResult, ProviderError> {
         if request.text.trim().is_empty() {
             return Err(ProviderError::Validation("请输入要翻译的内容".into()));
         }
         let module = request.module_id.unwrap_or(ModuleId::IoTranslate);
-        let started = Instant::now();
         let store = self.store.clone();
         let secrets = self.secrets.clone();
         let model_id = request.model_id.clone();
@@ -139,6 +169,9 @@ impl TranslationRouter {
         })
         .await
         .map_err(|_| ProviderError::Upstream(502, "无法读取服务配置，请稍后重试".into()))??;
+        if let Some(diagnostics) = diagnostics {
+            diagnostics.model(&model);
+        }
         let descriptor = ProviderRegistry::get(&model.provider_key)?;
         let adapter = self
             .adapters
@@ -150,6 +183,9 @@ impl TranslationRouter {
             descriptor.chunk_limit,
             descriptor.chunk_budget,
         )?;
+        if let Some(diagnostics) = diagnostics {
+            diagnostics.count(chunks.len());
+        }
         let chunked = chunks.len() > 1;
         let mut output = String::new();
         let mut source = None;

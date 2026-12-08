@@ -54,6 +54,7 @@ pub enum ModuleId {
     IoTranslate,
     SelectionTranslate,
     History,
+    Developer,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +119,7 @@ mod tests {
         assert_round_trip(ModuleId::IoTranslate, "io-translate");
         assert_round_trip(ModuleId::SelectionTranslate, "selection-translate");
         assert_round_trip(ModuleId::History, "history");
+        assert_round_trip(ModuleId::Developer, "developer");
         assert_round_trip(UiLanguage::ZhHans, "zh-hans");
         assert_round_trip(UiLanguage::En, "en");
     }

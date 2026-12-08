@@ -75,15 +75,38 @@ pub(super) use crosshair::capture_cursor;
 
 pub fn set_cursor(hwnd: HWND, kind: *const u16) {
     unsafe {
+        SetCursor(cache_cursor(hwnd, kind));
+    }
+}
+
+fn cache_cursor(hwnd: HWND, kind: *const u16) -> HCURSOR {
+    unsafe {
         let cursor = if kind == IDC_CROSS {
             capture_cursor()
         } else {
             LoadCursorW(null_mut(), kind)
         };
         SetPropW(hwnd, w!("BS.Cursor"), cursor);
-        SetCursor(cursor);
+        cursor
     }
 }
+
+pub fn set_overlay_cursor(hwnd: HWND, kind: *const u16) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+    let cursor = cache_cursor(hwnd, kind);
+    unsafe {
+        let mut screen = POINT::default();
+        let capture = GetCapture();
+        if capture == hwnd
+            || capture.is_null()
+                && GetCursorPos(&mut screen) != 0
+                && WindowFromPoint(screen) == hwnd
+        {
+            SetCursor(cursor);
+        }
+    }
+}
+
 pub fn monitor_scale(point: POINT) -> f32 {
     use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     let mut x = 96;
@@ -106,6 +129,7 @@ impl Drop for NativeWindow {
         }
     }
 }
+pub const POINTER_CANCELLED: u32 = WM_APP + 45;
 pub const TEXT_CHANGED: u32 = WM_APP + 44;
 pub const REQUEST_CLOSE: u32 = WM_APP + 33;
 const CARD_PIXELS: *const u16 = w!("BS.CardPixels");
@@ -113,6 +137,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     if msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE {
         unsafe {
             RemovePropW(hwnd, w!("BS.PointerHeld"));
+            if !GetPropW(hwnd, w!("BS.OverlayInput")).is_null() {
+                PostMessageW(hwnd, POINTER_CANCELLED, 0, 0);
+            }
         }
     }
     if msg == WM_PAINT {
@@ -154,7 +181,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             PostMessageW(hwnd, TEXT_CHANGED, w, l);
         }
         0
-    } else if msg == WM_SETCURSOR && u32::from(l as u16) == HTCLIENT {
+    } else if msg == WM_SETCURSOR && w == hwnd as usize && u32::from(l as u16) == HTCLIENT {
         let cursor = unsafe { GetPropW(hwnd, w!("BS.Cursor")) };
         if !cursor.is_null() {
             unsafe { SetCursor(cursor) };

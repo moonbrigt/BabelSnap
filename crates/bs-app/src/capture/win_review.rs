@@ -212,7 +212,7 @@ fn export_review_wechat_pngs() {
     canvas.paint(window.0, &editor).unwrap();
     let mut text = canvas.review_frame();
     // Composite the EDIT control's native glyph coverage onto the existing desktop pixels.
-    let kind = win_text::committed(edit, editor.pointer, 1.)
+    let kind = win_text::committed(edit, editor.pointer, 1., None)
         .unwrap()
         .unwrap();
     assert!(

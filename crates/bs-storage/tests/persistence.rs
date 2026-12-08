@@ -20,6 +20,41 @@ fn sandbox() -> (TempDir, AppDataPaths) {
 }
 
 #[test]
+fn developer_defaults_off_without_recovering_legacy_labs() {
+    let (_dir, paths) = sandbox();
+    let fresh = JsonSettingsStore::open(&paths).unwrap();
+    assert!(!fresh.labs().unwrap().is_enabled(ModuleId::Developer));
+    drop(fresh);
+
+    let path = paths.settings_dir.join("labs.json");
+    let legacy = br#"{"enabled_by_feature":{"capture":true,"io-translate":false,"selection-translate":true,"history":true}}"#;
+    fs::write(&path, legacy).unwrap();
+    let store = JsonSettingsStore::open(&paths).unwrap();
+    let state = store.labs().unwrap();
+    assert!(!state.is_enabled(ModuleId::Developer));
+    assert!(!state.is_enabled(ModuleId::IoTranslate));
+    assert!(state.is_enabled(ModuleId::Capture));
+    assert_eq!(fs::read(&path).unwrap(), legacy);
+    assert!(
+        !fs::read_dir(&paths.settings_dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("labs.json.corrupt.")
+            })
+    );
+
+    store
+        .save_labs(&state.with_toggle(ModuleId::Developer, true))
+        .unwrap();
+    let reopened = JsonSettingsStore::open(&paths).unwrap();
+    assert!(reopened.labs().unwrap().is_enabled(ModuleId::Developer));
+}
+
+#[test]
 fn capture_and_selection_validate_roundtrip_and_archive_corrupt_files() {
     let (_dir, paths) = sandbox();
     let store = JsonSettingsStore::open(&paths).unwrap();

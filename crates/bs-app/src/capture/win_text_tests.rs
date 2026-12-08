@@ -318,3 +318,231 @@ fn original_resolution_editor_exports() {
         }
     }
 }
+
+#[test]
+fn double_click_reedit_preserves_stretched_text_box_and_cropped_anchor() {
+    let screen = IntRect::new(0, 0, 900, 520);
+    let window = NativeWindow::editor(screen).unwrap();
+    for cropped in [false, true] {
+        let frame = blank(900, 520, [255; 4]);
+        let mut e = Editor::new(Source::Pinned(Arc::new(frame)), screen, String::new());
+        e.image.rect = IntRect::new(48, 72, 792, 370);
+        e.tool = Some(Tool::Text);
+        e.pointer = IntPoint::new(192, 124);
+        e.click(window.0).unwrap();
+        let child = e.edit.as_ref().unwrap().0;
+        unsafe {
+            SetWindowTextW(child, w!("Hello wide"));
+        }
+        assert!(e.finish_text(true));
+        let original = e.image.document.items()[0].bounds();
+        let id = e.image.document.items()[0].id;
+        e.selected = Some(id);
+        e.pointer = IntPoint::new(original.right(), original.y + original.height / 2);
+        e.press(window.0).unwrap();
+        e.pointer.x += 143;
+        e.up(window.0).unwrap();
+        let stretched = e.image.document.items()[0].bounds();
+        assert_eq!(stretched.width, original.width + 143);
+        assert_eq!(stretched.x, original.x);
+        if cropped {
+            e.crop_bounds = Some(e.image.rect);
+            let top = stretched.y + stretched.height / 3;
+            e.image.rect.height -= top - e.image.rect.y;
+            e.image.rect.y = top;
+        }
+        e.pointer = IntPoint::new(stretched.x + 64, stretched.bottom() - 2);
+        e.double_click(window.0).unwrap();
+        let child = e.edit.as_ref().unwrap().0;
+        if cropped {
+            let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+            unsafe {
+                assert_ne!(GetWindowRgn(child, region), ERROR);
+                let mut clip = RECT::default();
+                GetRgnBox(region, &mut clip);
+                assert_eq!(
+                    clip.top,
+                    e.crop_handle_bands(e.scale())[0].bottom() - stretched.y
+                );
+                DeleteObject(region);
+            }
+        }
+        unsafe {
+            SetWindowTextW(child, w!("Hello tide"));
+        }
+        assert!(e.finish_text(true));
+        let edited = &e.image.document.items()[0];
+        let AnnotationKind::LaidOutText {
+            text,
+            rect,
+            mask_size,
+            coverage,
+        } = &edited.kind
+        else {
+            panic!("text did not commit");
+        };
+        assert_eq!(text, "Hello tide");
+        assert_eq!(*rect, stretched);
+        assert_eq!(*mask_size, (original.width as _, original.height as _));
+        assert!(coverage.iter().any(|&value| value > 0));
+        assert!(e.image.document.undo());
+        assert_eq!(e.image.document.items()[0].bounds(), stretched);
+    }
+}
+
+#[test]
+fn inline_reedit_pattern_matches_parent_mosaic_at_every_box_pixel() {
+    let screen = IntRect::new(0, 0, 900, 520);
+    let mut frame = blank(900, 520, [255; 4]);
+    for (i, pixel) in frame.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (i % 900, i / 900);
+        *pixel = [(x * 3) as u8, (y * 5) as u8, (x * 7 + y * 13) as u8, 255];
+    }
+    let mut e = Editor::new(Source::Pinned(Arc::new(frame)), screen, String::new());
+    e.image.rect = IntRect::new(35, 59, 810, 420);
+    let mosaic = bs_core::AnnotationItem {
+        id: 50,
+        style: AnnotationStyle::default(),
+        kind: AnnotationKind::Mosaic {
+            points: vec![IntPoint::new(130, 190), IntPoint::new(430, 190)],
+            stroke_width: 130.,
+            block_size: 17,
+        },
+    };
+    assert!(e.image.document.push_gesture(mosaic));
+    let window = NativeWindow::editor(screen).unwrap();
+    e.tool = Some(Tool::Text);
+    let anchor = IntPoint::new(191, 179);
+    e.pointer = IntPoint::new(anchor.x, 310);
+    e.click(window.0).unwrap();
+    unsafe {
+        SetWindowTextW(e.edit.as_ref().unwrap().0, w!("Mosaic backdrop"));
+    }
+    assert!(e.finish_text(true));
+    let text_id = e.image.document.items()[1].id;
+    assert!(
+        e.image
+            .document
+            .translate_item(text_id, 0, anchor.y - e.pointer.y)
+    );
+    e.pointer = anchor;
+    let box_rect = e.image.document.items()[1].bounds();
+    assert_ne!((box_rect.x - e.image.rect.x) % 17, 0);
+    assert_ne!((box_rect.y - e.image.rect.y) % 17, 0);
+    e.pointer.x += 20;
+    e.double_click(window.0).unwrap();
+
+    let child = e.edit.as_ref().unwrap().0;
+    let mut input_bg = Surface::new(box_rect.width, box_rect.height).unwrap();
+    let mut parent = Surface::new(screen.width, screen.height).unwrap();
+    Canvas::new(screen)
+        .unwrap()
+        .paint_test_frame(parent.dc, &e, false);
+    unsafe {
+        let brush = SendMessageW(window.0, WM_CTLCOLOREDIT, input_bg.dc as _, child as _) as HBRUSH;
+        assert!(!brush.is_null());
+        assert_ne!(
+            FillRect(
+                input_bg.dc,
+                &rect(IntRect::new(0, 0, box_rect.width, box_rect.height)),
+                brush
+            ),
+            0
+        );
+        GdiFlush();
+    }
+    let parent = parent.pixels();
+    for (y, row) in input_bg
+        .pixels()
+        .chunks_exact(box_rect.width as usize * 4)
+        .enumerate()
+    {
+        for (x, actual) in row.as_chunks::<4>().0.iter().enumerate() {
+            let pixel =
+                ((box_rect.y as usize + y) * screen.width as usize + box_rect.x as usize + x) * 4;
+            assert_eq!(
+                &actual[..3],
+                &parent[pixel..pixel + 3],
+                "edit pixel ({x}, {y})"
+            );
+        }
+    }
+}
+#[test]
+fn inline_reedit_edit_region_excludes_both_crop_handle_bands() {
+    let screen = IntRect::new(0, 0, 900, 520);
+    let window = NativeWindow::editor(screen).unwrap();
+    let frame = blank(900, 520, [255; 4]);
+    let mut e = Editor::new(Source::Pinned(Arc::new(frame)), screen, String::new());
+    e.crop_bounds = Some(screen);
+    e.image.rect = IntRect::new(0, 125, 900, 100);
+    let text = IntRect::new(100, 100, 160, 150);
+    assert!(e.image.document.push_gesture(AnnotationItem {
+        id: 1,
+        style: AnnotationStyle::default(),
+        kind: AnnotationKind::LaidOutText {
+            rect: text,
+            text: "Crop me".into(),
+            mask_size: (160, 150),
+            coverage: vec![255; 160 * 150].into(),
+        },
+    }));
+    e.pointer = IntPoint::new(140, 175);
+    assert!(matches!(e.double_click(window.0).unwrap(), Flow::Continue));
+    let child = e.edit.as_ref().unwrap().0;
+    let region = win_text::GdiObject(unsafe { CreateRectRgn(0, 0, 0, 0) });
+    assert!(!region.0.is_null());
+    assert_ne!(unsafe { GetWindowRgn(child, region.0) }, ERROR);
+    let in_edit = |y| unsafe { PtInRegion(region.0, e.pointer.x - text.x, y - text.y) != 0 };
+    assert!(in_edit(175));
+    let outline = e.edit_box.unwrap();
+    assert!(
+        e.crop_handle_bands(e.scale())
+            .iter()
+            .all(|band| band.intersect(outline).is_none())
+    );
+    let mut canvas = Canvas::new(screen).unwrap();
+    let surface = Surface::new(screen.width, screen.height).unwrap();
+    canvas.paint_test_frame(surface.dc, &e, true);
+    let with_outline = canvas.review_frame().rgba;
+    e.edit_box = None;
+    canvas.paint_test_frame(surface.dc, &e, true);
+    let without_outline = canvas.review_frame().rgba;
+    e.edit_box = Some(outline);
+
+    assert!(
+        with_outline != without_outline,
+        "the edit decoration must be painted"
+    );
+    for band in e.crop_handle_bands(e.scale()) {
+        for y in band.y..band.bottom() {
+            let start = ((y * screen.width + band.x) * 4) as usize;
+            let end = start + band.width as usize * 4;
+            let (with, _) = with_outline[start..end].as_chunks::<4>();
+            let (without, _) = without_outline[start..end].as_chunks::<4>();
+            let decorated_pixels = with
+                .iter()
+                .zip(without)
+                .filter(|(with, without)| with != without)
+                .count();
+            assert_eq!(
+                decorated_pixels, 0,
+                "edit decoration on crop handle row {y}"
+            );
+        }
+    }
+
+    let radius = px(6., e.scale());
+    for edge in [e.image.rect.y, e.image.rect.bottom()] {
+        assert!((edge - radius..=edge + radius).all(|y| !in_edit(y)));
+    }
+    e.pointer.y = e.image.rect.y + radius;
+    assert!(matches!(e.hit(), Hit::Selection(ResizeHandle::Top)));
+    assert!(matches!(e.press(window.0).unwrap(), Flow::Continue));
+    assert!(e.edit.is_none());
+    assert!(matches!(
+        e.drag,
+        Some(Drag::Resize(_, _, ResizeHandle::Top))
+    ));
+    e.up(window.0).unwrap();
+}

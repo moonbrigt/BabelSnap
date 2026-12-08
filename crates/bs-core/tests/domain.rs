@@ -253,16 +253,20 @@ fn general_settings_and_labs_use_platform_independent_defaults() {
             .iter()
             .map(|feature| feature.sort_order)
             .collect::<Vec<_>>(),
-        [1, 2, 3, 4]
+        [1, 2, 3, 4, 5]
     );
     for feature in LabsCatalog::all() {
-        assert!(labs.is_enabled(feature.id));
+        assert_eq!(
+            labs.is_enabled(feature.id),
+            feature.id != ModuleId::Developer
+        );
         assert!(!labs.with_toggle(feature.id, false).is_enabled(feature.id));
     }
     let partial: LabsState =
         serde_json::from_str(r#"{"enabled_by_feature":{"history":false}}"#).unwrap();
     assert!(!partial.is_enabled(ModuleId::History));
     assert!(partial.is_enabled(ModuleId::Capture));
+    assert!(!partial.is_enabled(ModuleId::Developer));
 }
 
 #[test]

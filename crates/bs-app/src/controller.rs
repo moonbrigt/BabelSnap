@@ -265,7 +265,15 @@ impl AppService {
     pub fn set_lab(&self, module: ModuleId, enabled: bool) -> AppResult<()> {
         self.settings
             .save_labs(&self.settings.labs()?.with_toggle(module, enabled))?;
+        if module == ModuleId::Developer {
+            self.configure_diagnostics(enabled)?;
+        }
         Ok(())
+    }
+
+    pub(crate) fn configure_diagnostics(&self, enabled: bool) -> AppResult<()> {
+        bs_platform::diagnostics::set_developer(&self.paths.data_root, enabled)
+            .map_err(|_| AppError::Message("diagnostics-unavailable"))
     }
 
     pub async fn update_general(&self, change: GeneralChange) -> AppResult<()> {

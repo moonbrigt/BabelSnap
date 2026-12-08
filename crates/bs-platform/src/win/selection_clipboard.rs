@@ -1,5 +1,7 @@
 use super::selection_apps::{still_foreground, target};
-use crate::{PlatformError, SELECTION_CLIPBOARD_TOO_LARGE, SelectionSample, SelectionTarget};
+use crate::{
+    PlatformError, SELECTION_CLIPBOARD_TOO_LARGE, SelectionSample, SelectionTarget, selection_diag,
+};
 use std::{
     ptr::{null, null_mut},
     thread,
@@ -199,35 +201,53 @@ fn wait_change(
     owner: HWND,
     before: u32,
     deadline: Instant,
-    active: &dyn Fn() -> bool,
-) -> Option<(u32, Open)> {
-    while Instant::now() < deadline && active() {
+    stopped: impl Fn() -> Option<&'static str>,
+) -> std::result::Result<(u32, Open), &'static str> {
+    while Instant::now() < deadline {
+        if let Some(reason) = stopped() {
+            return Err(reason);
+        }
         if let Some(open) = Open::try_once(owner) {
             // Observe the committed sequence. A writer can advance it several times
             // while publishing its text, HTML and other formats under one lock.
             let seq = sequence();
             if seq != 0 && seq != before {
-                return Some((seq, open));
+                return Ok((seq, open));
             }
         }
         thread::sleep(Duration::from_millis(5));
     }
-    None
+    Err("timeout")
 }
 pub(super) fn direct_sequence(
     sample: SelectionSample,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<u32> {
+    let timer = selection_diag::Timer::start();
     if sample.clipboard_sequence == 0 {
+        timer.finish("clipboard_direct_sequence", "missing_sequence");
         return None;
     }
-    wait_change(
+    let change = wait_change(
         null_mut(),
         sample.clipboard_sequence,
         sample.time + Duration::from_millis(350),
-        &|| !cancelled() && still_foreground(sample.target),
+        || {
+            if cancelled() {
+                Some("cancelled")
+            } else if !still_foreground(sample.target) {
+                Some("target_changed")
+            } else {
+                None
+            }
+        },
     )
-    .map(|(seq, _)| seq)
+    .map(|(seq, _)| seq);
+    timer.finish(
+        "clipboard_direct_sequence",
+        change.as_ref().map_or_else(|reason| *reason, |_| "changed"),
+    );
+    change.ok()
 }
 pub(super) fn direct(
     target: SelectionTarget,
@@ -239,6 +259,8 @@ pub(super) fn direct(
     }
     let open = Open::new(null_mut())?;
     if sequence() != seq || !owner_matches(&open, target) || !safe()? {
+        selection_diag::Timer::start()
+            .finish("clipboard_direct_skip", "stale_or_unowned_or_unsafe");
         return Ok(None);
     }
     let text = read_text(&open);
@@ -286,6 +308,10 @@ pub(super) fn copy(t: SelectionTarget, safe: &dyn Fn() -> Result<bool>) -> Resul
     };
     if !safe()? || before == 0 || before != sequence() || super::selection_text::conflicting_keys()
     {
+        selection_diag::Timer::start().finish(
+            "clipboard_copy_skip",
+            "unsafe_or_sequence_changed_or_keys_down",
+        );
         return Ok(None);
     }
     let keys = [
@@ -309,19 +335,23 @@ pub(super) fn copy(t: SelectionTarget, safe: &dyn Fn() -> Result<bool>) -> Resul
         }
     }
     // After injection, finish the transaction even if this request has been superseded.
-    let (seq, open) = if let Some(copy) = wait_change(
+    let wait = selection_diag::Timer::start();
+    let (seq, open) = if let Ok(copy) = wait_change(
         owner.0,
         before,
         Instant::now() + Duration::from_millis(500),
-        &|| true,
+        || None,
     ) {
+        wait.finish("clipboard_copy_sequence", "changed");
         copy
     } else {
         let seq = sequence();
         if seq == 0 || seq == before {
+            wait.finish("clipboard_copy_sequence", "timeout");
             return Ok(None);
         }
         // Give a busy clipboard time to unlock while keeping the observed sequence.
+        wait.finish("clipboard_copy_sequence", "changed_while_busy");
         (seq, Open::retry(owner.0, 300)?)
     };
     let text = complete_copy(

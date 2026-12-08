@@ -300,6 +300,14 @@ unsafe extern "system" fn window_proc(
                     Shell_NotifyIconW(NIM_MODIFY, &icon_data(hwnd, state));
                     return 0;
                 }
+                // The main Slint HWND may be gone when the app is in the tray.
+                WM_QUERYENDSESSION => return 1,
+                WM_ENDSESSION => {
+                    if wparam != 0 {
+                        (state.on_command)(TrayCommand::Quit);
+                    }
+                    return 0;
+                }
                 WM_CLOSE => {
                     if state.menu_open.get() {
                         EndMenu();

@@ -78,7 +78,7 @@ export component LabsView inherits VerticalLayout {
     HorizontalLayout {
         alignment: start;
         TabStrip {
-            for label[index] in [I18n.t("全部", "All"), I18n.t("翻译", "Translation"), I18n.t("历史记录", "History")]: SegmentedTab {
+            for label[index] in [I18n.t("全部", "All"), I18n.t("翻译", "Translation"), I18n.t("历史记录", "History"), I18n.t("诊断", "Diagnostics")]: SegmentedTab {
                 label: label;
                 selected: root.category == index;
                 activated => { root.category = index; root.filter(root.search, index); }

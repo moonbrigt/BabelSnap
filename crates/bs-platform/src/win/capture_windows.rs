@@ -111,8 +111,12 @@ pub fn capture_window_candidates(desktop: IntRect) -> Vec<IntRect> {
     };
     let data = (&raw mut snapshot) as LPARAM;
     // Both enumerators call back synchronously while snapshot lives on this stack.
+    let started = crate::diagnostics::enabled().then(std::time::Instant::now);
     unsafe { EnumWindows(Some(window), data) };
     let count = snapshot.regions.len();
+    if let Some(started) = started {
+        crate::diagnostics::record(|| crate::diagnostics::Event::windows(count, started.elapsed()));
+    }
     unsafe { EnumDisplayMonitors(null_mut(), null(), Some(monitor), data) };
     if snapshot.regions.len() == count {
         snapshot

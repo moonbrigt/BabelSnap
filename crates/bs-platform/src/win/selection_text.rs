@@ -2,7 +2,9 @@ use super::{
     selection_apps::{still_foreground, target},
     selection_clipboard as clipboard,
 };
-use crate::{PlatformError, SelectionSample, SelectionTarget};
+use crate::{
+    PlatformError, SELECTION_CLIPBOARD_TOO_LARGE, SelectionSample, SelectionTarget, selection_diag,
+};
 use std::{
     ptr::null_mut,
     thread,
@@ -129,12 +131,27 @@ pub(super) fn conflicting_keys() -> bool {
         .into_iter()
         .any(|k| unsafe { GetAsyncKeyState(i32::from(k)) < 0 })
 }
+fn outcome(result: &Result<Option<String>, PlatformError>) -> &'static str {
+    match result {
+        Ok(Some(_)) => "acquired",
+        Ok(None) => "empty_or_stale",
+        Err(PlatformError::SelectionProtected) => "protected",
+        Err(PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE)) => "snapshot_too_large",
+        Err(_) => "failed",
+    }
+}
+
 pub fn acquire_selected_text(
     sample: SelectionSample,
     direct: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<String>, PlatformError> {
-    if cancelled() || !still_foreground(sample.target) || sample.target.pid == std::process::id() {
+    if cancelled() {
+        selection_diag::record("acquire", "cancelled", sample.time);
+        return Ok(None);
+    }
+    if !still_foreground(sample.target) || sample.target.pid == std::process::id() {
+        selection_diag::record("acquire", "target_changed_or_self", sample.time);
         return Ok(None);
     }
     // Capture the sequence within the gesture deadline, before a slow UIA provider can delay us.
@@ -146,6 +163,8 @@ pub fn acquire_selected_text(
     } else {
         None
     };
+    let init = selection_diag::Timer::start();
+    init.finish("uia_init", "started");
     let _apartment = unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED)
             .ok()
@@ -153,42 +172,88 @@ pub fn acquire_selected_text(
             .map(|_| Apartment)
     };
     let automation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
+    init.finish(
+        "uia_init",
+        if automation.is_some() {
+            "ready"
+        } else {
+            "unavailable"
+        },
+    );
     let mut focus = Focus {
         automation,
         target: sample.target,
         initial: None,
         native_focus: Focus::focused_hwnd(sample.target),
     };
+    let initial = selection_diag::Timer::start();
+    initial.finish("uia_initial_focus", "started");
     focus.initial = focus.element();
+    initial.finish(
+        "uia_initial_focus",
+        if focus.initial.is_some() {
+            "found"
+        } else {
+            "unavailable"
+        },
+    );
     let safe = || {
+        let check = selection_diag::Timer::start();
         if cancelled() {
+            check.finish("focus_check", "cancelled");
             return Ok(false);
         }
-        Ok(focus.safe()? && !cancelled())
+        let result = focus.safe().map(|safe| safe && !cancelled());
+        check.finish(
+            "focus_check",
+            match &result {
+                Ok(true) => "allowed",
+                Ok(false) => "target_changed_or_cancelled",
+                Err(_) => "protected",
+            },
+        );
+        result
     };
     if let Some(seq) = copied {
-        return clipboard::direct(sample.target, seq, &safe);
+        let timer = selection_diag::Timer::start();
+        let result = clipboard::direct(sample.target, seq, &safe);
+        timer.finish("clipboard_direct", outcome(&result));
+        return result;
     }
     if !safe()? {
         return Ok(None);
     }
-    if let Some(text) = focus.selection()? {
+    let timer = selection_diag::Timer::start();
+    let selected = focus.selection();
+    timer.finish("uia_selection", outcome(&selected));
+    if let Some(text) = selected? {
         return Ok(safe()?.then_some(text));
     }
     let start = Instant::now();
     while conflicting_keys() {
-        if start.elapsed() >= Duration::from_millis(1200)
-            || cancelled()
-            || !still_foreground(sample.target)
-        {
+        let skip = if start.elapsed() >= Duration::from_millis(1200) {
+            Some("timeout")
+        } else if cancelled() {
+            Some("cancelled")
+        } else if !still_foreground(sample.target) {
+            Some("target_changed")
+        } else {
+            None
+        };
+        if let Some(skip) = skip {
+            selection_diag::record("conflicting_keys", skip, start);
             return Ok(None);
         }
         thread::sleep(Duration::from_millis(8));
     }
+    selection_diag::record("conflicting_keys", "released", start);
     if !safe()? {
         return Ok(None);
     }
-    clipboard::copy(sample.target, &safe)
+    let timer = selection_diag::Timer::start();
+    let result = clipboard::copy(sample.target, &safe);
+    timer.finish("clipboard_copy", outcome(&result));
+    result
 }
 
 #[cfg(test)]

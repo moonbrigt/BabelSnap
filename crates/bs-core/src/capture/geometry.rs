@@ -90,11 +90,14 @@ pub fn apply_handle_drag(
     bounds: IntRect,
 ) -> IntRect {
     use ResizeHandle::*;
-    let r = rect.clamp_to(bounds);
-    if r.is_empty() {
-        return r;
+    if rect.is_empty() || bounds.is_empty() {
+        return rect.clamp_to(bounds);
     }
     if handle == Move {
+        let r = rect.clamp_to(bounds);
+        if r.is_empty() {
+            return r;
+        }
         return IntRect::new(
             r.x.saturating_add(dx)
                 .clamp(bounds.x, bounds.right() - r.width),
@@ -104,8 +107,8 @@ pub fn apply_handle_drag(
             r.height,
         );
     }
-    let mut a = IntPoint::new(r.x, r.y);
-    let mut b = IntPoint::new(r.right(), r.bottom());
+    let mut a = IntPoint::new(rect.x, rect.y);
+    let mut b = IntPoint::new(rect.right(), rect.bottom());
     if matches!(handle, TopLeft | Left | BottomLeft) {
         a.x = a.x.saturating_add(dx).clamp(bounds.x, bounds.right())
     }

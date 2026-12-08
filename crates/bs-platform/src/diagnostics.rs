@@ -1,0 +1,599 @@
+//! Process-wide, opt-in diagnostics. Producers enqueue metadata without waiting for disk I/O.
+use std::{
+    collections::VecDeque,
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        mpsc::{self, SyncSender},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime},
+};
+
+use bs_core::{ModelAsset, ModelPoolCatalog, ModuleId, ProviderRegistry};
+
+const MAX_BYTES: u64 = 1024 * 1024;
+const MAX_LINES: usize = 200;
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static SINK: OnceLock<Sink> = OnceLock::new();
+
+struct Sink {
+    path: PathBuf,
+    forced: bool,
+    selection_stderr: bool,
+    disk_write_failed: AtomicBool,
+    worker: Mutex<Option<Worker>>,
+    lines: Mutex<VecDeque<String>>,
+    output: Mutex<()>,
+    generation: AtomicU64,
+    revision: AtomicU64,
+}
+
+struct Worker {
+    sender: SyncSender<Entry>,
+    thread: JoinHandle<()>,
+}
+
+struct Entry {
+    generation: u64,
+    time: SystemTime,
+    event: Event,
+}
+
+pub struct Session;
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(sink) = SINK.get() {
+            let mut worker = sink.worker.lock().expect("diagnostics worker poisoned");
+            stop(&mut worker);
+            ENABLED.store(false, Relaxed);
+        }
+    }
+}
+
+pub fn start(data_root: &Path) -> io::Result<Session> {
+    let enabled = |key| std::env::var_os(key).as_deref() == Some("1".as_ref());
+    let selection_stderr = enabled("BABELSNAP_SELECTION_LOG");
+    initialize(data_root, enabled("BABELSNAP_DIAG_LOG"), selection_stderr)
+}
+
+fn initialize(data_root: &Path, forced: bool, selection_stderr: bool) -> io::Result<Session> {
+    SINK.set(Sink {
+        path: data_root.join("logs").join("diagnostics.log"),
+        forced: forced || selection_stderr,
+        selection_stderr,
+        disk_write_failed: AtomicBool::new(false),
+        worker: Mutex::new(None),
+        lines: Mutex::new(VecDeque::new()),
+        output: Mutex::new(()),
+        generation: AtomicU64::new(0),
+        revision: AtomicU64::new(0),
+    })
+    .map_err(|_| io::Error::other("diagnostics already initialized"))?;
+    set_developer(data_root, false)?;
+    Ok(Session)
+}
+
+pub fn set_developer(data_root: &Path, developer: bool) -> io::Result<()> {
+    let Some(sink) = SINK
+        .get()
+        .filter(|sink| sink.directory().parent() == Some(data_root))
+    else {
+        return Ok(());
+    };
+    let wanted = developer || sink.forced;
+    let mut worker = sink.worker.lock().expect("diagnostics worker poisoned");
+    if wanted && worker.is_none() {
+        let (sender, receiver) = mpsc::sync_channel::<Entry>(256);
+        let thread = thread::Builder::new()
+            .name("babelsnap-diagnostics".into())
+            .spawn(move || {
+                while let Ok(entry) = receiver.recv() {
+                    sink.write(entry);
+                }
+            })?;
+        *worker = Some(Worker { sender, thread });
+        ENABLED.store(true, Relaxed);
+    } else if !wanted && worker.is_some() {
+        ENABLED.store(false, Relaxed);
+        stop(&mut worker);
+    }
+    Ok(())
+}
+
+fn stop(worker: &mut Option<Worker>) {
+    if let Some(Worker { sender, thread }) = worker.take() {
+        drop(sender);
+        let _ = thread.join();
+    }
+}
+
+#[inline]
+pub fn enabled() -> bool {
+    ENABLED.load(Relaxed)
+}
+
+pub fn path() -> Option<&'static Path> {
+    SINK.get().map(|sink| sink.path.as_path())
+}
+
+pub fn revision() -> u64 {
+    SINK.get().map_or(0, |sink| sink.revision.load(Relaxed))
+}
+
+pub fn disk_write_failed() -> bool {
+    SINK.get()
+        .is_some_and(|sink| sink.disk_write_failed.load(Relaxed))
+}
+
+pub fn recent() -> String {
+    SINK.get().map_or_else(String::new, |sink| {
+        sink.lines
+            .lock()
+            .expect("diagnostics lines poisoned")
+            .iter()
+            .map(String::as_str)
+            .collect()
+    })
+}
+
+pub fn clear() -> io::Result<()> {
+    let Some(sink) = SINK.get() else {
+        return Ok(());
+    };
+    let _output = sink.output.lock().expect("diagnostics output poisoned");
+    match OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&sink.path)
+    {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            sink.disk_write_failed.store(true, Relaxed);
+            sink.revision.fetch_add(1, Relaxed);
+            return Err(error);
+        }
+    }
+    sink.disk_write_failed.store(false, Relaxed);
+    sink.generation.fetch_add(1, Relaxed);
+    sink.lines
+        .lock()
+        .expect("diagnostics lines poisoned")
+        .clear();
+    sink.revision.fetch_add(1, Relaxed);
+    Ok(())
+}
+
+impl Sink {
+    fn directory(&self) -> &Path {
+        self.path.parent().expect("diagnostics parent")
+    }
+
+    fn write(&self, entry: Entry) {
+        let _output = self.output.lock().expect("diagnostics output poisoned");
+        if !enabled() || entry.generation != self.generation.load(Relaxed) {
+            return;
+        }
+        let echo = self.selection_stderr && matches!(entry.event.0, EventData::Selection { .. });
+        let line = entry.event.line(entry.time);
+        if echo {
+            let _ = io::stderr().write_all(line.as_bytes());
+        }
+        // A later successful write cannot restore events missed by the file.
+        if append(self.directory(), &self.path, &line).is_err() {
+            self.disk_write_failed.store(true, Relaxed);
+        }
+        let mut lines = self.lines.lock().expect("diagnostics lines poisoned");
+        if lines.len() == MAX_LINES {
+            lines.pop_front();
+        }
+        lines.push_back(line);
+        self.revision.fetch_add(1, Relaxed);
+    }
+}
+
+fn append(directory: &Path, path: &Path, line: &str) -> io::Result<()> {
+    fs::create_dir_all(directory)?;
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let size = file.metadata()?.len();
+    if size + line.len() as u64 > MAX_BYTES {
+        // Open the replacement handle without append-only access, which cannot truncate on Windows.
+        file = OpenOptions::new().write(true).truncate(true).open(path)?;
+    }
+    file.write_all(line.as_bytes())
+}
+
+#[inline]
+pub fn record(event: impl FnOnce() -> Event) {
+    if enabled() {
+        enqueue(event());
+    }
+}
+
+fn enqueue(event: Event) {
+    if let Some(sink) = SINK.get()
+        && let Ok(worker) = sink.worker.try_lock()
+        && let Some(worker) = worker.as_ref()
+    {
+        let _ = worker.sender.try_send(Entry {
+            generation: sink.generation.load(Relaxed),
+            time: SystemTime::now(),
+            event,
+        });
+    }
+}
+
+/// Use registry-owned values even for a custom endpoint or a user-assigned model name.
+pub fn model_key(model: &ModelAsset) -> &'static str {
+    static BUILT_INS: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    let known = BUILT_INS.get_or_init(|| {
+        ModelPoolCatalog::default_assets()
+            .into_iter()
+            .map(|asset| (asset.id, asset.provider_key))
+            .collect()
+    });
+    known
+        .iter()
+        .find(|(id, provider)| *id == model.id && *provider == model.provider_key)
+        .map_or_else(
+            || {
+                ProviderRegistry::get(&model.provider_key)
+                    .map_or("unknown", |descriptor| descriptor.key)
+            },
+            |(id, _)| id.as_str(),
+        )
+}
+
+pub fn module_key(module: ModuleId) -> &'static str {
+    match module {
+        ModuleId::Capture => "capture",
+        ModuleId::IoTranslate => "io-translate",
+        ModuleId::SelectionTranslate => "selection-translate",
+        ModuleId::History => "history",
+        ModuleId::Developer => "developer",
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum OperationKind {
+    Ocr,
+    Translate,
+}
+
+pub struct Operation {
+    kind: OperationKind,
+    module: Option<ModuleId>,
+    engine: &'static str,
+    count: usize,
+    started: Instant,
+    outcome: ErrorCode,
+}
+
+impl Operation {
+    #[inline]
+    pub fn start(kind: OperationKind, module: Option<ModuleId>, started: Instant) -> Option<Self> {
+        enabled().then_some(Self {
+            kind,
+            module,
+            engine: "unknown",
+            count: 0,
+            started,
+            outcome: ErrorCode::Cancelled,
+        })
+    }
+
+    pub fn model(&mut self, model: &ModelAsset) {
+        self.engine = model_key(model);
+    }
+
+    pub fn native_ocr(&mut self) {
+        self.engine = bs_core::catalog::WINDOWS_NATIVE_OCR;
+    }
+
+    pub fn count(&mut self, count: usize) {
+        self.count = count;
+    }
+
+    pub fn finish(mut self, outcome: ErrorCode) {
+        self.outcome = outcome;
+    }
+}
+
+impl Drop for Operation {
+    fn drop(&mut self) {
+        record(|| {
+            Event(EventData::Operation {
+                kind: self.kind,
+                module: self.module,
+                engine: self.engine,
+                count: self.count,
+                elapsed: self.started.elapsed(),
+                outcome: self.outcome,
+            })
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ErrorCode {
+    Ok,
+    Validation,
+    ConfirmationRequired,
+    Unauthorized,
+    RateLimited,
+    PayloadTooLarge,
+    Timeout,
+    Network,
+    Upstream,
+    NotInstalled,
+    Storage,
+    Config,
+    Failed,
+    Started,
+    Cancelled,
+}
+
+impl ErrorCode {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Validation => "validation",
+            Self::ConfirmationRequired => "confirmation_required",
+            Self::Unauthorized => "unauthorized",
+            Self::RateLimited => "rate_limited",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::Timeout => "timeout",
+            Self::Network => "network",
+            Self::Upstream => "upstream",
+            Self::NotInstalled => "not_installed",
+            Self::Storage => "storage",
+            Self::Config => "config",
+            Self::Failed => "failed",
+            Self::Started => "started",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+pub struct Event(EventData);
+
+enum EventData {
+    Selection {
+        stage: &'static str,
+        outcome: &'static str,
+        elapsed: Duration,
+    },
+    Windows {
+        count: usize,
+        elapsed: Duration,
+    },
+    Frames {
+        count: u64,
+        avg_us: u64,
+        p95_us: Result<u64, u64>,
+        max_us: u64,
+    },
+    CaptureOcr {
+        outcome: ErrorCode,
+        elapsed: Duration,
+    },
+    Operation {
+        kind: OperationKind,
+        module: Option<ModuleId>,
+        engine: &'static str,
+        count: usize,
+        elapsed: Duration,
+        outcome: ErrorCode,
+    },
+}
+
+impl Event {
+    pub(crate) fn selection(stage: &'static str, outcome: &'static str, elapsed: Duration) -> Self {
+        Self(EventData::Selection {
+            stage,
+            outcome,
+            elapsed,
+        })
+    }
+
+    pub fn windows(count: usize, elapsed: Duration) -> Self {
+        Self(EventData::Windows { count, elapsed })
+    }
+
+    pub fn frames(count: u64, avg_us: u64, p95_us: Result<u64, u64>, max_us: u64) -> Self {
+        Self(EventData::Frames {
+            count,
+            avg_us,
+            p95_us,
+            max_us,
+        })
+    }
+
+    pub fn capture_ocr(outcome: ErrorCode, elapsed: Duration) -> Self {
+        Self(EventData::CaptureOcr { outcome, elapsed })
+    }
+
+    fn line(self, time: SystemTime) -> String {
+        let unix_ms = time
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        match self.0 {
+            EventData::Selection {
+                stage,
+                outcome,
+                elapsed,
+            } => format!(
+                "selection unix_ms={unix_ms} stage={stage} elapsed_ms={} outcome={outcome}\n",
+                elapsed.as_millis()
+            ),
+            EventData::Windows { count, elapsed } => format!(
+                "capture unix_ms={unix_ms} stage=enumerate_windows count={count} elapsed_ms={}\n",
+                elapsed.as_millis()
+            ),
+            EventData::Frames {
+                count,
+                avg_us,
+                p95_us,
+                max_us,
+            } => {
+                let p95 = match p95_us {
+                    Ok(value) => format!("p95_us={value}"),
+                    Err(bound) => format!("p95_us>{bound}"),
+                };
+                format!(
+                    "capture unix_ms={unix_ms} stage=overlay_frames count={count} avg_us={avg_us} {p95} max_us={max_us}\n"
+                )
+            }
+            EventData::CaptureOcr { outcome, elapsed } => format!(
+                "capture unix_ms={unix_ms} stage=ocr elapsed_ms={} outcome={}\n",
+                elapsed.as_millis(),
+                outcome.key()
+            ),
+            EventData::Operation {
+                kind,
+                module,
+                engine,
+                count,
+                elapsed,
+                outcome,
+            } => {
+                let (subsystem, units) = match kind {
+                    OperationKind::Ocr => ("ocr", "lines"),
+                    OperationKind::Translate => ("translate", "chunks"),
+                };
+                let module = module.map_or("model_probe", module_key);
+                format!(
+                    "{subsystem} unix_ms={unix_ms} stage=complete module={module} engine={engine} {units}={count} elapsed_ms={} outcome={}\n",
+                    elapsed.as_millis(),
+                    outcome.key()
+                )
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::selection_diag;
+
+    #[test]
+    fn selection_stderr_is_opt_in_and_disk_failures_preserve_recent_events() {
+        const CHILD: &str = "BABELSNAP_DIAGNOSTICS_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let root = tempfile::tempdir().unwrap();
+            // A regular file in place of the directory is unwritable even for an admin.
+            let blocked = root.path().join("logs");
+            fs::File::create(&blocked).unwrap();
+            let session = start(root.path()).unwrap();
+            assert!(enabled());
+            let sink = SINK.get().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !disk_write_failed() {
+                assert!(Instant::now() < deadline);
+                selection_diag::record("gesture", "allowed", Instant::now());
+                record(|| Event::windows(1, Duration::ZERO));
+                thread::sleep(Duration::from_millis(5));
+            }
+            stop(&mut sink.worker.lock().unwrap());
+            assert!(recent().contains("selection "));
+            assert!(recent().contains("capture "));
+            assert!(disk_write_failed());
+            fs::remove_file(blocked).unwrap();
+            clear().unwrap();
+            assert!(!disk_write_failed());
+            drop(session);
+            return;
+        }
+        for echo in [false, true] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "diagnostics::tests::selection_stderr_is_opt_in_and_disk_failures_preserve_recent_events",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("BABELSNAP_DIAG_LOG", "1")
+                .env_remove("BABELSNAP_SELECTION_LOG");
+            if echo {
+                child.env("BABELSNAP_SELECTION_LOG", "1");
+            }
+            let result = child.output().unwrap();
+            assert!(result.status.success());
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            if echo {
+                assert!(!stderr.is_empty());
+                assert!(stderr.lines().all(|line| {
+                    line.starts_with("selection unix_ms=")
+                        && line.contains("stage=gesture elapsed_ms=")
+                        && line.ends_with("outcome=allowed")
+                }));
+            } else {
+                assert!(stderr.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn forced_mode_caps_disk_and_ring_and_ignores_unapproved_labels() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("logs");
+        fs::create_dir_all(&directory).unwrap();
+        fs::File::create(directory.join("diagnostics.log"))
+            .unwrap()
+            .set_len(MAX_BYTES)
+            .unwrap();
+        let session = initialize(root.path(), true, false).unwrap();
+        set_developer(root.path(), false).unwrap();
+        assert!(enabled());
+        let path = path().unwrap();
+
+        let sink = SINK.get().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !recent().contains("stage=unknown elapsed_ms=") {
+            assert!(Instant::now() < deadline);
+            selection_diag::record(
+                "private clipboard fixture",
+                "secret fixture",
+                Instant::now(),
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        for count in 1..=MAX_LINES {
+            // Use the writer directly to verify capacity independently of producer backpressure.
+            sink.write(Entry {
+                generation: 0,
+                time: SystemTime::UNIX_EPOCH,
+                event: Event::windows(count, Duration::ZERO),
+            });
+        }
+        // Drain the queue so other platform tests cannot insert records while checking Clear.
+        stop(&mut sink.worker.lock().unwrap());
+        let disk = fs::read_to_string(path).unwrap();
+        assert!(disk.contains("stage=unknown elapsed_ms="));
+        assert!(!disk.contains("private clipboard fixture"));
+        assert!(!disk.contains("secret fixture"));
+        assert!(disk.len() < MAX_BYTES as usize);
+        assert_eq!(recent().lines().count(), MAX_LINES);
+        clear().unwrap();
+        assert_eq!(recent(), "");
+        assert_eq!(fs::metadata(path).unwrap().len(), 0);
+
+        // An in-flight packet queued before Clear must not revive the old data.
+        sink.write(Entry {
+            generation: 0,
+            time: SystemTime::UNIX_EPOCH,
+            event: Event::windows(9, Duration::ZERO),
+        });
+        assert_eq!(fs::metadata(path).unwrap().len(), 0);
+        drop(session);
+        assert!(!enabled());
+    }
+}

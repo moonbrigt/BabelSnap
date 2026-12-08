@@ -1,7 +1,11 @@
 mod emoji_badge;
 use ab_glyph::{Font, FontRef, ScaleFont, point};
 use font8x8::{BASIC_FONTS, UnicodeFonts};
-use std::{collections::HashMap, sync::OnceLock};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, VecDeque},
+    sync::OnceLock,
+};
 use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith, image::Content},
     shape::ShapeContext,
@@ -49,6 +53,7 @@ fn system() -> &'static SystemFonts {
         SystemFonts { db, text, emoji }
     })
 }
+#[derive(Clone)]
 pub(super) struct Glyph {
     pub left: i32,
     pub top: i32,
@@ -59,12 +64,14 @@ pub(super) struct Glyph {
     pub advance: f32,
 }
 #[derive(Default)]
-pub(super) struct Fonts {
+pub struct Fonts {
     text: HashMap<(char, u32), Glyph>,
-    emoji: HashMap<(String, u32), Glyph>,
+    emoji: EmojiCache,
+    #[cfg(test)]
+    pub(crate) emoji_rasterizations: usize,
 }
 impl Fonts {
-    pub fn text(&mut self, ch: char, size: f32) -> &Glyph {
+    pub(crate) fn text(&mut self, ch: char, size: f32) -> &Glyph {
         self.text.entry((ch, size.to_bits())).or_insert_with(|| {
             if ch.is_whitespace() {
                 return fallback(ch, size);
@@ -109,54 +116,100 @@ impl Fonts {
             fallback(ch, size)
         })
     }
-    pub fn emoji(&mut self, text: &str, size: f32) -> &Glyph {
-        self.emoji
-            .entry((text.into(), size.to_bits()))
-            .or_insert_with(|| {
-                let fonts = system();
-                let mut shape = ShapeContext::new();
-                let mut scale = ScaleContext::new();
-                for &id in &fonts.emoji {
-                    if let Some(g) = fonts
-                        .db
-                        .with_face_data(id, |data, index| {
-                            let f = swash::FontRef::from_index(data, index as usize)?;
-                            let mut shaper = shape.builder(f).size(size).build();
-                            shaper.add_str(text);
-                            let mut ids = Vec::new();
-                            shaper.shape_with(|cluster| {
-                                ids.extend(cluster.glyphs.iter().map(|g| g.id))
-                            });
-                            let &[id] = ids.as_slice() else { return None };
-                            if id == 0 {
-                                return None;
-                            }
-                            let mut scaler = scale.builder(f).size(size).build();
-                            let img = Render::new(&[
-                                Source::ColorOutline(0),
-                                Source::ColorBitmap(StrikeWith::BestFit),
-                                Source::Outline,
-                            ])
-                            .render(&mut scaler, id)?;
-                            let p = img.placement;
-                            Some(Glyph {
-                                width: p.width,
-                                height: p.height,
-                                left: 0,
-                                top: 0,
-                                color: img.content == Content::Color,
-                                pixels: img.data,
-                                advance: size,
-                            })
-                        })
-                        .flatten()
-                    {
-                        return g;
-                    }
-                }
-                emoji_badge::draw(text, size)
-            })
+    pub(crate) fn emoji(&mut self, text: &str, size: f32) -> Cow<'_, Glyph> {
+        self.emoji.get(text, size, |text, size| {
+            #[cfg(test)]
+            {
+                self.emoji_rasterizations += 1;
+            }
+            render_emoji(system(), text, size)
+        })
     }
+}
+
+const EMOJI_CACHE_BYTES: usize = 20 * 1024 * 1024;
+const EMOJI_CACHE_ENTRIES: usize = 32;
+
+#[derive(Default)]
+struct EmojiCache {
+    entries: VecDeque<(String, u32, Glyph)>,
+    bytes: usize,
+}
+
+impl EmojiCache {
+    fn get(
+        &mut self,
+        text: &str,
+        size: f32,
+        draw: impl FnOnce(&str, f32) -> Glyph,
+    ) -> Cow<'_, Glyph> {
+        let bits = size.to_bits();
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|(key, side, _)| key == text && *side == bits)
+        {
+            let entry = self.entries.remove(index).expect("cached sticker");
+            self.entries.push_back(entry);
+        } else {
+            let glyph = draw(text, size);
+            let bytes = glyph.pixels.capacity().saturating_add(text.len());
+            if bytes > EMOJI_CACHE_BYTES {
+                return Cow::Owned(glyph);
+            }
+            while self.bytes + bytes > EMOJI_CACHE_BYTES
+                || self.entries.len() == EMOJI_CACHE_ENTRIES
+            {
+                let (key, _, evicted) = self.entries.pop_front().expect("cache over budget");
+                self.bytes -= key.capacity() + evicted.pixels.capacity();
+            }
+            self.entries.push_back((text.into(), bits, glyph));
+            self.bytes += bytes;
+        }
+        Cow::Borrowed(&self.entries.back().expect("cached sticker").2)
+    }
+}
+
+fn render_emoji(fonts: &SystemFonts, text: &str, size: f32) -> Glyph {
+    let mut shape = ShapeContext::new();
+    let mut scale = ScaleContext::new();
+    for &id in &fonts.emoji {
+        if let Some(g) = fonts
+            .db
+            .with_face_data(id, |data, index| {
+                let f = swash::FontRef::from_index(data, index as usize)?;
+                let mut shaper = shape.builder(f).size(size).build();
+                shaper.add_str(text);
+                let mut ids = Vec::new();
+                shaper.shape_with(|cluster| ids.extend(cluster.glyphs.iter().map(|g| g.id)));
+                let &[id] = ids.as_slice() else { return None };
+                if id == 0 {
+                    return None;
+                }
+                let mut scaler = scale.builder(f).size(size).build();
+                let img = Render::new(&[
+                    Source::ColorOutline(0),
+                    Source::ColorBitmap(StrikeWith::BestFit),
+                    Source::Outline,
+                ])
+                .render(&mut scaler, id)?;
+                let p = img.placement;
+                Some(Glyph {
+                    width: p.width,
+                    height: p.height,
+                    left: 0,
+                    top: 0,
+                    color: img.content == Content::Color,
+                    pixels: img.data,
+                    advance: size,
+                })
+            })
+            .flatten()
+        {
+            return g;
+        }
+    }
+    emoji_badge::draw(text, size)
 }
 fn fallback(ch: char, size: f32) -> Glyph {
     let rows = if ch.is_whitespace() {
@@ -190,5 +243,41 @@ fn fallback(ch: char, size: f32) -> Glyph {
         } else {
             side as f32
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_sticker_cache_stays_within_budget_during_101_resize_sizes() {
+        let mut cache = EmojiCache::default();
+        let mut peak = 0;
+        for size in 800..=900 {
+            let glyph = cache.get("⭐", size as f32, emoji_badge::draw);
+            assert_eq!((glyph.width, glyph.height), (size, size));
+            assert_eq!(glyph.pixels.len(), 4 * size as usize * size as usize);
+            let actual: usize = cache
+                .entries
+                .iter()
+                .map(|(text, _, glyph)| text.capacity() + glyph.pixels.capacity())
+                .sum();
+            assert_eq!(cache.bytes, actual);
+            assert!(actual <= EMOJI_CACHE_BYTES);
+            assert!(cache.entries.len() <= EMOJI_CACHE_ENTRIES);
+            peak = peak.max(actual);
+        }
+        cache.get("⭐", 900., |_, _| panic!("most recent size was evicted"));
+        cache.get("⭐", 800., emoji_badge::draw);
+        cache.get("⭐", 900., |_, _| panic!("recent size was evicted"));
+        for size in 1..=40 {
+            cache.get("⭐", size as f32, emoji_badge::draw);
+        }
+        assert_eq!(cache.entries.len(), EMOJI_CACHE_ENTRIES);
+        assert!(cache.bytes <= EMOJI_CACHE_BYTES);
+        eprintln!(
+            "sticker cache: peak {peak} bytes across 101 fallback sizes, budget {EMOJI_CACHE_BYTES} bytes, entry cap {EMOJI_CACHE_ENTRIES}"
+        );
     }
 }

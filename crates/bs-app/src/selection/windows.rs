@@ -248,16 +248,20 @@ impl Floating {
             }
             Display::Hover(id, p) => {
                 self.hover = None;
+                let timing = bs_platform::selection_diag::Timer::start();
                 CREATING_HOVER.set(true);
-                let shown = self.show_hover(ui, id, p);
+                let shown = self.show_hover(ui, id, p, timing);
                 CREATING_HOVER.set(false);
                 if shown.is_err() {
+                    timing.finish("hover_first_show", "failed");
                     self.status = Some(Status::Notice("selection-service-failed"));
                 }
             }
             Display::Busy(id, p, text, target) => {
                 self.hover = None;
-                if self.show_popup(ui, id, p, text, target).is_err() {
+                let timing = bs_platform::selection_diag::Timer::start();
+                if self.show_popup(ui, id, p, text, target, timing).is_err() {
+                    timing.finish("popup_show", "failed");
                     self.status = Some(Status::Notice("selection-service-failed"));
                 }
             }
@@ -294,6 +298,7 @@ impl Floating {
         ui: &MainWindow,
         id: u64,
         p: IntPoint,
+        timing: bs_platform::selection_diag::Timer,
     ) -> Result<(), slint::PlatformError> {
         let w = SelectionHover::new()?;
         w.set_cjk_font_family(ui.get_cjk_font_family());
@@ -334,7 +339,9 @@ impl Floating {
                     .winit_window()
                     .await
                     .is_ok_and(|native| set_hover_noactivate(&native));
-                if configured && hover.show().is_ok() {
+                let shown = configured && hover.show().is_ok();
+                timing.finish("hover_first_show", if shown { "shown" } else { "failed" });
+                if shown {
                     place(hover.window(), p, 12);
                 } else if let Some(ui) = main.upgrade() {
                     let code = "selection-service-failed";
@@ -348,6 +355,7 @@ impl Floating {
         {
             w.show()?;
             place(w.window(), p, 12);
+            timing.finish("hover_first_show", "shown");
         }
         self.hover = Some(HoverWindow {
             component: w.as_weak(),
@@ -363,6 +371,7 @@ impl Floating {
         p: IntPoint,
         text: String,
         target: String,
+        timing: bs_platform::selection_diag::Timer,
     ) -> Result<(), slint::PlatformError> {
         let existing = self.popup.as_ref().and_then(Weak::upgrade);
         let reposition = existing
@@ -451,6 +460,8 @@ impl Floating {
                     if let Some(w) = weak.upgrade()
                         && !w.get_pinned()
                     {
+                        bs_platform::selection_diag::Timer::start()
+                            .finish("popup_dismiss", "focus_lost");
                         w.invoke_dismiss();
                     }
                 }
@@ -471,6 +482,9 @@ impl Floating {
         if !w.window().is_visible() {
             w.show()?;
             w.window().with_winit_window(|native| native.focus_window());
+            timing.finish("popup_show", "shown");
+        } else {
+            timing.finish("popup_show", "already_visible");
         }
         if reposition {
             place(w.window(), p, 12);

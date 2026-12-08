@@ -1,4 +1,4 @@
-export enum UiPage { labs, general, capture, io, selection, history }
+export enum UiPage { labs, general, capture, io, selection, history, developer }
 export enum PoolKind { translation, ocr }
 export enum EditorMode { list, configure, create, discover, file }
 export enum UpdateState { idle, current, available, no-release, unavailable }
@@ -18,6 +18,7 @@ export struct GeneralState {
     results-directory: string,
     retention: int,
 }
+export struct DiagnosticRow { label: string, value: string }
 export struct ActiveBindingInfo {
     translation: string,
     ocr: string,

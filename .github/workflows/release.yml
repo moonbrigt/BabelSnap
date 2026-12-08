@@ -7,30 +7,72 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.1.1)"
         required: true
         type: string
 
-permissions:
-  contents: write
+permissions: {}
 
 env:
   ORT_VERSION: "1.29.0"
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  release-windows:
+  build:
     runs-on: windows-latest
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Validate release tag
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_TAG -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z') {
+            throw "Expected a version tag starting with v."
+          }
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
         with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - name: Verify tag and workspace version
+        id: source
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])'
+          if ("v$version" -cne $env:RELEASE_TAG) {
+            throw "Tag $env:RELEASE_TAG does not match the workspace version v$version."
+          }
+          $commit = git rev-parse HEAD
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $pushed = git rev-parse "$env:GITHUB_SHA^{commit}"
+            if ($commit -cne $pushed) { throw "The release tag moved after the push event." }
+          }
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        id: rust
+        with:
+          toolchain: stable
           components: rustfmt, clippy
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Verify formatting, lints, and tests
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo fmt --all --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
@@ -39,10 +81,11 @@ jobs:
         shell: pwsh
         run: cargo build --release --locked -p bs-app
 
-      - name: Package portable Windows archive with ONNX Runtime
+      - name: Package Windows installer and portable archive with ONNX Runtime
         shell: pwsh
         run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $tag = $env:RELEASE_TAG
+          $version = $tag.Substring(1)
           $stage = Join-Path $env:RUNNER_TEMP "BabelSnap-$tag-windows-x64"
           $ortZip = Join-Path $env:RUNNER_TEMP "onnxruntime-win-x64-$env:ORT_VERSION.zip"
           $ortDir = Join-Path $env:RUNNER_TEMP "ort-extract"
@@ -58,32 +101,147 @@ jobs:
           Expand-Archive -Path $ortZip -DestinationPath $ortDir -Force
           $ortRoot = Join-Path $ortDir "onnxruntime-win-x64-$env:ORT_VERSION"
           Copy-Item (Join-Path $ortRoot "lib\onnxruntime.dll") (Join-Path $stage "onnxruntime.dll") -Force
-          if (Test-Path (Join-Path $ortRoot "LICENSE")) {
-            Copy-Item (Join-Path $ortRoot "LICENSE") (Join-Path $stage "LICENSE-ONNXRUNTIME.txt") -Force
+          Copy-Item (Join-Path $ortRoot "LICENSE") (Join-Path $stage "LICENSE-ONNXRUNTIME.txt") -Force
+
+          $crtNames = 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (!(Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+            throw "vswhere.exe is unavailable. Cannot locate the Microsoft x64 CRT."
+          }
+          $vsPaths = & $vswhere -all -products '*' -property installationPath
+          if ($LASTEXITCODE -ne 0) { throw "vswhere failed to locate Visual Studio." }
+          $crt = $vsPaths | ForEach-Object {
+            $redist = Join-Path $_ 'VC\Redist\MSVC'
+            if (Test-Path -LiteralPath $redist -PathType Container) {
+              Get-ChildItem -Path (Join-Path $redist '*\x64\Microsoft.VC14[23].CRT') -Directory
+            }
+          } | Sort-Object { [version]$_.Parent.Parent.Name } -Descending | Where-Object {
+            $candidate = $_.FullName
+            @($crtNames | Where-Object { !(Test-Path -LiteralPath (Join-Path $candidate $_) -PathType Leaf) }).Count -eq 0
+          } | Select-Object -First 1
+          if (!$crt) {
+            throw "No complete Visual Studio x64 VC143/VC142 CRT directory found. Required DLLs: $($crtNames -join ', ')."
+          }
+          foreach ($name in $crtNames) {
+            Copy-Item -LiteralPath (Join-Path $crt.FullName $name) -Destination $stage
           }
 
           $zipName = "BabelSnap-$tag-windows-x64.zip"
           $zipPath = Join-Path $distDir $zipName
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
 
-          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
-          "$hash  $zipName" | Set-Content -Encoding ascii (Join-Path $distDir "SHA256SUMS.txt")
-          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $inno = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6"
+          $iscc = Join-Path $inno "ISCC.exe"
+          if (!(Test-Path -LiteralPath $iscc)) {
+            choco install innosetup --version=6.7.1 --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed." }
+          }
+          $chinese = Join-Path $inno "Languages\ChineseSimplified.isl"
+          if (!(Test-Path -LiteralPath $chinese)) {
+            # Inno Setup 6.7.1 publishes this translation in its source tree.
+            $chinese = Join-Path $env:RUNNER_TEMP "ChineseSimplified.isl"
+            $url = "https://raw.githubusercontent.com/jrsoftware/issrc/is-6_7_1/Files/Languages/Unofficial/ChineseSimplified.isl"
+            Invoke-WebRequest -Uri $url -OutFile $chinese
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $chinese).Hash -ne "7D544B9BB1D142CFA11F2E5D3CC8ABE2E55F8E066C5124E3772675AA236E1278") {
+              throw "Unexpected Simplified Chinese language file checksum."
+            }
+          }
+          $setupPath = Join-Path $distDir "BabelSnap-Setup-$tag-x64.exe"
+          & $iscc "/DAppVersion=$version" "/DStageDir=$stage" "/DChineseMessages=$chinese" "/O$distDir" "packaging\windows\BabelSnap.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Installer compilation failed." }
 
-      - name: Publish GitHub Release
+          @($setupPath, $zipPath) | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path -Leaf $_)"
+          } | Set-Content -Encoding ascii (Join-Path $distDir "SHA256SUMS.txt")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-release
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    concurrency:
+      group: release-${{ inputs.tag || github.ref_name }}
+      cancel-in-progress: false
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64-release
+          path: dist
+
+      - name: Verify and publish GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_COMMIT: ${{ needs.build.outputs.commit }}
         run: |
-          $sums = Join-Path $PWD "dist\SHA256SUMS.txt"
-          $exists = $true
-          gh release view "$env:RELEASE_TAG" *> $null
-          if ($LASTEXITCODE -ne 0) { $exists = $false }
-          if ($exists) {
-            gh release upload "$env:RELEASE_TAG" "$env:ZIP_PATH" "$sums" --clobber
-          } else {
-            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "$sums" `
-              --title "BabelSnap $env:RELEASE_TAG" `
-              --generate-notes
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:RELEASE_TAG
+          $packages = "BabelSnap-Setup-$tag-x64.exe", "BabelSnap-$tag-windows-x64.zip"
+          $names = $packages + 'SHA256SUMS.txt'
+          $assets = $names | ForEach-Object { Join-Path 'dist' $_ }
+
+          $sums = $packages | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path 'dist' $_)).Hash.ToLowerInvariant()
+            "$hash  $_"
           }
+          $manifest = Get-Content -LiteralPath 'dist/SHA256SUMS.txt'
+          if (($sums -join "`n") -cne ($manifest -join "`n")) {
+            throw "SHA256SUMS.txt does not match the installer and ZIP."
+          }
+
+          function Assert-TagCommit {
+            $ref = [uri]::EscapeDataString($tag)
+            $object = (gh api "repos/$env:GH_REPO/git/ref/tags/$ref" | ConvertFrom-Json).object
+            while ($object.type -eq 'tag') {
+              $object = (gh api "repos/$env:GH_REPO/git/tags/$($object.sha)" | ConvertFrom-Json).object
+            }
+            if ($object.type -ne 'commit' -or $object.sha -cne $env:BUILD_COMMIT) {
+              throw "Tag $tag no longer identifies the built commit."
+            }
+          }
+
+          function Assert-ReleaseAssets {
+            $release = gh release view $tag --json assets | ConvertFrom-Json
+            if ((($release.assets.name | Sort-Object) -join "`n") -cne (($names | Sort-Object) -join "`n")) {
+              throw "Release $tag has a conflicting asset set."
+            }
+            $remote = Join-Path $env:RUNNER_TEMP 'verified-release-assets'
+            gh release download $tag --pattern '*' --dir $remote
+            foreach ($name in $names) {
+              $localHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path 'dist' $name)).Hash
+              $remoteHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $remote $name)).Hash
+              if ($localHash -cne $remoteHash) {
+                throw "Release $tag has a conflicting checksum for $name."
+              }
+            }
+          }
+
+          Assert-TagCommit
+          # The releases list includes drafts for a token with push access.
+          $releases = gh api "repos/$env:GH_REPO/releases?per_page=100" --paginate --jq '.[].tag_name'
+          $existing = @($releases | Where-Object { $_ -ceq $tag })
+          if ($existing.Count -gt 1) { throw "More than one release already uses $tag." }
+          if ($existing.Count -eq 0) {
+            gh release create $tag --verify-tag --draft --title "BabelSnap $tag" --generate-notes
+          }
+          $release = gh release view $tag --json isDraft | ConvertFrom-Json
+          if (!$release.isDraft) {
+            Assert-ReleaseAssets
+            Write-Output "Release $tag already has the verified assets."
+            exit 0
+          }
+          gh release upload $tag @assets --clobber
+          Assert-ReleaseAssets
+          Assert-TagCommit
+          gh release edit $tag --draft=false

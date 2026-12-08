@@ -207,3 +207,233 @@ fn ocr_row_confirms_success_restarts_on_repeat_and_reverts() {
     assert_eq!(received.borrow().len(), 3);
     assert_eq!(green(), 0);
 }
+
+#[tokio::test]
+async fn developer_mode_connects_labs_logging_and_sanitized_copy() {
+    use std::{
+        fs,
+        sync::{Arc, Mutex},
+        time::Instant,
+    };
+
+    use bs_core::{ModelKind, ModuleId};
+    use bs_platform::{
+        diagnostics::{self, Event as DiagnosticEvent},
+        selection_diag,
+    };
+    use slint::Model;
+
+    use super::{Fixture, KEY, accept_request, draft, next, reply, request};
+    use crate::{
+        commands::{Command, Event},
+        ui_bridge::{Bridge, UiState},
+        ui_events::on_event,
+    };
+    use tokio::net::TcpListener;
+
+    let clock = TestClock::install();
+    let fixture = Fixture::new(false);
+    let _session = diagnostics::start(&fixture.paths.data_root).unwrap();
+    let path = diagnostics::path().unwrap();
+    diagnostics::record(|| panic!("disabled diagnostics evaluated its event"));
+    assert!(!path.parent().unwrap().exists());
+
+    let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let endpoint = format!("http://{}", server.local_addr().unwrap());
+    let mut translation = draft("openai-compatible", "openai-compatible", &endpoint, KEY);
+    translation.name = "diagnostic-fixture-private-model-label".into();
+    translation.model_or_region = "diagnostic-fixture-private-remote-name".into();
+    fixture.service.save_model(translation).unwrap();
+    let mut vision = draft("cloud-vision-ocr", "cloud-vision-ocr", &endpoint, KEY);
+    vision.kind = ModelKind::Ocr;
+    fixture.service.save_model(vision).unwrap();
+    let mut binding = fixture.service.binding(ModuleId::IoTranslate).unwrap();
+    binding.translation_model_id = "openai-compatible".into();
+    binding.ocr_model_id = Some("cloud-vision-ocr".into());
+    fixture
+        .service
+        .select_module_binding(binding, true)
+        .unwrap();
+
+    let ui = MainWindow::new().unwrap();
+    ui.set_is_isolated(true);
+    let state = Arc::new(Mutex::new(UiState::default()));
+    let (bus, mut events, controller) = fixture.start();
+    let bridge = Bridge::new(&ui, bus.clone(), state.clone());
+    bridge.bind(&ui);
+    let copied = Rc::new(RefCell::new(String::new()));
+    let clipboard = copied.clone();
+    bridge.bind_developer(&ui, move |_, _, summary| {
+        clipboard.replace(summary.into());
+        true
+    });
+    show(&ui);
+
+    let reflect = |event| on_event(&ui, &mut state.lock().unwrap(), event);
+    let visible = || {
+        ui.get_navigation()
+            .iter()
+            .any(|item| item.page == UiPage::Developer)
+    };
+    reflect(next(&mut events, |event| matches!(event, Event::Snapshot(_))).await);
+    assert!(!visible());
+    ui.invoke_navigate(UiPage::Developer);
+    assert_eq!(ui.get_active_page(), UiPage::Labs);
+
+    ui.invoke_toggle_lab(UiPage::Developer, true);
+    reflect(
+        next(
+            &mut events,
+            |event| matches!(event, Event::Snapshot(s) if s.labs.is_enabled(ModuleId::Developer)),
+        )
+        .await,
+    );
+    assert!(visible() && diagnostics::enabled());
+    ui.invoke_navigate(UiPage::Developer);
+    assert_eq!(ui.get_active_page(), UiPage::Developer);
+    assert!(ui.get_diagnostic_path().ends_with("diagnostics.log"));
+    assert!(
+        ui.get_diagnostic_rows()
+            .iter()
+            .any(|row| row.value.contains("openai-compatible"))
+    );
+
+    let selection_row = || {
+        ui.get_diagnostic_rows()
+            .iter()
+            .find(|row| row.label == "划词翻译" || row.label == "Selection translation")
+    };
+    let selection = selection_row().expect("selection enabled by default");
+    let count = ui.get_diagnostic_rows().row_count();
+    for enabled in [false, true] {
+        ui.invoke_toggle_lab(UiPage::Selection, enabled);
+        reflect(next(&mut events, |event| {
+            matches!(event, Event::Snapshot(s) if s.labs.is_enabled(ModuleId::SelectionTranslate) == enabled)
+        }).await);
+        assert_eq!(ui.get_active_page(), UiPage::Developer);
+        assert_eq!(selection_row().is_some(), enabled);
+        assert_eq!(
+            ui.get_diagnostic_rows().row_count(),
+            count - usize::from(!enabled)
+        );
+        assert!(ui.invoke_copy_diagnostics());
+        assert_eq!(
+            copied
+                .take()
+                .lines()
+                .any(|line| line == format!("{}: {}", selection.label, selection.value)),
+            enabled
+        );
+    }
+
+    // Instantiate the conditional page and its refresh timer on the software backend.
+    ui.window().take_snapshot().unwrap();
+    selection_diag::record("gesture", "selection_hover_icon", Instant::now());
+    selection_diag::record(
+        "diagnostic-fixture-private-clipboard",
+        "diagnostic-fixture-private-clipboard",
+        Instant::now(),
+    );
+    diagnostics::record(|| DiagnosticEvent::frames(15, 8000, Ok(11000), 12500));
+
+    let network = fixture.service.network().unwrap();
+    let request = request("diagnostic-fixture-private-source");
+    let serve = async {
+        let mut stream = accept_request(&server, "diagnostic-fixture-private-source").await;
+        reply(&mut stream, "diagnostic-fixture-private-translation").await;
+    };
+    let (result, ()) = tokio::join!(network.router.translate(&request), serve);
+    assert_eq!(
+        result.unwrap().translated_text,
+        "diagnostic-fixture-private-translation"
+    );
+
+    let image =
+        bs_docs::InPlaceImageRenderer::encode_rgba(32, 32, [255; 32 * 32 * 4].to_vec()).unwrap();
+    let serve = async {
+        let mut stream = accept_request(&server, "data:image/png;base64,").await;
+        reply(&mut stream, "diagnostic-fixture-private-ocr").await;
+    };
+    let (result, ()) = tokio::join!(network.ocr.recognize(ModuleId::IoTranslate, &image), serve);
+    assert!(
+        result
+            .unwrap()
+            .full_text
+            .contains("diagnostic-fixture-private-ocr")
+    );
+
+    let serve = async {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = accept_request(&server, "diagnostic-fixture-private-source").await;
+        let body = "diagnostic-fixture-private-vendor-error";
+        let response = format!(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(network.router.translate(&request), serve);
+    assert!(result.is_err());
+
+    let expected = [
+        "stage=gesture",
+        "stage=overlay_frames count=15",
+        "module=io-translate engine=cloud-vision-ocr lines=1",
+        "module=io-translate engine=openai-compatible chunks=1",
+        "outcome=upstream",
+    ];
+    let refreshed = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            clock.advance(300);
+            if expected
+                .iter()
+                .all(|marker| ui.get_diagnostic_logs().contains(marker))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        refreshed.is_ok(),
+        "disk-ring markers: {:?}; UI markers: {:?}",
+        expected.map(|marker| diagnostics::recent().contains(marker)),
+        expected.map(|marker| ui.get_diagnostic_logs().contains(marker))
+    );
+
+    assert!(ui.invoke_copy_diagnostics());
+    let copied = copied.take();
+    assert!(copied.contains(&format!("Version: v{}", bs_core::APP_VERSION)));
+    assert!(copied.contains("Mode: Isolated"));
+    assert!(copied.contains("RSS: "));
+    assert!(!copied.contains(&*path.to_string_lossy()));
+    for output in [fs::read_to_string(path).unwrap().as_str(), &copied] {
+        assert!(expected.iter().all(|marker| output.contains(marker)));
+        assert!(!output.contains("diagnostic-fixture-private"));
+        assert!(!output.contains(KEY));
+        assert!(!output.contains(&endpoint));
+    }
+
+    ui.invoke_clear_diagnostics();
+    assert_eq!(ui.get_diagnostic_logs(), "");
+    assert!(fs::read(path).unwrap().is_empty());
+    ui.invoke_toggle_lab(UiPage::Developer, false);
+    reflect(
+        next(
+            &mut events,
+            |event| matches!(event, Event::Snapshot(s) if !s.labs.is_enabled(ModuleId::Developer)),
+        )
+        .await,
+    );
+    assert!(!visible() && !diagnostics::enabled());
+    assert_eq!(ui.get_active_page(), UiPage::Labs);
+    // Parallel capture tests can log between Clear and the Labs toggle.
+    // Disabling diagnostics joins the writer, so the bytes are stable here.
+    let disabled_log = fs::read(path).unwrap();
+    diagnostics::record(|| panic!("disabled diagnostics evaluated its event"));
+    selection_diag::record("gesture", "no_match", Instant::now());
+    assert_eq!(fs::read(path).unwrap(), disabled_log);
+    bus.send(Command::Stop).unwrap();
+    controller.await.unwrap();
+}

@@ -10,9 +10,12 @@ BabelSnap 是一个纯原生 **Rust + Slint** Windows 桌面翻译与截图工�
 
 ## 快速开始
 
-1. 前往 [**GitHub Releases**](https://github.com/moonbrigt/BabelSnap/releases/latest) 下载最新的 Windows 便携版压缩包（例如 `BabelSnap-v0.1.0-windows-x64.zip`）。
-2. 解压到任意目录，双击 **`BabelSnap.exe`** 即可使用（压缩包已附带 `onnxruntime.dll`，无需配置环境变量）。
-3. 内置免费免密引擎开箱即用；如需高精度离线 OCR，在 **「模型池 → OCR 服务」** 中一键下载 RapidOCR 模型即可。
+从 [**GitHub Releases**](https://github.com/moonbrigt/BabelSnap/releases/latest) 下载 Windows x64 版本。
+
+- **推荐安装版** `BabelSnap-Setup-v0.1.1-x64.exe`，双击安装。支持中文和英文，可选择安装目录，无需管理员权限。
+- **便携版** `BabelSnap-v0.1.1-windows-x64.zip`，解压后双击 **`BabelSnap.exe`**。
+
+两种版本均附带 `onnxruntime.dll` 及其 Microsoft Visual C++ x64 运行库。内置免费免密引擎开箱即用。如需高精度离线 OCR，可在 **「模型池 → OCR 服务」** 中下载 RapidOCR 模型。
 
 ---
 
@@ -41,6 +44,7 @@ BabelSnap 是一个纯原生 **Rust + Slint** Windows 桌面翻译与截图工�
 - **输入输出翻译**：双栏文字翻译、图片原位译图、Office（`docx` / `pptx` / `xlsx`）与 PDF 文档翻译及结果导出。
 - **划词翻译**：支持修饰键、快捷键、悬浮按钮、双击复制、自动触发与应用黑名单。
 - **共享模型池**：统一管理 20+ 翻译引擎（大陆免密直连、云端 API、Ollama / LM Studio、本地 `llama-server` GGUF）及多档离线 RapidOCR（`PP-OCRv6` / `PP-OCRv6 medium` / `PP-OCRv5 server`）、Windows 系统原生 OCR 与云端坐标 OCR；所有凭据由 Windows DPAPI 加密存储。
+- **故障排查**：在「实验室 → 开发者模式」中开启脱敏诊断日志，并复制诊断摘要用于反馈。终端排查划词时，设置 `BABELSNAP_SELECTION_LOG=1` 后启动程序，划词事件会同时写入 stderr 和 `<data-root>/logs/diagnostics.log`。
 - **轻量资源策略**：`llama-server` 默认空闲 60s 自动卸载，RapidOCR 默认空闲 120s 自动卸载，并支持手动一键释放。
 
 ---

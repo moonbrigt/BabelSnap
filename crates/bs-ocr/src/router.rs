@@ -12,7 +12,10 @@ use bs_core::{
     },
     validate_image_payload,
 };
-use bs_platform::{NativeOcr, PlatformBundle};
+use bs_platform::{
+    NativeOcr, PlatformBundle,
+    diagnostics::{ErrorCode, Operation, OperationKind},
+};
 use bs_providers::{
     ModelTestResult, ProviderError, TranslationHttpClient,
     ocr::{RemoteOcrContext, RemoteOcrEngines},
@@ -142,6 +145,32 @@ impl OcrPoolRouter {
         image: &[u8],
     ) -> Result<OcrResult, ProviderError> {
         let started = Instant::now();
+        let mut diagnostics = Operation::start(OperationKind::Ocr, module, started);
+        let result = self
+            .recognize_image(id, module, language, image, started, &mut diagnostics)
+            .await;
+        if let Some(mut diagnostics) = diagnostics {
+            let outcome = match &result {
+                Ok(result) => {
+                    diagnostics.count(result.lines.len());
+                    ErrorCode::Ok
+                }
+                Err(error) => error.diagnostic_code(),
+            };
+            diagnostics.finish(outcome);
+        }
+        result
+    }
+
+    async fn recognize_image(
+        &self,
+        id: Option<&str>,
+        module: Option<ModuleId>,
+        language: &str,
+        image: &[u8],
+        started: Instant,
+        diagnostics: &mut Option<Operation>,
+    ) -> Result<OcrResult, ProviderError> {
         let meta = validate_image_payload(image)?;
         let store = self.store.clone();
         let secrets = self.secrets.clone();
@@ -190,6 +219,9 @@ impl OcrPoolRouter {
         } else {
             language
         };
+        if let Some(diagnostics) = diagnostics {
+            diagnostics.model(&asset);
+        }
         let mut engine_id = asset.id.clone();
         let mut engine_name = asset.name.clone();
         let lines = match local {
@@ -201,6 +233,9 @@ impl OcrPoolRouter {
                         };
                         engine_id = id.into();
                         engine_name = name.into();
+                        if let Some(diagnostics) = diagnostics {
+                            diagnostics.native_ocr();
+                        }
                         recognize_native(image, language).await?
                     }
                     result => result?,

@@ -503,9 +503,9 @@ async fn labs_filter_by_function_in_both_languages() {
     }
     let fixture = Fixture::new(false);
     let snapshot = fixture.service.snapshot().unwrap();
-    for (english, translation, history) in [
-        (false, "翻译", "历史记录"),
-        (true, "Translation", "History"),
+    for (english, translation, history, diagnostics) in [
+        (false, "翻译", "历史记录", "诊断"),
+        (true, "Translation", "History", "Diagnostics"),
     ] {
         for (category, search, expected) in [
             (
@@ -516,10 +516,14 @@ async fn labs_filter_by_function_in_both_languages() {
                     UiPage::Io,
                     UiPage::Selection,
                     UiPage::History,
+                    UiPage::Developer,
                 ][..],
             ),
             (1, "", &[UiPage::Capture, UiPage::Io, UiPage::Selection][..]),
             (2, "", &[UiPage::History][..]),
+            (3, "", &[UiPage::Developer][..]),
+            (3, "diagnostics", &[UiPage::Developer][..]),
+            (3, "诊断", &[UiPage::Developer][..]),
             (
                 1,
                 " TRANSLATION ",
@@ -547,10 +551,10 @@ async fn labs_filter_by_function_in_both_languages() {
                     .eq(expected.iter().copied())
             );
             for card in cards {
-                let label = if card.page == UiPage::History {
-                    history
-                } else {
-                    translation
+                let label = match card.page {
+                    UiPage::History => history,
+                    UiPage::Developer => diagnostics,
+                    _ => translation,
                 };
                 assert_eq!(card.category, label);
             }

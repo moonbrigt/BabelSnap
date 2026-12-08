@@ -244,9 +244,9 @@ impl Coordinator {
         sample: SelectionSample,
         emit: &impl Fn(Display),
     ) -> AppResult<()> {
-        if self.settings.is_none() {
+        let Some(settings) = &self.settings else {
             return Ok(());
-        }
+        };
         if matches!(
             sample.input,
             SelectionInput::Down | SelectionInput::OtherButtonDown
@@ -257,7 +257,14 @@ impl Coordinator {
         if sample.input == SelectionInput::OtherButtonDown {
             return Ok(());
         }
-        let Some(app) = bs_platform::app_info(sample.target) else {
+        let check = bs_platform::selection_diag::Timer::start();
+        let info = bs_platform::app_info(sample.target);
+        check.finish_with("window_blacklist", || match &info {
+            Some(app) if app.allowed(settings) => "allowed",
+            Some(_) => "blocked",
+            None => "target_unavailable",
+        });
+        let Some(app) = info else {
             self.machine = Default::default();
             self.gesture_target = None;
             if sample.input == SelectionInput::Hotkey {
@@ -289,8 +296,28 @@ impl Coordinator {
             .machine
             .handle(settings, &app, sample.input, sample.point, time)
         else {
+            if matches!(
+                sample.input,
+                SelectionInput::Up { .. }
+                    | SelectionInput::Selected { .. }
+                    | SelectionInput::Copy
+                    | SelectionInput::Hotkey
+            ) {
+                bs_platform::selection_diag::record("gesture", "no_match", sample.time);
+            }
             return Ok(());
         };
+        bs_platform::selection_diag::record(
+            "gesture",
+            match settings.mode {
+                SelectionTriggerMode::HoldModifierDrag => "hold_modifier_drag",
+                SelectionTriggerMode::SelectThenHotkey => "select_then_hotkey",
+                SelectionTriggerMode::SelectionHoverIcon => "selection_hover_icon",
+                SelectionTriggerMode::DoubleCtrlC => "double_ctrl_c",
+                SelectionTriggerMode::AutoOnSelect => "auto_on_select",
+            },
+            sample.time,
+        );
         let req = Request {
             sample: SelectionSample {
                 point: action.position,

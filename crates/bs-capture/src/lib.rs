@@ -8,6 +8,7 @@ pub mod tall_png;
 
 pub use debug_dump::ScrollDebugDump;
 pub use error::CaptureError;
+pub use fonts::Fonts;
 pub use renderer::CaptureRenderer;
 pub use scroll_driver::*;
 pub use tall_png::TallPngEncoder;

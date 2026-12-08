@@ -1,0 +1,337 @@
+use super::super::win_text::Surface;
+use super::*;
+use bs_platform::{DesktopSnapshot, PlatformBundle, ScreenCapturer};
+use std::{fs, path::PathBuf, time::Instant};
+use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+
+fn fixture(desktop: IntRect) -> Editor {
+    let w = desktop.width;
+    let h = desktop.height;
+    let front = IntRect::new(w / 6, h / 8, w * 3 / 5, h * 2 / 3);
+    let back = IntRect::new(w / 2, h / 4, w * 2 / 5, h * 5 / 8);
+    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let point = IntPoint::new(x, y);
+            let rgb = if front.contains(point) {
+                if y < front.y + 38 {
+                    [241, 245, 250, 255]
+                } else if x < front.x + 145 {
+                    [221, 232, 244, 255]
+                } else if y % 46 < 1 {
+                    [226, 235, 244, 255]
+                } else {
+                    [248, 250, 252, 255]
+                }
+            } else if back.contains(point) {
+                [253, 239, 215, 255]
+            } else {
+                [35 + (x * 38 / w) as u8, 62 + (y * 50 / h) as u8, 107, 255]
+            };
+            rgba.extend(rgb);
+        }
+    }
+    let mut editor = Editor::new(
+        Source::Desktop(DesktopSnapshot {
+            bounds: desktop,
+            width: w as u32,
+            height: h as u32,
+            rgba,
+        }),
+        desktop,
+        String::new(),
+    );
+    editor.candidates = vec![front, back, editor.screen];
+    editor
+}
+
+fn motion(editor: &mut Editor, x: i32, y: i32) {
+    editor.pointer = IntPoint::new(x, y);
+    editor.motion();
+}
+
+#[test]
+fn failed_bitblt_copies_updated_pixels_only_in_the_dirty_region() {
+    let bounds = IntRect::new(0, 0, 900, 480);
+    let mut editor = fixture(bounds);
+    motion(&mut editor, 260, 155);
+    let mut canvas = Canvas::new(bounds).unwrap();
+    let mut target = Surface::new(bounds.width, bounds.height).unwrap();
+    let mut reference = Surface::new(bounds.width, bounds.height).unwrap();
+    canvas.paint_test_frame(target.dc, &editor, true);
+    let before = target.pixels().to_vec();
+    motion(&mut editor, 760, 370);
+    Canvas::new(bounds)
+        .unwrap()
+        .paint_test_frame(reference.dc, &editor, false);
+    let area = IntRect::new(565, 210, 290, 215);
+    canvas.paint_test_fallback(target.dc, &editor, area);
+
+    let expected_frame = reference.pixels();
+    let mut changed = 0;
+    for (i, pixel) in target.pixels().as_chunks::<4>().0.iter().enumerate() {
+        let point = IntPoint::new(i as i32 % bounds.width, i as i32 / bounds.width);
+        let old = &before[i * 4..i * 4 + 3];
+        let expected = if area.contains(point) {
+            let new = &expected_frame[i * 4..i * 4 + 3];
+            changed += usize::from(new != old);
+            new
+        } else {
+            old
+        };
+        assert_eq!(&pixel[..3], expected, "pixel {point:?}");
+    }
+    assert!(changed > 0);
+}
+
+#[test]
+fn dirty_frames_match_the_full_win32_repaint() {
+    for desktop in [
+        IntRect::new(0, 0, 1280, 720),
+        IntRect::new(-900, -480, 900, 480),
+    ] {
+        let mut e = fixture(desktop);
+        let r = e.screen;
+        let mut full = Canvas::new(r).unwrap();
+        let mut dirty = Canvas::new(r).unwrap();
+        let mut reference = Surface::new(r.width, r.height).unwrap();
+        let mut actual = Surface::new(r.width, r.height).unwrap();
+        let mut check = |e: &Editor, step: &str| {
+            full.paint_test_frame(reference.dc, e, false);
+            dirty.paint_test_frame(actual.dc, e, true);
+            let want = reference.pixels().as_chunks::<4>().0;
+            let got = actual.pixels().as_chunks::<4>().0;
+            assert_ne!(want[0][..3], [0; 3]);
+            if let Some(i) = want.iter().zip(got).position(|(a, b)| a[..3] != b[..3]) {
+                let (x, y) = (i % r.width as usize, i / r.width as usize);
+                panic!(
+                    "{step}: pixel ({x}, {y}), expected {:?}, got {:?}",
+                    want[i], got[i]
+                );
+            }
+        };
+
+        motion(&mut e, 260, 155);
+        check(&e, "initial hover");
+        motion(&mut e, 380, 220);
+        check(&e, "hover magnifier moves within the same window");
+        motion(&mut e, r.width * 4 / 5, r.height / 2);
+        check(&e, "hover changes windows");
+        motion(&mut e, r.width - 1, r.height - 1);
+        check(&e, "magnifier flips at the monitor edge");
+
+        e.drag = Some(Drag::New(IntPoint::new(8, 8)));
+        motion(&mut e, 400, 280);
+        check(&e, "drag begins near the top edge");
+        motion(&mut e, 705, 435);
+        check(&e, "drag grows");
+        motion(&mut e, 580, 340);
+        check(&e, "drag shrinks");
+        e.drag = None;
+        check(&e, "toolbar opens");
+        e.tool = Some(Tool::Rectangle);
+        let button = e.toolbar().cells.last().unwrap().area;
+        motion(&mut e, button.x + 2, button.y + 2);
+        check(&e, "style bar and tooltip open");
+
+        e.tool = None;
+        let selection = e.image.rect;
+        e.drag = Some(Drag::Resize(
+            IntPoint::new(selection.right(), selection.bottom()),
+            selection,
+            ResizeHandle::BottomRight,
+        ));
+        motion(&mut e, 650, 380);
+        check(&e, "resize opens magnifier and clears both toolbars");
+        e.drag = None;
+        e.edit_box = Some(IntRect::new(45, 45, 300, 115));
+        check(&e, "text edit uses the full composition");
+        e.edit_box = None;
+        e.crop_bounds = Some(r);
+        check(&e, "long screenshot crop");
+        e.crop_bounds = None;
+        e.image.rect = IntRect::default();
+        check(&e, "returns to hover after full composition");
+        motion(&mut e, 450, 250);
+        check(&e, "incremental painting resumes");
+    }
+}
+
+#[test]
+#[ignore = "manual Release benchmark of the live renderer and GDI presentation"]
+fn capture_frame_benchmark() {
+    for (width, height) in [(1920, 1080), (3840, 2160)] {
+        let bounds = IntRect::new(0, 0, width, height);
+        for drag in [false, true] {
+            for partial in [false, true] {
+                let mut e = fixture(bounds);
+                let target = Surface::new(width, height).unwrap();
+                let mut canvas = Canvas::new(bounds).unwrap();
+                if drag {
+                    e.drag = Some(Drag::New(IntPoint::new(width / 8, height / 8)));
+                }
+                let mut elapsed = Vec::new();
+                for i in 0..144 {
+                    let dx = 48 - (i * 7 % 96 - 48_i32).abs();
+                    let dy = 36 - (i * 5 % 72 - 36_i32).abs();
+                    let x = if drag { width * 3 / 4 } else { width / 3 };
+                    let y = if drag { height * 2 / 3 } else { height / 3 };
+                    let start = Instant::now();
+                    motion(&mut e, x + dx, y + dy);
+                    canvas.paint_test_frame(target.dc, &e, partial);
+                    if i >= 24 {
+                        elapsed.push(start.elapsed().as_secs_f64() * 1000.);
+                    }
+                }
+                elapsed.sort_by(f64::total_cmp);
+                eprintln!(
+                    "{width}x{height} {} {}: mean={:.3} ms/frame p95={:.3} ms/frame (n={})",
+                    if drag { "drag" } else { "hover" },
+                    if partial { "dirty" } else { "full" },
+                    elapsed.iter().sum::<f64>() / elapsed.len() as f64,
+                    elapsed[elapsed.len() * 95 / 100 - 1],
+                    elapsed.len(),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "captures two screenshots from a visible overlay on the interactive Windows desktop"]
+fn capture_desktop_review() {
+    bs_platform::enable_per_monitor_dpi_awareness();
+    let monitor = monitor_bounds(IntRect::new(0, 0, 1, 1), IntRect::default());
+    let desktop = IntRect::new(
+        monitor.x + 32,
+        monitor.y + 32,
+        1320.min(monitor.width - 64),
+        740.min(monitor.height - 64),
+    );
+    let mut e = fixture(desktop);
+    let window = NativeWindow::popup(desktop, WS_EX_NOACTIVATE).unwrap();
+    let mut canvas = Canvas::new(e.screen).unwrap();
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/review-067");
+    fs::create_dir_all(&dir).unwrap();
+
+    let save = |name: &str, canvas: &Canvas| {
+        assert_eq!(unsafe { DwmFlush() }, 0);
+        let screenshot = PlatformBundle.capture_region_rgba(desktop).unwrap();
+        let expected = canvas.review_frame();
+        // Refuse to write any unrelated desktop content if the overlay is occluded.
+        assert!(
+            screenshot
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(expected.rgba.as_chunks::<4>().0)
+                .all(|(a, b)| a[..3] == b[..3])
+        );
+        super::super::image::encode(fs::File::create(dir.join(name)).unwrap(), &screenshot)
+            .unwrap();
+    };
+    window.show(false);
+    for (x, y) in [(280, 140), (570, 360), (350, 280), (510, 220)] {
+        motion(&mut e, x, y);
+        canvas.paint(window.0, &e).unwrap();
+    }
+    save("01-fast-hover-magnifier.png", &canvas);
+
+    e.drag = Some(Drag::New(IntPoint::new(225, 122)));
+    for (x, y) in [(430, 310), (1000, 515), (945, 468)] {
+        motion(&mut e, x, y);
+        canvas.paint(window.0, &e).unwrap();
+    }
+    e.drag = None;
+    canvas.paint(window.0, &e).unwrap();
+    save("02-fast-drag-toolbar.png", &canvas);
+}
+
+#[test]
+fn small_4k_annotation_drag_is_pixel_exact_and_recomposes_local_samples() {
+    let bounds = IntRect::new(0, 0, 3840, 2160);
+    let mut e = fixture(bounds);
+    e.image.rect = IntRect::new(13, 19, 3800, 2100);
+    let shape = AnnotationItem {
+        id: 1,
+        style: AnnotationStyle {
+            filled: true,
+            ..Default::default()
+        },
+        kind: AnnotationKind::Ellipse {
+            rect: IntRect::new(1049, 691, 39, 31),
+        },
+    };
+    assert!(e.image.document.push_gesture(shape.clone()));
+    for (id, block_size, y) in [(2, 11, 724), (3, 17, 755)] {
+        assert!(e.image.document.push_gesture(AnnotationItem {
+            id,
+            style: AnnotationStyle::default(),
+            kind: AnnotationKind::Mosaic {
+                points: vec![IntPoint::new(221, y - 101), IntPoint::new(2874, y + 193)],
+                stroke_width: 92.,
+                block_size,
+            },
+        }));
+    }
+    let mut canvas = Canvas::new(bounds).unwrap();
+    let mut reference = Canvas::new(bounds).unwrap();
+    let mut target = Surface::new(bounds.width, bounds.height).unwrap();
+    let mut full = Surface::new(bounds.width, bounds.height).unwrap();
+    let start = IntPoint::new(1060, 704);
+    e.pointer = start;
+    e.selected = Some(shape.id);
+    canvas.paint_test_frame(target.dc, &e, true);
+    e.item_drag = Some(ItemDrag {
+        start,
+        preview: shape.clone(),
+        original: shape,
+        handle: EditHandle::Box(ResizeHandle::Move),
+    });
+
+    let mut partial_ms = Vec::new();
+    let mut full_ms = Vec::new();
+    let mut max_pixels = 0;
+    for step in 0..48 {
+        let begin = Instant::now();
+        motion(&mut e, start.x + 14 + step * 2, start.y + 20 + step);
+        canvas.paint_test_frame(target.dc, &e, true);
+        partial_ms.push(begin.elapsed().as_secs_f64() * 1000.);
+        max_pixels = max_pixels.max(canvas.composited_pixels());
+        if matches!(step, 0 | 23 | 47) {
+            let begin = Instant::now();
+            reference.paint_test_frame(full.dc, &e, false);
+            full_ms.push(begin.elapsed().as_secs_f64() * 1000.);
+            if let Some(i) = full
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(target.pixels().as_chunks::<4>().0)
+                .position(|(a, b)| a[..3] != b[..3])
+            {
+                panic!(
+                    "frame {step}, pixel ({}, {}): full={:?}, dirty={:?}",
+                    i % 3840,
+                    i / 3840,
+                    &full.pixels()[i * 4..i * 4 + 4],
+                    &target.pixels()[i * 4..i * 4 + 4]
+                );
+            }
+        }
+    }
+    partial_ms.sort_by(f64::total_cmp);
+    let p95 = partial_ms[partial_ms.len() * 95 / 100 - 1];
+    let full_mean = full_ms.iter().sum::<f64>() / full_ms.len() as f64;
+    eprintln!(
+        "4K annotation drag: dirty mean={:.3} ms, p95={p95:.3} ms (48 frames), full mean={full_mean:.3} ms (3 frames), max sampled={max_pixels}/{} px",
+        partial_ms.iter().sum::<f64>() / partial_ms.len() as f64,
+        3800 * 2100
+    );
+    assert!(max_pixels < 3800 * 2100 / 10);
+    assert!(p95 < full_mean / 2.);
+    if !cfg!(debug_assertions) {
+        assert!(p95 < 16.7, "4K partial frame p95 is {p95:.3} ms");
+    }
+}

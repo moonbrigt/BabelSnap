@@ -416,7 +416,7 @@ pub fn handles(r: IntRect) -> [(IntPoint, ResizeHandle); 8] {
     ]
     .map(|(x, y, h)| (IntPoint::new(x, y), h))
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditHandle {
     Box(ResizeHandle),
     Endpoint(ArrowEndpoint),
@@ -427,10 +427,15 @@ pub fn item_handles(item: &AnnotationItem) -> Vec<(IntPoint, EditHandle)> {
             (*start, EditHandle::Endpoint(ArrowEndpoint::Start)),
             (*end, EditHandle::Endpoint(ArrowEndpoint::End)),
         ],
+        AnnotationKind::Emoji { .. } => handles(item.bounds())
+            .into_iter()
+            .step_by(2)
+            .map(|(p, h)| (p, EditHandle::Box(h)))
+            .collect(),
         AnnotationKind::Rectangle { .. }
         | AnnotationKind::Ellipse { .. }
-        | AnnotationKind::LaidOutText { .. }
-        | AnnotationKind::Emoji { .. } => handles(item.bounds())
+        | AnnotationKind::Text { .. }
+        | AnnotationKind::LaidOutText { .. } => handles(item.bounds())
             .into_iter()
             .map(|(p, h)| (p, EditHandle::Box(h)))
             .collect(),

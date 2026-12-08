@@ -38,6 +38,27 @@ impl From<StorageError> for ProviderError {
 }
 
 impl ProviderError {
+    pub fn diagnostic_code(&self) -> bs_platform::diagnostics::ErrorCode {
+        use bs_platform::diagnostics::ErrorCode;
+        match self {
+            Self::Validation(_) => ErrorCode::Validation,
+            Self::ConfirmationRequired(_) => ErrorCode::ConfirmationRequired,
+            Self::Unauthorized(_) => ErrorCode::Unauthorized,
+            Self::RateLimited(_) => ErrorCode::RateLimited,
+            Self::PayloadTooLarge(_) => ErrorCode::PayloadTooLarge,
+            Self::Timeout(_) => ErrorCode::Timeout,
+            Self::Network(_) => ErrorCode::Network,
+            Self::Upstream(..) => ErrorCode::Upstream,
+            Self::NotInstalled(_) => ErrorCode::NotInstalled,
+            Self::Storage(_) => ErrorCode::Storage,
+            Self::Core(CoreError::InvalidImageSize) => ErrorCode::PayloadTooLarge,
+            Self::Core(CoreError::InvalidImageFormat | CoreError::ChunkBudgetTooSmall) => {
+                ErrorCode::Validation
+            }
+            Self::Core(_) => ErrorCode::Config,
+        }
+    }
+
     pub(crate) fn status(status: u16) -> Self {
         match status {
             400 | 422 => Self::Validation("服务拒绝了请求，请检查语言和模型配置".into()),

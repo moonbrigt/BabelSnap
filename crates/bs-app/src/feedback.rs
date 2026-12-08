@@ -120,6 +120,8 @@ pub(crate) fn notice(code: &str, english: bool) -> &'static str {
             "无法通过系统打开路径",
             "The system could not open this path",
         ),
+        "diagnostics-unavailable" => ("无法启动诊断日志", "Could not start diagnostics"),
+        "diagnostics-clear" => ("无法清空诊断日志", "Could not clear diagnostics"),
         "document-interrupted" => ("文档任务已中断", "The document job was interrupted"),
         "fetch-unavailable" => (
             "该服务不支持拉取模型",

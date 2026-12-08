@@ -1,13 +1,31 @@
-use super::{native::*, win_overlay::Editor};
+use super::{
+    native::*,
+    win_overlay::Editor,
+    win_text::{Surface, edit_viewport},
+};
+use bs_capture::CaptureRenderer;
 use bs_capture::overlay_ui::{Backdrop, OverlayPainter, Pixmap, Scene};
-use bs_core::{IntPoint, IntRect};
+use bs_core::{AnnotationItem, IntPoint, IntRect};
+use std::collections::BTreeMap;
 use windows_sys::Win32::{Foundation::HWND, Graphics::Gdi::*};
+
+struct Painted {
+    preview: IntRect,
+    selection: IntRect,
+    items: BTreeMap<u64, AnnotationItem>,
+}
 
 pub struct Canvas {
     painter: OverlayPainter,
     offset: Option<(i32, i32)>,
     backdrop: Option<Backdrop>,
     frame: Pixmap,
+    surface: Surface,
+    previous: Option<Painted>,
+    decorations: Vec<IntRect>,
+    damage: Vec<IntRect>,
+    #[cfg(test)]
+    composited_pixels: usize,
 }
 impl Canvas {
     pub fn new(area: IntRect) -> Result<Self> {
@@ -17,6 +35,12 @@ impl Canvas {
             painter: Default::default(),
             offset: None,
             backdrop: None,
+            surface: Surface::new(area.width, area.height)?,
+            previous: None,
+            decorations: Vec::with_capacity(10),
+            damage: Vec::with_capacity(28),
+            #[cfg(test)]
+            composited_pixels: 0,
         })
     }
     pub fn sample(&self, p: IntPoint) -> Option<[u8; 3]> {
@@ -24,17 +48,121 @@ impl Canvas {
     }
     #[cfg(test)]
     pub(super) fn review_frame(&self) -> bs_platform::CapturedFrame {
-        let mut rgba = self.frame.data().to_vec();
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
         bs_platform::CapturedFrame {
             width: self.frame.width(),
             height: self.frame.height(),
-            rgba,
+            rgba: self.frame.data().to_vec(),
         }
     }
     pub fn paint(&mut self, hwnd: HWND, s: &Editor) -> Result<()> {
+        self.render(s, true)?;
+        self.update_surface();
+        unsafe {
+            // The message loop requests an internal paint, which carries no update
+            // rectangle. Merge our damage with any real window exposure.
+            for &area in &self.damage {
+                InvalidateRect(hwnd, &rect(area), 0);
+            }
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let r = ps.rcPaint;
+            let displayed = if r.right > r.left && r.bottom > r.top {
+                let displayed = self.blit(
+                    dc,
+                    self.surface.dc,
+                    IntRect::new(r.left, r.top, r.right - r.left, r.bottom - r.top),
+                );
+                GdiFlush();
+                displayed
+            } else {
+                true
+            };
+            EndPaint(hwnd, &ps);
+            displayed
+                .then_some(())
+                .ok_or_else(|| "截图画布绘制失败".into())
+        }
+    }
+
+    fn blit(&mut self, dc: HDC, source: HDC, r: IntRect) -> bool {
+        unsafe {
+            if BitBlt(dc, r.x, r.y, r.width, r.height, source, r.x, r.y, SRCCOPY) != 0 {
+                return true;
+            }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: self.frame.width() as i32,
+                    biHeight: -(self.frame.height() as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let saved = SaveDC(dc);
+            if saved == 0 {
+                return false;
+            }
+            // Keep the DIB's full top-down coordinates and clip the destination to the damage.
+            let displayed = match IntersectClipRect(dc, r.x, r.y, r.right(), r.bottom()) {
+                0 => false,
+                NULLREGION => true,
+                _ => {
+                    let width = self.frame.width() as i32;
+                    let height = self.frame.height() as i32;
+                    let lines = StretchDIBits(
+                        dc,
+                        0,
+                        0,
+                        width,
+                        height,
+                        0,
+                        0,
+                        width,
+                        height,
+                        self.surface.pixels().as_ptr().cast(),
+                        &info,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                    lines != 0 && lines != GDI_ERROR
+                }
+            };
+            RestoreDC(dc, saved);
+            displayed
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn paint_test_fallback(&mut self, dc: HDC, s: &Editor, area: IntRect) {
+        self.render(s, true).unwrap();
+        self.update_surface();
+        // A null source DC makes the real BitBlt fail while keeping the destination valid.
+        assert!(self.blit(dc, std::ptr::null_mut(), area));
+        unsafe { GdiFlush() };
+    }
+
+    #[cfg(test)]
+    pub(super) fn paint_test_frame(&mut self, dc: HDC, s: &Editor, partial: bool) {
+        self.render(s, partial).unwrap();
+        if partial {
+            self.update_surface();
+            for i in 0..self.damage.len() {
+                assert!(self.blit(dc, self.surface.dc, self.damage[i]));
+            }
+        } else {
+            // The original Win32 presentation path for the full repaint reference.
+            for pixel in self.frame.data_mut().as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            dib(dc, s.screen.width, s.screen.height, self.frame.data());
+        }
+        unsafe { GdiFlush() };
+    }
+
+    fn render(&mut self, s: &Editor, allow_partial: bool) -> Result<()> {
+        let bounds = IntRect::new(0, 0, s.screen.width, s.screen.height);
         if self.offset != Some((s.offset_x, s.offset)) {
             let view = IntRect::new(s.offset_x, s.offset, s.screen.width, s.screen.height)
                 .clamp_to(s.image.source.bounds());
@@ -48,65 +176,21 @@ impl Canvas {
                 .map_err(|e| e.to_string())?,
             );
             self.offset = Some((s.offset_x, s.offset));
+            self.previous = None;
         }
         let backdrop = self.backdrop.as_ref().ok_or("截图画布不可用")?;
         let r = s.local_selection();
         let preview = s.preview_region();
         let doc = s.preview_doc();
-        let marked = if let Some(frame) = s.visible_translation() {
-            backdrop.clip(r).map(|clip| {
-                let x = (clip.x - r.x) as usize * 4;
-                let bytes = clip.width as usize * 4;
-                frame
-                    .rgba
-                    .chunks_exact(frame.width as usize * 4)
-                    .skip((clip.y - r.y) as usize)
-                    .take(clip.height as usize)
-                    .flat_map(|row| row[x..x + bytes].iter().copied())
-                    .collect()
-            })
-        } else {
-            backdrop
-                .clip(r)
-                .filter(|_| !doc.items().is_empty())
-                .map(|clip| {
-                    s.image.source.preview(
-                        IntRect::new(
-                            clip.x + s.offset_x,
-                            clip.y + s.offset,
-                            clip.width,
-                            clip.height,
-                        ),
-                        &doc,
-                    )
-                })
-                .transpose()?
-        };
-        if s.pinned() {
-            backdrop
-                .compose(&mut self.frame, s.screen, None)
-                .map_err(|e| e.to_string())?;
-            if let Some(marked) = marked {
-                for (y, row) in marked.chunks_exact(r.width as usize * 4).enumerate() {
-                    let start = ((r.y as usize + y) * s.screen.width as usize + r.x as usize) * 4;
-                    self.frame.data_mut()[start..start + row.len()].copy_from_slice(row);
-                }
-            }
-        } else {
-            backdrop
-                .compose(&mut self.frame, preview, marked.as_deref())
-                .map_err(|e| e.to_string())?;
-        }
+        let translated = s.visible_translation();
         let layout = s.toolbar();
-        if let Some(full) = s.crop_bounds {
-            self.painter.crop_edges(&mut self.frame, full, r, s.scale());
-        }
         let local = doc.offset_copy(-s.offset_x, -s.offset);
+        let scale = s.scale();
         let scene = Scene {
             screen: s.monitor(),
             region: preview,
             screen_pointer: s.screen_pointer(),
-            scale: s.scale(),
+            scale,
             pointer: s.pointer,
             layout: &layout,
             tool: s.tool,
@@ -114,6 +198,10 @@ impl Canvas {
             emoji: s.emoji,
             selected: local.items().iter().find(|i| Some(i.id) == s.selected),
             edit: s.edit_box,
+            edit_clip: s.edit_box.and(s.crop_bounds).map(|_| {
+                let viewport = edit_viewport(s, r.clamp_to(bounds), scale);
+                viewport.y..viewport.bottom()
+            }),
             status: if s.status.is_empty() && s.crop_bounds.is_some() {
                 "拖动上下边缘裁剪"
             } else {
@@ -122,17 +210,188 @@ impl Canvas {
             magnifier: r.is_empty() || s.dragging_selection(),
             toolbar: !r.is_empty() && !s.dragging(),
         };
+        let current = Painted {
+            preview: if s.pinned() { bounds } else { preview },
+            selection: r,
+            items: local
+                .items()
+                .iter()
+                .map(|item| (item.id, item.clone()))
+                .collect(),
+        };
+        let partial = allow_partial && translated.is_none();
+        self.damage.clear();
+        self.damage.append(&mut self.decorations);
+        if partial {
+            self.painter.selection_damage(&scene, |r| {
+                self.decorations.extend(r.intersect(bounds));
+            });
+            if let Some(full) = s.crop_bounds {
+                self.decorations.extend(
+                    OverlayPainter::crop_damage(full, r, scene.scale)
+                        .into_iter()
+                        .filter_map(|area| area.intersect(bounds)),
+                );
+            }
+        }
+        if let Some(previous) = self.previous.as_ref().filter(|_| partial) {
+            self.damage.extend_from_slice(&self.decorations);
+            self.damage.extend(
+                bs_platform::compute_dim_mask_rects(previous.preview, current.preview)
+                    .into_iter()
+                    .chain(bs_platform::compute_dim_mask_rects(
+                        current.preview,
+                        previous.preview,
+                    ))
+                    .filter_map(|r| r.intersect(bounds)),
+            );
+            annotation_damage(
+                &mut self.painter,
+                previous,
+                &current,
+                local.items(),
+                |area| {
+                    self.damage.extend(area.intersect(bounds));
+                },
+            );
+        } else {
+            self.damage.clear();
+            self.damage.push(bounds);
+        }
+        self.previous = partial.then_some(current);
+        #[cfg(test)]
+        {
+            self.composited_pixels = 0;
+        }
+        let clip = backdrop.clip(r);
+        for &area in &self.damage {
+            backdrop.restore(
+                &mut self.frame,
+                area,
+                if s.pinned() { bounds } else { preview },
+            );
+            let Some(repaint) = clip.and_then(|clip| clip.intersect(area)) else {
+                continue;
+            };
+            if let Some(frame) = translated {
+                copy_marked(&mut self.frame, repaint, r, &frame.rgba);
+            } else if !doc.items().is_empty() {
+                let requested = IntRect::new(
+                    repaint.x + s.offset_x,
+                    repaint.y + s.offset,
+                    repaint.width,
+                    repaint.height,
+                );
+                let (sample, pixels) = s.image.source.composite_region(
+                    s.image.rect,
+                    requested,
+                    &doc,
+                    self.painter.fonts(),
+                )?;
+                #[cfg(test)]
+                {
+                    self.composited_pixels += sample.width as usize * sample.height as usize;
+                }
+                let sample = IntRect::new(
+                    sample.x - s.offset_x,
+                    sample.y - s.offset,
+                    sample.width,
+                    sample.height,
+                );
+                copy_marked(&mut self.frame, repaint, sample, &pixels);
+            }
+        }
+        if let Some(full) = s.crop_bounds {
+            self.painter
+                .crop_edges(&mut self.frame, full, r, scene.scale);
+        }
         self.painter
             .overlay(&mut self.frame, &scene, |p| backdrop.sample(p));
-        for p in self.frame.data_mut().as_chunks_mut::<4>().0 {
-            p.swap(0, 2)
-        }
-        unsafe {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(hwnd, &mut ps);
-            dib(dc, s.screen.width, s.screen.height, self.frame.data());
-            EndPaint(hwnd, &ps);
-        }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn damage(&self) -> &[IntRect] {
+        &self.damage
+    }
+
+    #[cfg(test)]
+    pub(super) fn composited_pixels(&self) -> usize {
+        self.composited_pixels
+    }
+
+    fn update_surface(&mut self) {
+        let stride = self.frame.width() as usize * 4;
+        let src = self.frame.data();
+        let dst = self.surface.pixels();
+        for &area in &self.damage {
+            let x = area.x as usize * 4;
+            let width = area.width as usize * 4;
+            for y in area.y as usize..area.bottom() as usize {
+                let start = y * stride + x;
+                let row = start..start + width;
+                for (dst, src) in dst[row.clone()]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src[row].as_chunks::<4>().0)
+                {
+                    *dst = [src[2], src[1], src[0], src[3]];
+                }
+            }
+        }
+    }
+}
+
+fn copy_marked(frame: &mut Pixmap, area: IntRect, clip: IntRect, pixels: &[u8]) {
+    let frame_stride = frame.width() as usize * 4;
+    let width = area.width as usize * 4;
+    for y in area.y..area.bottom() {
+        let dst = y as usize * frame_stride + area.x as usize * 4;
+        let src = ((y - clip.y) as usize * clip.width as usize + (area.x - clip.x) as usize) * 4;
+        frame.data_mut()[dst..dst + width].copy_from_slice(&pixels[src..src + width]);
+    }
+}
+
+fn annotation_damage(
+    painter: &mut OverlayPainter,
+    previous: &Painted,
+    current: &Painted,
+    layers: &[AnnotationItem],
+    mut add: impl FnMut(IntRect),
+) {
+    if previous.items.is_empty() && current.items.is_empty() {
+        return;
+    }
+    if previous.selection != current.selection {
+        // Cropping can change the sampling grid of every mosaic.
+        add(previous.selection);
+        add(current.selection);
+        return;
+    }
+    let selection = current.selection;
+    let bounds = IntRect::new(0, 0, selection.width, selection.height);
+    let shift = |r: IntRect, dx, dy| IntRect::new(r.x + dx, r.y + dy, r.width, r.height);
+    let mosaics: Vec<_> = layers
+        .iter()
+        .filter(|item| matches!(item.kind, bs_core::AnnotationKind::Mosaic { .. }))
+        .map(|item| {
+            let mut item = item.clone();
+            item.translate(-selection.x, -selection.y);
+            item
+        })
+        .collect();
+    for (painted, other) in [(previous, current), (current, previous)] {
+        for item in painted.items.values() {
+            if other.items.get(&item.id) != Some(item)
+                && let Some(area) = painter.annotation_damage(item).intersect(selection)
+            {
+                let mut area = shift(area, -selection.x, -selection.y);
+                for mosaic in &mosaics {
+                    area = CaptureRenderer::mosaic_damage(area, bounds, mosaic);
+                }
+                add(shift(area, selection.x, selection.y));
+            }
+        }
     }
 }

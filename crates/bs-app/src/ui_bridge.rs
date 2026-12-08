@@ -9,7 +9,7 @@ use std::{
 
 use bs_core::{HistoryEntry, ModuleId, UiLanguage};
 use bs_storage::AppDataPaths;
-use slint::{ComponentHandle, Weak};
+use slint::{ComponentHandle, Model, Weak};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
@@ -125,13 +125,10 @@ impl Connection {
                 apply_event(window, &state, started, &ready_at, &tray, event);
             }
         }
-        let bridge = Rc::new(Bridge {
-            sender: self.sender.clone(),
-            state,
-            window: window.as_weak(),
-        });
+        let bridge = Bridge::new(window, self.sender.clone(), state);
         bridge.bind(window);
         bridge.bind_capture(window);
+        bridge.bind_developer(window, Bridge::copy_text);
         bridge.bind_selection(window);
         bridge.bind_translation_history(window);
         bridge.bind_io_files(
@@ -167,6 +164,18 @@ fn apply_event(
 }
 
 impl Bridge {
+    pub(crate) fn new(
+        window: &MainWindow,
+        sender: UnboundedSender<Command>,
+        state: Arc<Mutex<UiState>>,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            sender,
+            state,
+            window: window.as_weak(),
+        })
+    }
+
     pub fn listen<Args, R: Default, F: Fn(&Self, &MainWindow, Args) -> R + 'static>(
         self: &Rc<Self>,
         f: F,
@@ -188,8 +197,16 @@ impl Bridge {
         move || listener(())
     }
 
-    fn bind(self: &Rc<Self>, window: &MainWindow) {
-        window.on_navigate(self.listen(|bridge, ui, page| {
+    pub(crate) fn bind(self: &Rc<Self>, window: &MainWindow) {
+        window.on_navigate(self.listen(|bridge, ui, mut page| {
+            if page == UiPage::Developer
+                && !ui
+                    .get_navigation()
+                    .iter()
+                    .any(|item| item.page == UiPage::Developer)
+            {
+                page = UiPage::Labs;
+            }
             if ui.get_pool_open() {
                 bridge.close_pool(ui);
             }
@@ -205,6 +222,9 @@ impl Bridge {
             }
             if page == UiPage::General {
                 ui.set_rss_label(crate::rss_label());
+            }
+            if page == UiPage::Developer {
+                ui.invoke_refresh_diagnostics();
             }
             if page == UiPage::History {
                 bridge.query_history(

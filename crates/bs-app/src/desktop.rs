@@ -18,6 +18,9 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{MainWindow, commands::Command, ui_bridge};
 
+#[cfg(windows)]
+mod win;
+
 #[derive(Default)]
 pub(crate) struct TrayState {
     handle: Option<Box<dyn TrayHandle>>,
@@ -151,14 +154,18 @@ pub(crate) fn wake(window: &Weak<MainWindow>, quitting: &Arc<AtomicBool>) {
     let quitting = quitting.clone();
     let _ = window.upgrade_in_event_loop(move |window| {
         if !quitting.load(Ordering::Acquire)
-            && let Err(error) = show(&window, true)
+            && let Err(error) = show(&window, true, &quitting)
         {
             eprintln!("{APP_NAME}: {error}");
         }
     });
 }
 
-pub(crate) fn show(window: &MainWindow, focus: bool) -> Result<(), slint::PlatformError> {
+pub(crate) fn show(
+    window: &MainWindow,
+    focus: bool,
+    quitting: &Arc<AtomicBool>,
+) -> Result<(), slint::PlatformError> {
     #[cfg(target_os = "windows")]
     if !window.window().is_visible() {
         // Slint retains the last outer position when it destroys a hidden native window.
@@ -178,17 +185,21 @@ pub(crate) fn show(window: &MainWindow, focus: bool) -> Result<(), slint::Platfo
     if (focus || cfg!(target_os = "windows"))
         && window
             .window()
-            .with_winit_window(|native| prepare_native_window(native, focus))
+            .with_winit_window(|native| prepare_native_window(native, focus, quitting))
+            .transpose()?
             .is_none()
     {
         let weak = window.as_weak();
+        let quitting = quitting.clone();
         // Slint may defer native window creation until the event loop's next resume.
         slint::spawn_local(async move {
             if let Some(window) = weak.upgrade()
                 && let Ok(native) = window.window().winit_window().await
                 && window.window().is_visible()
+                && let Err(error) = prepare_native_window(&native, focus, &quitting)
             {
-                prepare_native_window(&native, focus);
+                eprintln!("{APP_NAME}: {error}");
+                quit(&quitting);
             }
         })
         .map_err(|error| slint::PlatformError::OtherError(Box::new(error)))?;
@@ -196,7 +207,13 @@ pub(crate) fn show(window: &MainWindow, focus: bool) -> Result<(), slint::Platfo
     Ok(())
 }
 
-fn prepare_native_window(native: &winit::window::Window, focus: bool) {
+fn prepare_native_window(
+    native: &winit::window::Window,
+    focus: bool,
+    quitting: &Arc<AtomicBool>,
+) -> Result<(), slint::PlatformError> {
+    #[cfg(not(windows))]
+    let _ = quitting;
     if focus && native.is_minimized() == Some(true) {
         native.set_minimized(false);
     }
@@ -206,7 +223,10 @@ fn prepare_native_window(native: &winit::window::Window, focus: bool) {
         if let Ok(handle) = native.window_handle()
             && let RawWindowHandle::Win32(handle) = handle.as_raw()
         {
-            crate::capture::set_brand_icon(handle.hwnd.get() as _);
+            let hwnd = handle.hwnd.get() as _;
+            win::bind_session_shutdown(hwnd, quitting)
+                .map_err(|error| slint::PlatformError::OtherError(Box::new(error)))?;
+            crate::capture::set_brand_icon(hwnd);
         }
     }
     #[cfg(target_os = "windows")]
@@ -221,4 +241,5 @@ fn prepare_native_window(native: &winit::window::Window, focus: bool) {
     if focus {
         native.focus_window();
     }
+    Ok(())
 }

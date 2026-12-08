@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 
@@ -44,3 +44,7 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 opt-level = "s"
+
+# Keep the screenshot overlay's software raster loops optimized for throughput.
+[profile.release.package.tiny-skia]
+opt-level = 3

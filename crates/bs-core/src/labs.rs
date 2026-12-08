@@ -66,6 +66,17 @@ impl LabsCatalog {
                 sort_order: 4,
                 default_enabled: true,
             },
+            LabsFeature {
+                id: ModuleId::Developer,
+                title_zh: "开发者模式",
+                title_en: "Developer mode",
+                category_zh: "诊断",
+                category_en: "Diagnostics",
+                description_zh: "记录脱敏诊断日志，排查划词、截图帧率与识别问题（关闭时零开销）",
+                description_en: "Record sanitized diagnostics for selection, capture FPS, and OCR (zero overhead when off)",
+                sort_order: 5,
+                default_enabled: false,
+            },
         ]
     }
 }
