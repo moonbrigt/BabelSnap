@@ -1,7 +1,8 @@
 export enum UiPage { labs, general, capture, io, selection, history, developer }
 export enum PoolKind { translation, ocr }
 export enum EditorMode { list, configure, create, discover, file }
-export enum UpdateState { idle, current, available, no-release, unavailable }
+export enum UpdateState { idle, current, no-release, unavailable }
+export enum UpdatePhase { ready, downloading, cancelling, verifying, applying, error }
 
 export struct LabCardItem {
     page: UiPage,
@@ -14,6 +15,7 @@ export struct LabCardPair { first: LabCardItem, second: LabCardItem, has-second:
 export struct GeneralState {
     start-on-login: bool,
     close-to-tray: bool,
+    auto-check-updates: bool,
     hide-on-capture: bool,
     results-directory: string,
     retention: int,

@@ -362,7 +362,21 @@ impl ErrorCode {
 
 pub struct Event(EventData);
 
+#[derive(Clone, Copy)]
+pub enum UpdateStage {
+    Check,
+    Download,
+    Verify,
+    Apply,
+}
+
 enum EventData {
+    Update {
+        stage: UpdateStage,
+        outcome: ErrorCode,
+        elapsed: Duration,
+        bytes: u64,
+    },
     Selection {
         stage: &'static str,
         outcome: &'static str,
@@ -393,6 +407,15 @@ enum EventData {
 }
 
 impl Event {
+    pub fn update(stage: UpdateStage, outcome: ErrorCode, elapsed: Duration, bytes: u64) -> Self {
+        Self(EventData::Update {
+            stage,
+            outcome,
+            elapsed,
+            bytes,
+        })
+    }
+
     pub(crate) fn selection(stage: &'static str, outcome: &'static str, elapsed: Duration) -> Self {
         Self(EventData::Selection {
             stage,
@@ -424,6 +447,24 @@ impl Event {
             .unwrap_or_default()
             .as_millis();
         match self.0 {
+            EventData::Update {
+                stage,
+                outcome,
+                elapsed,
+                bytes,
+            } => {
+                let stage = match stage {
+                    UpdateStage::Check => "check",
+                    UpdateStage::Download => "download",
+                    UpdateStage::Verify => "verify",
+                    UpdateStage::Apply => "apply",
+                };
+                format!(
+                    "update unix_ms={unix_ms} stage={stage} elapsed_ms={} bytes={bytes} outcome={}\n",
+                    elapsed.as_millis(),
+                    outcome.key()
+                )
+            }
             EventData::Selection {
                 stage,
                 outcome,

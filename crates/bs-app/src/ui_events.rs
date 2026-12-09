@@ -2,7 +2,7 @@ use bs_core::{HistoryEntry, ModuleId, UiLanguage};
 use slint::ComponentHandle;
 
 use crate::{
-    EditorMode, I18n, MainWindow, UiPage, UpdateState,
+    EditorMode, I18n, MainWindow, UiPage,
     commands::Event,
     controller::AppSnapshot,
     feedback, labels,
@@ -154,36 +154,7 @@ pub(crate) fn on_event(ui: &MainWindow, state: &mut UiState, event: Event) {
                 }
             }
         }
-        Event::UpdateChecked(outcome) => {
-            ui.set_update_checking(false);
-            let (status, version, url) = match outcome {
-                bs_providers::UpdateCheckOutcome::UpdateAvailable {
-                    latest_version,
-                    release_url,
-                    ..
-                } => {
-                    let label = if english {
-                        format!("Update available: {latest_version}")
-                    } else {
-                        format!("发现新版本 {latest_version}")
-                    };
-                    toast(ui, label, false);
-                    (UpdateState::Available, latest_version, release_url)
-                }
-                bs_providers::UpdateCheckOutcome::UpToDate { .. } => {
-                    (UpdateState::Current, String::new(), String::new())
-                }
-                bs_providers::UpdateCheckOutcome::NoReleasePublished => {
-                    (UpdateState::NoRelease, String::new(), String::new())
-                }
-                bs_providers::UpdateCheckOutcome::Unavailable => {
-                    (UpdateState::Unavailable, String::new(), String::new())
-                }
-            };
-            ui.set_update_state(status);
-            ui.set_update_version(version.into());
-            ui.set_update_url(url.into());
-        }
+        Event::Update(event) => crate::update_ui::paint(ui, event),
         Event::Error(error) => {
             let message = feedback::error(&error, english);
             if ui.get_pool_open() {

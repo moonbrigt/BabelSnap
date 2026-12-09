@@ -4,7 +4,7 @@
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](https://github.com/moonbrigt/BabelSnap/releases)
 [![Latest Release](https://img.shields.io/github/v/release/moonbrigt/BabelSnap)](https://github.com/moonbrigt/BabelSnap/releases/latest)
 
-BabelSnap 是一个纯原生 **Rust + Slint** Windows 桌面翻译与截图工作台（零 WebView、零内置 HTTP 服务器），主打轻快常驻（~30–45 MB）、毫秒级唤出与隐私友好的本地/云端混合翻译体验。
+BabelSnap 是一款基于 **Rust + Slint** 开发的 Windows 桌面翻译与截图工具，支持截图翻译与标注、划词翻译、文本与文档翻译以及本地离线 OCR。
 
 ---
 
@@ -12,10 +12,12 @@ BabelSnap 是一个纯原生 **Rust + Slint** Windows 桌面翻译与截图工�
 
 从 [**GitHub Releases**](https://github.com/moonbrigt/BabelSnap/releases/latest) 下载 Windows x64 版本。
 
-- **推荐安装版** `BabelSnap-Setup-v0.1.1-x64.exe`，双击安装。支持中文和英文，可选择安装目录，无需管理员权限。
-- **便携版** `BabelSnap-v0.1.1-windows-x64.zip`，解压后双击 **`BabelSnap.exe`**。
+- **推荐安装版** `BabelSnap-Setup-<版本>-x64.exe`，双击安装。支持中文和英文，可选择安装目录，无需管理员权限。
+- **便携版** `BabelSnap-<版本>-windows-x64.zip`，解压后双击 **`BabelSnap.exe`**。
 
 两种版本均附带 `onnxruntime.dll` 及其 Microsoft Visual C++ x64 运行库。内置免费免密引擎开箱即用。如需高精度离线 OCR，可在 **「模型池 → OCR 服务」** 中下载 RapidOCR 模型。
+
+从 v0.1.2 起，左下角会提示发现的新版本，也可以点击「检查更新」。选择「立即更新」后，BabelSnap 会下载与当前安装方式匹配的包、校验文件并重启。可以在「通用设置」关闭自动检查。
 
 ---
 
@@ -92,4 +94,4 @@ cargo run --release -p bs-app -- --isolated --data-root .tmp/dev-data
     <img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" alt="Made with Slint" width="160" />
   </a>
 
-- 便携发行包内附带的 `onnxruntime.dll` 来自 [Microsoft ONNX Runtime](https://github.com/microsoft/onnxruntime)（MIT License）。
+- Windows 发行包内附带的 `onnxruntime.dll` 来自 [Microsoft ONNX Runtime](https://github.com/microsoft/onnxruntime)（MIT License）。

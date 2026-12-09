@@ -84,6 +84,26 @@ fn pixels(
 }
 
 #[test]
+fn portable_rollback_displays_a_localized_warning() {
+    TestClock::install();
+    let ui = MainWindow::new().unwrap();
+    let mut state = crate::ui_bridge::UiState::default();
+    for (english, expected) in [
+        (false, "便携版更新失败。"),
+        (true, "The portable update failed."),
+    ] {
+        ui.global::<crate::I18n>().set_english(english);
+        crate::ui_events::on_event(
+            &ui,
+            &mut state,
+            crate::commands::Event::Error(crate::controller::AppError::Message("update-rollback")),
+        );
+        assert!(ui.get_toast().starts_with(expected));
+        assert!(ui.get_toast_warning());
+    }
+}
+
+#[test]
 fn toast_preserves_header_and_restarts_only_for_transient_notices() {
     let clock = TestClock::install();
     let ui = MainWindow::new().unwrap();

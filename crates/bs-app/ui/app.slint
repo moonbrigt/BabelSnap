@@ -1,6 +1,7 @@
 import { UiPage, LabCardItem, LabCardPair, GeneralState, ActiveBindingInfo, ModelRowItem, ModelGroup, EditorMode, EditorState, EditValues, PoolKind, PresetGroup, PresetItem, ProviderChoice, HistoryRowItem, HistoryDetail } from "types.slint";
 import { I18n, Metrics, Palette, Card, ChoiceButton, ActionButton, Divider, Hint, ToastBanner } from "theme.slint";
-import { UpdateState } from "types.slint";
+import { UpdateState, UpdatePhase } from "types.slint";
+import { UpdateDialog, UpdateBadge } from "views/update.slint";
 import { PageIcon } from "page_icon.slint";
 import { LabsView } from "views/labs.slint";
 import { DeveloperView } from "views/developer.slint";
@@ -16,7 +17,7 @@ import { ModelPoolView } from "views/model_pool.slint";
 
 export { I18n, UiPage, LabCardItem, LabCardPair, GeneralState, ActiveBindingInfo, ModelRowItem, ModelGroup, EditorMode, EditorState, EditValues, PoolKind, PresetGroup, PresetItem, ProviderChoice, HistoryRowItem, HistoryDetail }
 export { IoFiles, DiagnosticRow }
-export { UpdateState }
+export { UpdateState, UpdatePhase }
 export { CaptureOverlay } from "views/capture_overlay.slint";
 export { PinWindow } from "views/pin_window.slint";
 export { OcrResultWindow, OcrRow } from "views/ocr_window.slint";
@@ -68,13 +69,28 @@ export component MainWindow inherits Window {
     in property <string> runtime-model;
     in property <bool> update-checking;
     in property <UpdateState> update-state;
+    in property <bool> update-available;
+    in property <string> update-available-version;
+    in property <bool> update-open;
+    in property <bool> update-close-on-cancel;
     in property <string> update-version;
+    in property <string> update-notes;
+    in property <bool> update-setup;
+    in property <UpdatePhase> update-phase;
+    in property <float> update-progress;
+    in property <string> update-transfer;
+    in property <string> update-error;
     private property <string> update-status: root.update-checking ? I18n.t("正在检查更新…", "Checking for updates…")
         : root.update-state == UpdateState.current ? I18n.t("已是最新版本", "Up to date")
-        : root.update-state == UpdateState.available ? I18n.t("发现新版本 ", "Update available: ") + root.update-version
         : root.update-state == UpdateState.no-release ? I18n.t("暂未发布正式版本", "No release published yet")
         : root.update-state == UpdateState.unavailable ? I18n.t("暂无法连接更新服务", "Update service unavailable") : "";
-    in property <string> update-url;
+    changed update-open => {
+        if root.update-open {
+            update-dialog.show();
+        } else {
+            update-dialog.close();
+        }
+    }
     in property <string> toast;
     in property <bool> toast-warning;
     in property <ToastSource> toast-source;
@@ -130,7 +146,13 @@ export component MainWindow inherits Window {
     callback recover();
     callback unload();
     callback check-update();
-    callback open-update();
+    callback show-update();
+    callback dismiss-update();
+    callback ignore-update();
+    callback download-update();
+    callback cancel-update();
+    callback open-update-page();
+    callback auto-check-updates(bool);
     callback dismiss-toast();
     toast-expiry := Timer {
         interval: 2600ms;
@@ -307,6 +329,10 @@ export component MainWindow inherits Window {
                         padding-left: 4px;
                         padding-right: 2px;
                         spacing: 4px;
+                        if root.update-available: UpdateBadge {
+                            label: I18n.t("发现 ", "New ") + root.update-available-version;
+                            activated => { root.show-update(); }
+                        }
                         HorizontalLayout {
                             spacing: 6px;
                             Hint {
@@ -321,24 +347,15 @@ export component MainWindow inherits Window {
                                 compact: true;
                                 label: root.update-checking
                                     ? I18n.t("检查中…", "Checking…")
-                                    : root.update-url != ""
-                                        ? I18n.t("前往下载", "Download")
-                                        : I18n.t("检查更新", "Check updates");
+                                    : I18n.t("检查更新", "Check updates");
                                 enabled: root.ready && !root.update-checking;
-                                selected: root.update-state == UpdateState.available;
-                                activated => {
-                                    if root.update-url != "" {
-                                        root.open-update();
-                                    } else {
-                                        root.check-update();
-                                    }
-                                }
+                                activated => { root.check-update(); }
                             }
                         }
                         if root.update-status != "": Hint {
                             text: root.update-status;
                             font-size: 11px;
-                            color: root.update-state == UpdateState.available ? Palette.accent : Palette.muted;
+                            color: Palette.muted;
                         }
                     }
                 }
@@ -451,6 +468,7 @@ export component MainWindow inherits Window {
                             language(value) => { root.language(value); }
                             start-on-login(value) => { root.start-on-login(value); }
                             close-to-tray(value) => { root.close-to-tray(value); }
+                            auto-check-updates(value) => { root.auto-check-updates(value); }
                             retention(value) => { root.retention(value); }
                             save-directory(path) => { root.save-directory(path); }
                             open-directory => { root.open-directory(); }
@@ -526,5 +544,22 @@ export component MainWindow inherits Window {
                 }
             }
         }
+    }
+    update-dialog := UpdateDialog {
+        width: root.width;
+        height: root.height;
+        version: root.update-version;
+        current-version: root.app-version;
+        setup: root.update-setup;
+        notes: root.update-notes;
+        phase: root.update-phase;
+        progress: root.update-progress;
+        transfer: root.update-transfer;
+        error: root.update-error;
+        dismissed => { root.dismiss-update(); }
+        ignored => { root.ignore-update(); }
+        download => { root.download-update(); }
+        cancel => { root.cancel-update(); }
+        open-page => { root.open-update-page(); }
     }
 }

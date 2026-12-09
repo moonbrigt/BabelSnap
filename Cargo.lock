@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "bs-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arboard",
  "bs-capture",
@@ -479,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "bs-capture"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ab_glyph",
  "bs-core",
@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "bs-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "bs-docs"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ab_glyph",
  "base64 0.22.1",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "bs-ocr"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bs-core",
  "bs-platform",
@@ -549,7 +549,7 @@ dependencies = [
 
 [[package]]
 name = "bs-platform"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-io",
  "bs-core",
@@ -569,11 +569,12 @@ dependencies = [
  "x11rb",
  "zbus",
  "zeroize",
+ "zip",
 ]
 
 [[package]]
 name = "bs-providers"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -599,11 +600,12 @@ dependencies = [
  "tokio-util",
  "url",
  "zeroize",
+ "zip",
 ]
 
 [[package]]
 name = "bs-storage"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bs-core",
  "bs-platform",

@@ -9,6 +9,7 @@ pub mod ocr;
 pub mod registry;
 pub mod selection;
 pub mod settings;
+pub mod update;
 pub mod validation;
 pub mod version;
 

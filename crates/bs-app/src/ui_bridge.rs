@@ -2,7 +2,7 @@ use std::{
     cell::RefCell,
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
     thread::JoinHandle,
     time::Instant,
 };
@@ -19,6 +19,7 @@ use crate::{
     desktop::SharedTray,
     feedback,
     ui_events::{on_event, paint_binding, paint_labs},
+    update::UpdateEvent,
     view_model as vm,
 };
 
@@ -95,6 +96,7 @@ impl Connection {
         started: Instant,
         ready_at: Arc<OnceLock<u128>>,
         tray: SharedTray,
+        quitting: Arc<AtomicBool>,
     ) {
         let weak = window.as_weak();
         let state = Arc::new(Mutex::new(UiState {
@@ -109,7 +111,12 @@ impl Connection {
             let weak = weak.clone();
             let ready_at = receiving_clock.clone();
             let tray = receiving_tray.clone();
+            let quitting = quitting.clone();
             let _ = slint::invoke_from_event_loop(move || {
+                if matches!(event, Event::Update(UpdateEvent::Exit)) {
+                    crate::desktop::quit(&quitting);
+                    return;
+                }
                 if let Some(window) = weak.upgrade() {
                     apply_event(&window, &state, started, &ready_at, &tray, event);
                 }
@@ -127,6 +134,7 @@ impl Connection {
         }
         let bridge = Bridge::new(window, self.sender.clone(), state);
         bridge.bind(window);
+        bridge.bind_updates(window);
         bridge.bind_capture(window);
         bridge.bind_developer(window, Bridge::copy_text);
         bridge.bind_selection(window);
@@ -294,20 +302,6 @@ impl Bridge {
         }));
         window.on_open_directory(self.listen0(|b, ui| b.send(ui, Command::OpenResults)));
         window.on_unload(self.listen0(|b, ui| b.send(ui, Command::UnloadLocalRuntime)));
-        window.on_check_update(self.listen0(|b, ui| {
-            if !ui.get_update_checking() {
-                ui.set_update_checking(true);
-                ui.set_update_state(crate::UpdateState::Idle);
-                ui.set_update_url("".into());
-                b.send(ui, Command::CheckUpdate);
-            }
-        }));
-        window.on_open_update(self.listen0(|b, ui| {
-            let url = ui.get_update_url().to_string();
-            if !url.is_empty() {
-                b.send(ui, Command::OpenUpdateUrl(url));
-            }
-        }));
         window.on_dismiss_toast(self.listen0(|_, ui| clear_toast(ui)));
     }
 

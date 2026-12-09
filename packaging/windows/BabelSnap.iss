@@ -26,7 +26,7 @@ UninstallDisplayIcon={app}\BabelSnap.exe
 ; tray and foreground instances that hold the executable or the OCR runtime.
 CloseApplications=yes
 CloseApplicationsFilter=BabelSnap.exe,onnxruntime.dll
-RestartApplications=no
+RestartApplications=yes
 WizardStyle=modern
 SolidCompression=yes
 
@@ -55,3 +55,65 @@ Name: "{autodesktop}\BabelSnap"; Filename: "{app}\BabelSnap.exe"; Tasks: desktop
 
 [Run]
 Filename: "{app}\BabelSnap.exe"; Description: "{cm:LaunchProgram,BabelSnap}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\BabelSnap.exe"; Parameters: "{code:UpdateLaunchArguments}"; Flags: nowait skipifnotsilent runasoriginaluser; Check: IsInAppUpdate
+
+[Code]
+function OpenProcess(access: Cardinal; inheritHandle: Boolean; processId: Cardinal): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(handle: THandle; milliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function IsInAppUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:BABELSNAPPID|0}') <> '0';
+end;
+
+function UpdateLaunchArguments(Param: String): String;
+var
+  Root, TrailingSlashes: String;
+  I: Integer;
+begin
+  Result := '';
+  if not IsInAppUpdate then
+    Exit;
+  Root := ExpandConstant('{param:BABELSNAPDATAROOT|}');
+  if Pos('"', Root) > 0 then
+    Exit;
+  if ExpandConstant('{param:BABELSNAPISOLATED|0}') = '1' then
+    Result := '--isolated';
+  if Root <> '' then
+  begin
+    if Result <> '' then
+      Result := Result + ' ';
+    { Double trailing backslashes for the Windows app's argv parser. }
+    I := Length(Root);
+    TrailingSlashes := '';
+    while I > 0 do
+    begin
+      if Root[I] <> '\' then
+        Break;
+      TrailingSlashes := TrailingSlashes + '\';
+      I := I - 1;
+    end;
+    Result := Result + '--data-root "' + Root + TrailingSlashes + '"';
+  end;
+end;
+
+function InitializeSetup: Boolean;
+var
+  Pid: Integer;
+  AppHandle: THandle;
+begin
+  Result := True;
+  Pid := StrToIntDef(ExpandConstant('{param:BABELSNAPPID|0}'), 0);
+  if Pid <= 0 then
+    Exit;
+  AppHandle := OpenProcess($00100000, False, Pid);
+  if AppHandle <> 0 then
+  begin
+    Result := WaitForSingleObject(AppHandle, 20000) = 0;
+    CloseHandle(AppHandle);
+  end;
+end;

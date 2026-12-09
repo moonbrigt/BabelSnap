@@ -17,10 +17,14 @@ mod selection;
 mod translation_ui;
 mod ui_bridge;
 mod ui_events;
+mod update;
+mod update_ui;
 mod view_model;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, windows))]
+mod update_review;
 
 use std::{
     cell::Cell,
@@ -108,6 +112,10 @@ fn run_app(
     let connection = ui_bridge::Connection::start(paths.clone())?;
     let mut backend =
         BackendSelector::new().with_winit_window_attributes_hook(selection::window_attributes);
+    #[cfg(all(test, windows))]
+    if update_review::active(&paths.data_root) {
+        backend = update_review::test_backend(backend);
+    }
     if std::env::var_os("SLINT_BACKEND").is_none() {
         backend = backend.renderer_name("software".into());
     }
@@ -129,9 +137,17 @@ fn run_app(
 
     let ready_at = Arc::new(OnceLock::new());
     let tray = desktop::SharedTray::default();
-    connection.attach(&window, started, ready_at.clone(), tray.clone());
+    connection.attach(
+        &window,
+        started,
+        ready_at.clone(),
+        tray.clone(),
+        quitting.clone(),
+    );
     desktop::bind_close(&window, tray.clone(), quitting.clone());
     desktop::show(&window, false, &quitting)?;
+    #[cfg(all(test, windows))]
+    let _update_review = update_review::attach(&window, &paths.data_root);
     let startup_ms = started.elapsed().as_millis();
     let _ = primary_window.set(window.as_weak());
     let tray_setup =

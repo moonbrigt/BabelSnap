@@ -1,0 +1,216 @@
+import { ScrollView } from "std-widgets.slint";
+import { ActionButton, Hint, I18n, Metrics, Palette } from "../theme.slint";
+import { UpdatePhase } from "../types.slint";
+
+export component UpdateBadge inherits Rectangle {
+    in property <string> label;
+    callback activated();
+    height: 28px;
+    border-radius: Metrics.r-sm;
+    background: area.has-hover ? Palette.tint-border : Palette.tint;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.activated(); }
+    forward-focus: keys;
+    border-color: Palette.accent;
+    border-width: keys.has-focus ? 2px : 0px;
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        spacing: 7px;
+        cross-axis-alignment: center;
+        Rectangle { width: 6px; height: 6px; border-radius: 3px; background: Palette.accent; }
+        Text {
+            text: root.label;
+            font-size: Metrics.hint-type;
+            font-weight: 600;
+            color: Palette.accent-hover;
+            overflow: elide;
+        }
+    }
+    area := TouchArea { mouse-cursor: pointer; clicked => { root.activated(); } }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component UpdateDialog inherits PopupWindow {
+    in property <string> version;
+    in property <string> current-version;
+    in property <bool> setup;
+    in property <string> notes;
+    in property <UpdatePhase> phase;
+    in property <float> progress;
+    in property <string> transfer;
+    in property <string> error;
+    callback dismissed();
+    callback ignored();
+    callback download();
+    callback cancel();
+    callback open-page();
+    Timer {
+        interval: 1ms;
+        running: true;
+        triggered => { self.stop(); keys.focus(); }
+    }
+
+    close-policy: PopupClosePolicy.no-auto-close;
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #20293658;
+        TouchArea { clicked => { root.dismissed(); } }
+        Rectangle {
+            width: min(parent.width - 48px, 530px);
+            height: min(parent.height - 40px, 388px);
+            border-radius: Metrics.r-lg;
+            background: Palette.paper;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: #17213635;
+            accessible-role: groupbox;
+            accessible-label: I18n.t("发现新版本 ", "Update available ") + root.version;
+            TouchArea {}
+            keys := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        root.dismissed();
+                        return accept;
+                    }
+                    return reject;
+                }
+                VerticalLayout {
+                    padding: 22px;
+                    spacing: 12px;
+                    VerticalLayout {
+                        spacing: 5px;
+                        Text {
+                            text: I18n.t("发现新版本 ", "Update available ") + root.version;
+                            color: Palette.ink;
+                            font-size: 22px;
+                            font-weight: 650;
+                            overflow: elide;
+                        }
+                        Hint {
+                            text: I18n.t("当前版本 v", "Current version v") + root.current-version + "  ·  "
+                                + (root.setup ? I18n.t("标准安装版", "Standard installation") : I18n.t("便携版", "Portable"));
+                        }
+                    }
+                    if root.phase == UpdatePhase.ready: VerticalLayout {
+                        spacing: 7px;
+                        Text { text: I18n.t("发布说明", "Release notes"); color: Palette.ink; font-weight: 600; }
+                        Rectangle {
+                            background: Palette.canvas;
+                            border-color: Palette.line;
+                            border-width: 1px;
+                            border-radius: Metrics.r-sm;
+                            vertical-stretch: 1;
+                            ScrollView {
+                                x: 12px;
+                                y: 9px;
+                                width: parent.width - 20px;
+                                height: parent.height - 18px;
+                                content-width: self.visible-width;
+                                content-height: notes-text.preferred-height;
+                                notes-text := Text {
+                                    width: parent.width - 8px;
+                                    text: root.notes == "" ? I18n.t("此版本未提供发布说明。", "No release notes were published.") : root.notes;
+                                    color: Palette.tool-ink;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                    if root.phase != UpdatePhase.ready: VerticalLayout {
+                        vertical-stretch: 1;
+                        alignment: center;
+                        spacing: 12px;
+                        if root.phase == UpdatePhase.error: Text {
+                            text: root.error;
+                            color: Palette.danger;
+                            wrap: word-wrap;
+                        }
+                        if root.phase == UpdatePhase.verifying: Hint {
+                            text: I18n.t("正在校验文件完整性 (SHA-256)…", "Verifying file integrity (SHA-256)…");
+                        }
+                        if root.phase == UpdatePhase.applying: Hint {
+                            text: I18n.t("校验通过，正在安装并重启 BabelSnap…", "Verified. Installing and restarting BabelSnap…");
+                        }
+                        if root.phase == UpdatePhase.downloading || root.phase == UpdatePhase.cancelling: VerticalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                height: 8px;
+                                border-radius: 4px;
+                                background: Palette.hover;
+                                accessible-role: progress-indicator;
+                                accessible-label: root.transfer;
+                                Rectangle {
+                                    x: 0px;
+                                    width: parent.width * root.progress;
+                                    height: parent.height;
+                                    border-radius: 4px;
+                                    background: Palette.accent;
+                                    animate width { duration: 130ms; easing: ease-out; }
+                                }
+                            }
+                            Hint {
+                                text: root.phase == UpdatePhase.cancelling
+                                    ? I18n.t("正在取消下载…", "Cancelling download…")
+                                    : I18n.t("正在下载…", "Downloading…") + " " + root.transfer;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        if root.phase == UpdatePhase.ready: ActionButton {
+                            outlined: false;
+                            muted-label: true;
+                            label: I18n.t("忽略此版本", "Ignore this version");
+                            activated => { root.ignored(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.phase == UpdatePhase.ready: ActionButton {
+                            large: true;
+                            label: I18n.t("稍后再说", "Later");
+                            activated => { root.dismissed(); }
+                        }
+                        if root.phase == UpdatePhase.ready: ActionButton {
+                            large: true;
+                            primary: true;
+                            label: I18n.t("立即更新", "Update now");
+                            activated => { root.download(); }
+                        }
+                        if root.phase == UpdatePhase.downloading || root.phase == UpdatePhase.cancelling || root.phase == UpdatePhase.verifying: ActionButton {
+                            large: true;
+                            enabled: root.phase != UpdatePhase.cancelling;
+                            label: I18n.t("取消下载", "Cancel download");
+                            activated => { root.cancel(); }
+                        }
+                        if root.phase == UpdatePhase.error: ActionButton {
+                            large: true;
+                            label: I18n.t("关闭", "Close");
+                            activated => { root.dismissed(); }
+                        }
+                        if root.phase == UpdatePhase.error: ActionButton {
+                            large: true;
+                            label: I18n.t("浏览器打开下载页", "Open download page in browser");
+                            activated => { root.open-page(); }
+                        }
+                        if root.phase == UpdatePhase.error: ActionButton {
+                            large: true;
+                            primary: true;
+                            label: I18n.t("重试", "Retry");
+                            activated => { root.download(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

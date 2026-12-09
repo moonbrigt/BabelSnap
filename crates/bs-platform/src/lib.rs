@@ -315,3 +315,5 @@ mod tests {
         assert!(current_process_rss_bytes().is_some_and(|bytes| bytes > 0));
     }
 }
+#[cfg(windows)]
+pub mod update;

@@ -96,6 +96,10 @@ pub(crate) fn notice(code: &str, english: bool) -> &'static str {
             "剪贴板不可用。可选中文字后手动复制。",
             "Clipboard unavailable. Select the text to copy it manually.",
         ),
+        "update-rollback" => (
+            "便携版更新失败。请关闭占用安装文件的程序后重试，或手动下载安装包。",
+            "The portable update failed. Close programs using the installation files and try again, or download the update manually.",
+        ),
         "runtime-init" => (
             "无法启动工作台服务",
             "The workbench service could not start",

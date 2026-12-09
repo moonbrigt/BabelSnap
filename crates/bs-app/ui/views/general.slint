@@ -12,6 +12,7 @@ export component GeneralView inherits VerticalLayout {
     callback language(bool);
     callback start-on-login(bool);
     callback close-to-tray(bool);
+    callback auto-check-updates(bool);
     callback retention(int);
     callback save-directory(string);
     callback open-directory();
@@ -52,6 +53,16 @@ export component GeneralView inherits VerticalLayout {
                         label: I18n.t("关闭窗口时保留在托盘", "Keep running in the tray on close");
                         checked: root.settings.close-to-tray;
                         toggled(value) => { root.close-to-tray(value); }
+                    }
+                }
+                Divider {}
+                SettingRow {
+                    label: I18n.t("自动检查更新", "Check for updates automatically");
+                    details: I18n.t("启动后静默检查新版本并在左下角提示", "Check silently after launch and show new versions in the sidebar.");
+                    ToggleSwitch {
+                        label: I18n.t("自动检查更新", "Check for updates automatically");
+                        checked: root.settings.auto-check-updates;
+                        toggled(value) => { root.auto-check-updates(value); }
                     }
                 }
             }

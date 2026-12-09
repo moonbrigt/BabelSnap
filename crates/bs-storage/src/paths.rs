@@ -12,6 +12,7 @@ pub struct AppDataPaths {
     pub settings_dir: PathBuf,
     pub history_db: PathBuf,
     pub is_isolated: bool,
+    has_custom_root: bool,
 }
 
 impl AppDataPaths {
@@ -38,7 +39,14 @@ impl AppDataPaths {
             data_root,
             settings_dir,
             is_isolated: opts.isolated,
+            has_custom_root: opts.data_root.is_some(),
         })
+    }
+    pub fn restart_options(&self) -> StartupOptions {
+        StartupOptions {
+            isolated: self.is_isolated,
+            data_root: self.has_custom_root.then(|| self.data_root.clone()),
+        }
     }
 }
 
@@ -80,6 +88,7 @@ mod tests {
         assert_eq!(paths.results_dir, root.join("results"));
         assert_eq!(paths.history_db, root.join("history.db"));
         assert!(!paths.is_isolated);
+        assert_eq!(paths.restart_options(), StartupOptions::default());
     }
 
     #[test]
@@ -97,6 +106,13 @@ mod tests {
         assert_eq!(paths.settings_dir, expected.join("settings"));
         assert_eq!(paths.history_db, expected.join("history.db"));
         assert!(paths.is_isolated);
+        assert_eq!(
+            paths.restart_options(),
+            StartupOptions {
+                isolated: true,
+                data_root: Some(expected)
+            }
+        );
     }
 
     #[test]

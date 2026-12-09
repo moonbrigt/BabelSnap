@@ -97,6 +97,7 @@ pub(crate) fn general(settings: &GeneralSettings) -> GeneralState {
     GeneralState {
         start_on_login: settings.start_on_login,
         close_to_tray: settings.close_to_tray,
+        auto_check_updates: settings.auto_check_updates,
         hide_on_capture: settings.hide_main_window_on_capture,
         results_directory: settings.results_directory.to_string_lossy().as_ref().into(),
         retention: RETENTION

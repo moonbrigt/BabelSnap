@@ -86,6 +86,7 @@ pub enum GeneralChange {
     Language(UiLanguage),
     StartOnLogin(bool),
     CloseToTray(bool),
+    AutoCheckUpdates(bool),
     ResultsDirectory(PathBuf),
     Retention(HistoryRetention),
 }
@@ -290,6 +291,7 @@ impl AppService {
                 }
             }
             GeneralChange::CloseToTray(value) => general.close_to_tray = value,
+            GeneralChange::AutoCheckUpdates(value) => general.auto_check_updates = value,
             GeneralChange::ResultsDirectory(value) => {
                 if !value.is_absolute() {
                     return Err(CoreError::InvalidResultsDirectory.into());

@@ -45,6 +45,8 @@ pub struct GeneralSettings {
     pub history_retention: HistoryRetention,
     pub local_model_idle_unload_secs: u64,
     pub rapidocr_idle_unload_secs: u64,
+    pub auto_check_updates: bool,
+    pub ignored_update_version: Option<String>,
 }
 
 impl Default for GeneralSettings {
@@ -64,6 +66,8 @@ impl GeneralSettings {
             history_retention: HistoryRetention::Hours24,
             local_model_idle_unload_secs: 60,
             rapidocr_idle_unload_secs: 120,
+            auto_check_updates: true,
+            ignored_update_version: None,
         }
     }
 

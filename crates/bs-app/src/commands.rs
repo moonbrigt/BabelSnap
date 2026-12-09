@@ -6,8 +6,7 @@ use bs_core::{
 };
 use bs_ocr::RapidOcrStatus;
 use bs_providers::{
-    LocalRuntimeStatus, ModelDownloadError, ModelTestResult, RemoteModelsResult,
-    TranslationRequest, UpdateCheckOutcome,
+    LocalRuntimeStatus, ModelDownloadError, ModelTestResult, RemoteModelsResult, TranslationRequest,
 };
 use bs_storage::AppDataPaths;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -18,6 +17,7 @@ use crate::{
     io_work::{IoCommand, IoEvent, IoUpdate, IoWork},
     jobs::LatestJob,
     models::ModelDraft,
+    update::{Action as UpdateAction, UpdateEvent, Updates},
 };
 
 use crate::selection::{Coordinator, Display, MODULE as SELECTION, Operation, Status};
@@ -52,8 +52,7 @@ pub enum Command {
     SaveText(TranslationOutcome),
     OpenResults,
     OpenPath(PathBuf),
-    CheckUpdate,
-    OpenUpdateUrl(String),
+    Update(UpdateAction),
 }
 
 pub enum BindingChange {
@@ -84,7 +83,7 @@ pub enum Event {
     Exported(PathBuf),
     Notice(&'static str),
     LocalRuntimeUnloaded(AppResult<()>),
-    UpdateChecked(UpdateCheckOutcome),
+    Update(UpdateEvent),
     Error(AppError),
 }
 
@@ -94,7 +93,6 @@ enum Completion {
     Models(u64, i32, AppResult<RemoteModelsResult>),
     DownloadDone(AppResult<PathBuf>),
     Unloaded(AppResult<()>),
-    UpdateChecked(UpdateCheckOutcome),
 }
 
 pub struct AppController<F> {
@@ -112,7 +110,7 @@ pub struct AppController<F> {
     history: Option<(i32, HistoryQuery)>,
     last_runtime: Option<LocalRuntimeStatus>,
     last_model_files: Option<ModelFiles>,
-    checking_update: bool,
+    updates: Updates,
 }
 
 impl<F: Fn(Event) + Send + 'static> AppController<F> {
@@ -151,6 +149,7 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
         let (completed, mut completions) = mpsc::unbounded_channel();
         let (io_completed, mut io_updates) = mpsc::unbounded_channel();
         let (selection_tx, mut selection_rx) = mpsc::unbounded_channel();
+        let (update_tx, mut update_rx) = mpsc::unbounded_channel();
         let mut controller = Self {
             selection: Coordinator::new(selection_tx, listen),
             service,
@@ -166,7 +165,7 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             history: None,
             last_runtime: None,
             last_model_files: None,
-            checking_update: false,
+            updates: Updates::new(update_tx),
         };
         if let Err(error) = controller
             .service
@@ -182,10 +181,16 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             (controller.publish)(Event::Error(error));
         }
         controller.refresh();
+        if listen {
+            controller
+                .updates
+                .recover(&controller.service, &controller.publish);
+        }
         controller.sync_selection();
         let mut progress = controller.service.downloads.subscribe();
         let mut rapid = controller.service.rapid_ocr.subscribe();
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        let mut update_schedule = Updates::schedule();
         loop {
             tokio::select! {
                 biased;
@@ -206,6 +211,12 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                 }
                 Some(completion) = completions.recv() => controller.complete(completion),
                 Some(completion) = io_updates.recv() => controller.complete_io(completion),
+                Some(message) = update_rx.recv() => {
+                    controller.updates.complete(message, &controller.service, &controller.publish);
+                }
+                _ = update_schedule.tick() => {
+                    controller.updates.check(false, &controller.service, &controller.publish);
+                }
                 Ok(progress) = progress.recv() => {
                     if controller.downloading.as_ref() == Some(&progress.model_id)
                         && progress.state == ModelInstallState::Downloading
@@ -226,6 +237,7 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                 }
             }
         }
+        controller.updates.shutdown().await;
         controller.selection.shutdown().await;
         controller.translation.cancel();
         controller.io.shutdown().await;
@@ -280,12 +292,16 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             }
             Command::General(change) => {
                 let retention = matches!(change, GeneralChange::Retention(_));
+                let update_preference = matches!(change, GeneralChange::AutoCheckUpdates(_));
                 let result = service.update_general(change).await;
                 self.refresh();
                 if retention {
                     self.refresh_history();
                 }
                 result?;
+                if update_preference {
+                    self.updates.badge(&self.service, &self.publish);
+                }
             }
             Command::Bind(module, change) => {
                 let mut binding = service.binding(module)?;
@@ -408,24 +424,7 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             }
             Command::OpenResults => service.open_results_directory()?,
             Command::OpenPath(path) => AppService::open_path_in_os(&path)?,
-            Command::CheckUpdate => {
-                if !self.checking_update {
-                    self.checking_update = true;
-                    let service = self.service.clone();
-                    let completed = self.completed.clone();
-                    tokio::spawn(async move {
-                        let outcome = match service.network() {
-                            Ok(net) => {
-                                bs_providers::check_latest_release(&net.http, bs_core::APP_VERSION)
-                                    .await
-                            }
-                            Err(_) => UpdateCheckOutcome::Unavailable,
-                        };
-                        let _ = completed.send(Completion::UpdateChecked(outcome));
-                    });
-                }
-            }
-            Command::OpenUpdateUrl(url) => AppService::open_external_url(&url)?,
+            Command::Update(action) => self.updates.action(action, service, &self.publish)?,
         }
         Ok(())
     }
@@ -513,10 +512,6 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             Completion::Unloaded(result) => {
                 self.publish_runtime();
                 Event::LocalRuntimeUnloaded(result)
-            }
-            Completion::UpdateChecked(outcome) => {
-                self.checking_update = false;
-                Event::UpdateChecked(outcome)
             }
             _ => return,
         };
