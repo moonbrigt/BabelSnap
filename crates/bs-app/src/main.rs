@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod capture;
 mod commands;
 mod controller;
@@ -14,6 +16,7 @@ mod model_view;
 mod models;
 mod pool_ui;
 mod selection;
+mod shortcuts;
 mod translation_ui;
 mod ui_bridge;
 mod ui_events;
@@ -28,7 +31,8 @@ mod update_review;
 
 use std::{
     cell::Cell,
-    io,
+    fmt, io,
+    io::Write,
     process::ExitCode,
     rc::Rc,
     sync::{Arc, OnceLock, atomic::AtomicBool},
@@ -51,16 +55,29 @@ fn main() -> ExitCode {
     bs_platform::enable_per_monitor_dpi_awareness();
     match parse_cli_args(std::env::args_os().skip(1)) {
         Ok(CliOptions::Help) => {
-            println!(
-                "{APP_NAME} {APP_VERSION}\n\
+            attach_cli_console(false);
+            let result = write_cli(
+                io::stdout().lock(),
+                format_args!(
+                    "{APP_NAME} {APP_VERSION}\n\
                  Usage: bs-app [--isolated] [--data-root <path>] [--smoke-exit-ms <ms> | --smoke-tray-exit-ms <ms>]\n\
                  --isolated                 Require an explicit data directory\n\
                  --data-root <path>         Override the data directory\n\
                  --smoke-exit-ms <ms>       Report startup and RSS, then exit after the delay\n\
                  --smoke-tray-exit-ms <ms>  Report foreground and tray RSS, then exit\n\
-                 -h, --help                Show this help"
+                 -h, --help                Show this help\n\
+                 -V, --version             Show the version"
+                ),
             );
-            ExitCode::SUCCESS
+            result.map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS)
+        }
+        Ok(CliOptions::Version) => {
+            attach_cli_console(false);
+            write_cli(
+                io::stdout().lock(),
+                format_args!("{APP_NAME} {APP_VERSION}"),
+            )
+            .map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS)
         }
         Ok(CliOptions::Run {
             startup,
@@ -70,7 +87,7 @@ fn main() -> ExitCode {
             Ok(paths) => match run_app(paths, smoke_exit_ms, smoke_tray_exit_ms, started) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
-                    eprintln!("{APP_NAME}: {error}");
+                    let _ = write_cli(io::stderr().lock(), format_args!("{APP_NAME}: {error}"));
                     ExitCode::FAILURE
                 }
             },
@@ -81,8 +98,44 @@ fn main() -> ExitCode {
 }
 
 fn argument_error(error: &str) -> ExitCode {
-    eprintln!("{APP_NAME}: {error}\nTry --help for usage.");
-    ExitCode::from(2)
+    attach_cli_console(true);
+    write_cli(
+        io::stderr().lock(),
+        format_args!("{APP_NAME}: {error}\nTry --help for usage."),
+    )
+    .map_or(ExitCode::FAILURE, |()| ExitCode::from(2))
+}
+
+fn write_cli(mut output: impl Write, args: fmt::Arguments<'_>) -> io::Result<()> {
+    match writeln!(output, "{args}").and_then(|()| output.flush()) {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
+fn attach_cli_console(_stderr: bool) {
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        use windows_sys::Win32::{
+            Foundation::GetHandleInformation,
+            System::Console::{
+                ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE,
+                STD_OUTPUT_HANDLE,
+            },
+        };
+        let stream = if _stderr {
+            STD_ERROR_HANDLE
+        } else {
+            STD_OUTPUT_HANDLE
+        };
+        // A redirected pipe or file already works without attaching to a console.
+        unsafe {
+            let mut flags = 0;
+            if GetHandleInformation(GetStdHandle(stream), &mut flags) == 0 {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
 }
 
 fn run_app(
@@ -170,11 +223,10 @@ fn run_app(
             let smoke = smoke.clone();
             Timer::single_shot(Duration::from_millis(delay), move || {
                 if let (Some(ready_ms), Some(rss_mb)) = (ready_at.get(), rss_megabytes()) {
-                    println!(
+                    smoke.set(write_cli(io::stdout().lock(), format_args!(
                         "BABELSNAP_SMOKE platform={} startup_ms={startup_ms} rss_mb={rss_mb} ready_ms={ready_ms}",
                         platform_label()
-                    );
-                    smoke.set(Ok(()));
+                    )).map_err(|_| "could not write workbench smoke output"));
                 }
                 desktop::quit(&quitting);
             });
@@ -253,11 +305,10 @@ fn tray_smoke(
         let smoke = smoke.clone();
         Timer::single_shot(Duration::from_millis(delay), move || {
             if let Some(bg_rss_mb) = rss_megabytes() {
-                println!(
+                smoke.set(write_cli(io::stdout().lock(), format_args!(
                     "BABELSNAP_TRAY_SMOKE platform={} startup_ms={startup_ms} fg_rss_mb={fg_rss_mb} bg_rss_mb={bg_rss_mb}",
                     platform_label()
-                );
-                smoke.set(Ok(()));
+                )).map_err(|_| "could not write tray smoke output"));
             } else {
                 smoke.set(Err("tray smoke could not measure background RSS"));
             }

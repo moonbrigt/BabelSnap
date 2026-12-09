@@ -2,6 +2,8 @@ use SelectionInput::*;
 use SelectionTriggerMode::*;
 use bs_core::{selection::*, *};
 
+const DOWN: SelectionInput = Down { held: false };
+
 fn event(
     machine: &mut SelectionTriggerStateMachine,
     settings: &SelectionSettings,
@@ -10,6 +12,19 @@ fn event(
     t: u64,
     process: &str,
 ) -> Option<SelectionAction> {
+    decision(machine, settings, input, x, t, process)
+        .ok()
+        .flatten()
+}
+
+fn decision(
+    machine: &mut SelectionTriggerStateMachine,
+    settings: &SelectionSettings,
+    input: SelectionInput,
+    x: i32,
+    t: u64,
+    process: &str,
+) -> Result<Option<SelectionAction>, GestureMiss> {
     machine.handle(
         settings,
         &ForegroundAppInfo {
@@ -36,7 +51,7 @@ fn selection_modes_and_click_boundaries() {
         };
         let mut m = SelectionTriggerStateMachine::default();
         let mut click = |x, end, t| {
-            event(&mut m, &s, Down, x, t, "Editor");
+            event(&mut m, &s, DOWN, x, t, "Editor");
             event(&mut m, &s, Up { held: true }, end, t, "editor").map(|a| a.kind)
         };
         assert_eq!(click(0, 7, 0), None);
@@ -51,7 +66,7 @@ fn selection_modes_and_click_boundaries() {
         mode: SelectThenHotkey,
         ..Default::default()
     };
-    event(&mut m, &s, Down, 0, 0, "editor");
+    event(&mut m, &s, DOWN, 0, 0, "editor");
     assert!(event(&mut m, &s, Up { held: true }, 10, 1, "editor").is_none());
     assert_eq!(
         event(&mut m, &s, Hotkey, 22, 3, "editor")
@@ -62,22 +77,113 @@ fn selection_modes_and_click_boundaries() {
     );
 }
 #[test]
-fn modifier_release_grace_before_and_after_mouseup() {
+fn fast_hold_modifier_drag_keeps_modifier_pressed_at_mouse_down() {
     let s = SelectionSettings::default();
-    for after in [false, true] {
-        for delay in [0, 120, 121, 250, 251] {
-            let mut m = SelectionTriggerStateMachine::default();
-            event(&mut m, &s, Down, 0, 0, "editor");
-            let up = Up { held: false };
-            let release = Released(HoldModifier::Ctrl);
-            let (a, b) = if after { (up, release) } else { (release, up) };
-            assert!(event(&mut m, &s, a, 8, 10, "editor").is_none());
+    for duration in [60, 80, 100] {
+        let mut m = SelectionTriggerStateMachine::default();
+        event(&mut m, &s, Down { held: true }, 0, 0, "editor");
+        event(
+            &mut m,
+            &s,
+            modifier(HoldModifier::Ctrl, false),
+            7,
+            duration - 5,
+            "editor",
+        );
+        let action = event(&mut m, &s, Up { held: false }, 8, duration, "editor").unwrap();
+        assert_eq!(action.position, IntPoint::new(8, 0));
+    }
+}
+
+fn modifier(key: HoldModifier, pressed: bool) -> SelectionInput {
+    Modifier { key, pressed }
+}
+
+#[test]
+fn modifier_pressed_and_released_inside_drag_remains_part_of_that_drag() {
+    for key in [HoldModifier::Ctrl, HoldModifier::Alt, HoldModifier::Shift] {
+        let s = SelectionSettings {
+            hold_modifier: key,
+            ..Default::default()
+        };
+        let mut m = SelectionTriggerStateMachine::default();
+        event(&mut m, &s, DOWN, 0, 0, "editor");
+        event(&mut m, &s, modifier(key, true), 2, 10, "editor");
+        event(&mut m, &s, modifier(key, false), 3, 20, "editor");
+        assert!(event(&mut m, &s, Up { held: false }, 8, 500, "editor").is_some());
+    }
+}
+
+#[test]
+fn release_without_a_press_sample_is_limited_to_grace_inside_the_drag() {
+    let s = SelectionSettings::default();
+    for delay in [0, 120, 250, 251] {
+        let mut m = SelectionTriggerStateMachine::default();
+        event(&mut m, &s, DOWN, 0, 0, "editor");
+        event(
+            &mut m,
+            &s,
+            modifier(HoldModifier::Ctrl, false),
+            7,
+            10,
+            "editor",
+        );
+        assert_eq!(
+            event(&mut m, &s, Up { held: false }, 8, 10 + delay, "editor").is_some(),
+            delay <= 250
+        );
+    }
+}
+
+#[test]
+fn ordinary_clicks_drags_and_double_clicks_ignore_unrelated_modifier_releases() {
+    let s = SelectionSettings::default();
+    let mut m = SelectionTriggerStateMachine::default();
+    for (time, end, expected) in [
+        (0, 0, GestureMiss::ShortDrag),
+        (90, 0, GestureMiss::Modifier),
+        (180, 8, GestureMiss::Modifier),
+    ] {
+        assert_eq!(decision(&mut m, &s, DOWN, 0, time, "editor"), Ok(None));
+        assert_eq!(
+            decision(&mut m, &s, Up { held: false }, end, time + 60, "editor"),
+            Err(expected)
+        );
+        for (offset, pressed) in [(65, true), (70, false)] {
             assert_eq!(
-                event(&mut m, &s, b, 8, 10 + delay, "editor").is_some(),
-                delay <= 250
+                decision(
+                    &mut m,
+                    &s,
+                    modifier(HoldModifier::Ctrl, pressed),
+                    end,
+                    time + offset,
+                    "editor"
+                ),
+                Ok(None)
             );
         }
     }
+}
+
+#[test]
+fn gesture_miss_distinguishes_missing_start_short_drag_and_modifier() {
+    let s = SelectionSettings::default();
+    let mut m = SelectionTriggerStateMachine::default();
+    let up = Up { held: false };
+    assert_eq!(
+        decision(&mut m, &s, up, 8, 0, "editor"),
+        Err(GestureMiss::MissingStart)
+    );
+    event(&mut m, &s, Down { held: true }, 0, 1, "editor");
+    assert_eq!(
+        decision(&mut m, &s, up, 7, 64, "editor"),
+        Err(GestureMiss::ShortDrag)
+    );
+    event(&mut m, &s, DOWN, 0, 65, "editor");
+    assert_eq!(
+        decision(&mut m, &s, up, 8, 128, "editor"),
+        Err(GestureMiss::Modifier)
+    );
 }
 #[test]
 fn double_copy_requires_recent_same_process_and_resets_when_blocked() {
@@ -121,13 +227,40 @@ fn modifier_must_match_and_click_requires_same_process() {
         ..Default::default()
     };
     let mut m = SelectionTriggerStateMachine::default();
-    event(&mut m, &s, Down, 0, 0, "editor");
-    event(&mut m, &s, Released(HoldModifier::Ctrl), 1, 5, "editor");
+    event(&mut m, &s, DOWN, 0, 0, "editor");
+    event(
+        &mut m,
+        &s,
+        modifier(HoldModifier::Ctrl, false),
+        1,
+        5,
+        "editor",
+    );
     assert!(event(&mut m, &s, Up { held: false }, 8, 6, "editor").is_none());
-    assert!(event(&mut m, &s, Released(HoldModifier::Alt), 8, 7, "editor").is_none());
-    assert!(event(&mut m, &s, Released(HoldModifier::Shift), 8, 7, "other").is_none());
+    assert!(
+        event(
+            &mut m,
+            &s,
+            modifier(HoldModifier::Alt, false),
+            8,
+            7,
+            "editor"
+        )
+        .is_none()
+    );
+    assert!(
+        event(
+            &mut m,
+            &s,
+            modifier(HoldModifier::Shift, false),
+            8,
+            7,
+            "other"
+        )
+        .is_none()
+    );
     for (p, t) in [("first", 10), ("second", 11)] {
-        event(&mut m, &s, Down, 0, t, p);
+        event(&mut m, &s, DOWN, 0, t, p);
         assert!(event(&mut m, &s, Up { held: true }, 0, t, p).is_none());
     }
 }
@@ -148,7 +281,7 @@ fn double_copy_does_not_pair_two_instances_of_the_same_executable() {
         assert_eq!(
             machine
                 .handle(&settings, &app, Copy, IntPoint::default(), time)
-                .is_some(),
+                .is_ok_and(|action| action.is_some()),
             expected
         );
     }

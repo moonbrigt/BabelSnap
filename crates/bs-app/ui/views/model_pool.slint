@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { EditorMode, EditorState, EditValues, ModelGroup, ModelRowItem, PoolKind, PresetGroup, PresetItem, ProviderChoice } from "../types.slint";
-import { I18n, Palette, Metrics, TabStrip, SegmentedTab, Card, DownloadProgress, Badge, ChoiceButton, ActionButton, Divider, PageHeader, SectionTitle, Hint } from "../theme.slint";
+import { I18n, Palette, Metrics, TabStrip, SegmentedTab, Card, DownloadProgress, Badge, ChoiceButton, ActionButton, Divider, PageHeader, SectionTitle, Hint, SettingCard, SettingRow } from "../theme.slint";
 import { ModelEditor, DiscoveryEditor, ModelFileEditor } from "model_editor.slint";
 
 component ModelRow inherits Rectangle {
@@ -35,8 +35,7 @@ component ModelRow inherits Rectangle {
             warning: root.item.status == I18n.t("待配置", "Needs setup");
         }
         HorizontalLayout {
-            min-width: (I18n.english ? 212px : 154px) + (root.binding ? (I18n.english ? 112px : 70px) : 0px);
-            alignment: end; spacing: 4px;
+            alignment: end; spacing: 4px; cross-axis-alignment: center;
             if root.item.removable: ChoiceButton {
                 label: root.removable-confirm ? I18n.t("确认移除", "Confirm removal") : I18n.t("移除", "Remove");
                 danger: true;
@@ -58,16 +57,13 @@ component ModelRow inherits Rectangle {
                 enabled: root.testing || (!root.waiting && root.item.ready);
                 activated => { if root.testing { root.cancel-test(); } else { root.test(root.item.id); } }
             }
-            if root.binding && root.item.current && !root.item.needs-confirmation: Badge {
-                min-width: I18n.english ? 108px : 66px;
-                label: I18n.t("使用中", "In use");
-                ready: true; check: true;
+            if root.item.current && !root.item.needs-confirmation: Badge {
+                label: root.binding ? I18n.t("使用中", "In use") : I18n.t("全局默认", "Global default");
+                accent: true;
             }
-            if root.binding && (!root.item.current || root.item.needs-confirmation): ActionButton {
-                min-width: I18n.english ? 108px : 66px;
-                label: root.item.current
-                    ? I18n.t("确认选择", "Confirm choice")
-                    : I18n.t("选择", "Select");
+            if !root.item.current || root.item.needs-confirmation: ActionButton {
+                label: !root.binding ? I18n.t("设为全局默认", "Set as default")
+                    : root.item.current ? I18n.t("确认选择", "Confirm choice") : I18n.t("选择", "Select");
                 enabled: root.item.selectable && !root.waiting;
                 activated => { root.select(root.item.id); }
             }
@@ -78,6 +74,12 @@ component ModelRow inherits Rectangle {
 export component ModelPoolView inherits VerticalLayout {
     in property <PoolKind> kind;
     in property <bool> binding;
+    in property <bool> show-translation;
+    in property <bool> show-ocr;
+    in property <bool> follows-default;
+    in property <string> default-translation;
+    in property <string> default-ocr;
+    private property <string> current-default: self.kind == PoolKind.translation ? self.default-translation : self.default-ocr;
     in property <string> module-title;
     in property <[ModelGroup]> groups;
     in property <EditorMode> mode;
@@ -95,6 +97,7 @@ export component ModelPoolView inherits VerticalLayout {
     in property <string> downloading;
     in property <int> download-percent;
     private property <string> confirm-id;
+    private property <string> confirm-modules;
 
     callback change-kind(PoolKind);
     callback close();
@@ -140,7 +143,7 @@ export component ModelPoolView inherits VerticalLayout {
     }
     if root.mode == EditorMode.list: HorizontalLayout {
         spacing: 5px;
-        TabStrip {
+        if root.show-translation && root.show-ocr: TabStrip {
             SegmentedTab {
                 label: I18n.t("翻译模型", "Translation");
                 selected: root.kind == PoolKind.translation;
@@ -162,8 +165,9 @@ export component ModelPoolView inherits VerticalLayout {
     }
     if root.mode == EditorMode.list && root.confirm-id != "": HorizontalLayout {
         Hint {
-            text: I18n.t("再次点击该模型的移除按钮确认。已绑定的模块将恢复默认模型。",
-                "Click Confirm removal on the model. Bound modules will return to their defaults.");
+            text: root.confirm-modules == ""
+                ? I18n.t("再次点击该模型的移除按钮确认。", "Click Confirm removal on the model.")
+                : I18n.t("移除后以下模块将受影响：", "Removing this model affects these modules: ") + root.confirm-modules;
             color: Palette.warning;
             horizontal-stretch: 1;
             vertical-alignment: center;
@@ -199,6 +203,38 @@ export component ModelPoolView inherits VerticalLayout {
             if root.mode == EditorMode.list: VerticalLayout {
                 alignment: start;
                 spacing: 16px;
+                if !root.binding: SettingCard {
+                    title: I18n.t("全局默认", "Global defaults");
+                    SettingRow {
+                        label: I18n.t("全局默认翻译模型", "Default translation model");
+                        Badge { label: root.default-translation; accent: true; }
+                    }
+                    Divider {}
+                    SettingRow {
+                        label: I18n.t("全局默认 OCR 服务", "Default OCR service");
+                        Badge { label: root.default-ocr; accent: true; }
+                    }
+                    Hint {
+                        text: I18n.t("未单独指定模型的模块会自动跟随这里的全局默认；也可在各模块页单独覆盖。",
+                            "Modules follow these defaults unless you choose a specific model in their settings.");
+                    }
+                }
+                if root.binding: Card {
+                    HorizontalLayout {
+                        padding: Metrics.card-inset; spacing: 12px; cross-axis-alignment: center;
+                        SectionTitle {
+                            text: I18n.t("跟随全局默认（当前：", "Follow global default (current: ")
+                                + root.current-default + I18n.t("）", ")");
+                            horizontal-stretch: 1; wrap: word-wrap;
+                        }
+                        if root.follows-default: Badge { label: I18n.t("使用中", "In use"); accent: true; }
+                        if !root.follows-default: ActionButton {
+                            label: I18n.t("选择", "Select");
+                            enabled: root.testing == "";
+                            activated => { root.choose(""); }
+                        }
+                    }
+                }
                 for group in root.groups: VerticalLayout {
                     spacing: 7px;
                     SectionTitle { text: group.title; color: Palette.muted; font-size: Metrics.body-type; }
@@ -225,6 +261,7 @@ export component ModelPoolView inherits VerticalLayout {
                                             root.remove(id);
                                         } else {
                                             root.confirm-id = id;
+                                            root.confirm-modules = row.removal-modules;
                                         }
                                     }
                                     files(id) => { root.confirm-id = ""; root.files(id); }

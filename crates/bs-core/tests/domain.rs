@@ -180,14 +180,6 @@ fn credential_requirements_follow_provider_and_model_source() {
 #[test]
 fn model_bindings_validate_and_removed_custom_models_revert_to_defaults() {
     let pool = ModelPoolState::default();
-    assert_eq!(pool.bindings().len(), 3);
-    for binding in pool.bindings().values() {
-        assert_eq!(binding.translation_model_id, "volcengine-free");
-        assert_eq!(
-            binding.ocr_model_id.is_none(),
-            binding.module_id == ModuleId::SelectionTranslate
-        );
-    }
     assert_eq!(
         pool.remove_custom_asset("rapidocr-default"),
         Err(CoreError::BuiltInModel)
@@ -196,7 +188,7 @@ fn model_bindings_validate_and_removed_custom_models_revert_to_defaults() {
     custom.id = "ollama-local".into();
     custom.is_built_in = false;
     let mut binding = ModuleBinding::default_for(ModuleId::Capture).unwrap();
-    binding.translation_model_id = custom.id.clone();
+    binding.translation_model_id = Some(custom.id.clone());
     binding.target_language = "en".into();
     assert_eq!(
         pool.bind_module(binding.clone()),
@@ -210,7 +202,7 @@ fn model_bindings_validate_and_removed_custom_models_revert_to_defaults() {
     let restored = updated.remove_custom_asset("ollama-local").unwrap();
     assert_eq!(
         restored.bindings()[&ModuleId::Capture].translation_model_id,
-        "volcengine-free"
+        None
     );
     assert_eq!(
         restored.bindings()[&ModuleId::Capture].target_language,
@@ -253,12 +245,12 @@ fn general_settings_and_labs_use_platform_independent_defaults() {
             .iter()
             .map(|feature| feature.sort_order)
             .collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5]
+        [1, 2, 3, 4, 5, 6]
     );
     for feature in LabsCatalog::all() {
         assert_eq!(
             labs.is_enabled(feature.id),
-            feature.id != ModuleId::Developer
+            !matches!(feature.id, ModuleId::Developer | ModuleId::SilentOcr)
         );
         assert!(!labs.with_toggle(feature.id, false).is_enabled(feature.id));
     }

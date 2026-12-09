@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 license = "MIT"
 
@@ -44,6 +44,10 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 opt-level = "s"
+
+# Optimize the local OCR pixel and CTC loops for throughput.
+[profile.release.package.bs-ocr]
+opt-level = 3
 
 # Keep the screenshot overlay's software raster loops optimized for throughput.
 [profile.release.package.tiny-skia]

@@ -16,6 +16,7 @@ pub(crate) fn shortcut(text: &str) -> Result<String, PlatformError> {
             Some('\u{f702}') => "Left".into(),
             Some('\u{f703}') => "Right".into(),
             Some('\u{7f}') => "Delete".into(),
+            Some('\u{8}') => "Backspace".into(),
             Some('\u{f727}') => "Insert".into(),
             Some('\u{f729}') => "Home".into(),
             Some('\u{f72b}') => "End".into(),

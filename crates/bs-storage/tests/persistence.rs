@@ -55,10 +55,83 @@ fn developer_defaults_off_without_recovering_legacy_labs() {
 }
 
 #[test]
+fn screenshot_shortcuts_migrate_legacy_settings_and_keep_explicitly_cleared_values() {
+    for version in ["0.1.0", "0.1.1", "0.1.2"] {
+        let (_dir, paths) = sandbox();
+        let store = JsonSettingsStore::open(&paths).unwrap();
+        let mut general = serde_json::to_value(store.general().unwrap()).unwrap();
+        let object = general.as_object_mut().unwrap();
+        object.remove("silent_ocr_hotkey");
+        object.remove("silent_ocr_engine_id");
+        if version == "0.1.2" {
+            object.insert("auto_check_updates".into(), false.into());
+        } else {
+            object.remove("auto_check_updates");
+            object.remove("ignored_update_version");
+        }
+        fs::write(
+            paths.settings_dir.join("general.json"),
+            serde_json::to_vec(&general).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            paths.settings_dir.join("capture.json"),
+            br#"{"hotkey":"Alt+A","hide_main_window_on_capture":false}"#,
+        )
+        .unwrap();
+        fs::write(
+            paths.settings_dir.join("labs.json"),
+            br#"{"enabled_by_feature":{"capture":false,"selection-translate":true}}"#,
+        )
+        .unwrap();
+        let reopened = JsonSettingsStore::open(&paths).unwrap();
+        assert!(
+            !reopened.labs().unwrap().is_enabled(ModuleId::SilentOcr),
+            "{version}"
+        );
+        assert!(
+            !reopened.labs().unwrap().is_enabled(ModuleId::Capture),
+            "{version}"
+        );
+        assert_eq!(reopened.capture().unwrap().hotkey, "Alt+A", "{version}");
+        assert_eq!(
+            reopened.capture().unwrap().quick_pin_hotkey,
+            None,
+            "{version}"
+        );
+        let mut general = reopened.general().unwrap();
+        assert_eq!(general.auto_check_updates, version != "0.1.2");
+        assert_eq!(
+            general.silent_ocr_hotkey.as_deref(),
+            Some("Ctrl+Alt+O"),
+            "{version}"
+        );
+        assert_eq!(general.silent_ocr_engine_id, None, "{version}");
+        general.silent_ocr_hotkey = None;
+        reopened.save_general(&general).unwrap();
+        assert_eq!(
+            JsonSettingsStore::open(&paths)
+                .unwrap()
+                .general()
+                .unwrap()
+                .silent_ocr_hotkey,
+            None
+        );
+        assert!(
+            !fs::read_dir(&paths.settings_dir)
+                .unwrap()
+                .flatten()
+                .any(|entry| { entry.file_name().to_string_lossy().contains(".corrupt.") })
+        );
+    }
+}
+
+#[test]
 fn capture_and_selection_validate_roundtrip_and_archive_corrupt_files() {
     let (_dir, paths) = sandbox();
     let store = JsonSettingsStore::open(&paths).unwrap();
     let capture = CaptureSettings {
+        quick_pin_hotkey: None,
         hotkey: "  Shift+F1 ".into(),
         hide_main_window_on_capture: false,
     };
@@ -199,7 +272,7 @@ fn settings_atomically_save_reload_and_merge_the_catalog() {
         .update_pool(|pool| pool.upsert_asset(built_in)?.upsert_asset(custom.clone()))
         .unwrap();
     let mut binding = ModuleBinding::default_for(ModuleId::IoTranslate).unwrap();
-    binding.translation_model_id = custom.id.clone();
+    binding.translation_model_id = Some(custom.id.clone());
     binding.ocr_model_id = Some("rapidocr-multilang".into());
     settings.bind_module(binding.clone(), false).unwrap();
     let path = paths.settings_dir.join("model-pool.json");
@@ -235,6 +308,187 @@ fn settings_atomically_save_reload_and_merge_the_catalog() {
 }
 
 #[test]
+fn legacy_pool_bindings_remain_explicit_and_silent_ocr_migrates_once() {
+    for version in ["0.1.0", "0.1.1", "0.1.2"] {
+        let (_dir, paths) = sandbox();
+        let store = JsonSettingsStore::open(&paths).unwrap();
+        let mut general = store.general().unwrap();
+        general.silent_ocr_engine_id = Some("rapidocr-default".into());
+        if version == "0.1.2" {
+            store.save_general(&general).unwrap();
+        }
+        let path = paths.settings_dir.join("model-pool.json");
+        let legacy = br#"{
+            "assets": [],
+            "bindings": {
+                "capture": {"module_id":"capture", "translation_model_id":"bing-free",
+                            "ocr_model_id":"rapidocr-multilang", "source_language":"auto", "target_language":"en"},
+                "io-translate": {"module_id":"io-translate", "translation_model_id":"volcengine-free",
+                                 "ocr_model_id":"baidu-ocr", "source_language":"en", "target_language":"ja"},
+                "selection-translate": {"module_id":"selection-translate", "translation_model_id":"bing-free",
+                                        "ocr_model_id":null, "source_language":"auto", "target_language":"zh-Hans"}
+            }
+        }"#;
+        atomic_write(&path, legacy).unwrap();
+        let store = JsonSettingsStore::open(&paths).unwrap();
+        let pool = store.pool().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), legacy, "{version}");
+        assert_eq!(
+            pool.defaults().binding(ModelKind::Translation),
+            "volcengine-free"
+        );
+        assert_eq!(
+            pool.defaults().binding(ModelKind::Ocr),
+            ModelDefaults::default().binding(ModelKind::Ocr)
+        );
+        assert!(pool.unconfirmed_translation_modules().is_empty());
+        assert_eq!(
+            pool.resolve_module_ocr(ModuleId::SilentOcr)
+                .unwrap()
+                .follows_default,
+            version != "0.1.2"
+        );
+        if version == "0.1.2" {
+            assert_eq!(
+                pool.resolve_module_ocr(ModuleId::SilentOcr)
+                    .unwrap()
+                    .asset
+                    .id,
+                "rapidocr-default"
+            );
+        }
+        store
+            .update_pool(|pool| {
+                pool.with_default(ModelKind::Translation, "deepl")?
+                    .with_default(ModelKind::Ocr, "baidu-ocr")
+            })
+            .unwrap();
+        store
+            .bind_module(
+                ModuleBinding::default_for(ModuleId::SilentOcr).unwrap(),
+                false,
+            )
+            .unwrap();
+        let pool = JsonSettingsStore::open(&paths).unwrap().pool().unwrap();
+        for (module, translation, target) in [
+            (ModuleId::Capture, "bing-free", "en"),
+            (ModuleId::IoTranslate, "volcengine-free", "ja"),
+            (ModuleId::SelectionTranslate, "bing-free", "zh-Hans"),
+        ] {
+            let resolved = pool.resolve_module_translation(module).unwrap();
+            assert_eq!(resolved.asset.id, translation);
+            assert!(!resolved.follows_default);
+            assert_eq!(pool.bindings()[&module].target_language, target);
+        }
+        assert_eq!(
+            pool.resolve_module_ocr(ModuleId::Capture).unwrap().asset.id,
+            "rapidocr-multilang"
+        );
+        assert!(
+            !pool
+                .resolve_module_ocr(ModuleId::IoTranslate)
+                .unwrap()
+                .follows_default
+        );
+        let silent = pool.resolve_module_ocr(ModuleId::SilentOcr).unwrap();
+        assert!(silent.follows_default);
+        assert_eq!(silent.asset.id, "baidu-ocr");
+    }
+}
+
+#[test]
+fn missing_model_binding_fields_lock_only_the_affected_routes() {
+    use serde_json::{Value, json};
+
+    for (key, module, kind) in [
+        ("capture", ModuleId::Capture, ModelKind::Translation),
+        ("io-translate", ModuleId::IoTranslate, ModelKind::Ocr),
+        ("silent-ocr", ModuleId::SilentOcr, ModelKind::Ocr),
+    ] {
+        let (_dir, paths) = sandbox();
+        let path = paths.settings_dir.join("model-pool.json");
+        let initial = JsonSettingsStore::open(&paths).unwrap();
+        initial
+            .update_pool(|pool| pool.with_default(ModelKind::Ocr, "baidu-ocr"))
+            .unwrap();
+        let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let field = match kind {
+            ModelKind::Translation => "translation_model_id",
+            ModelKind::Ocr => "ocr_model_id",
+        };
+        assert_eq!(saved["bindings"][key].get(field), Some(&Value::Null));
+
+        let resolve = |pool: &ModelPoolState| {
+            let result = match kind {
+                ModelKind::Translation => pool.resolve_module_translation(module),
+                ModelKind::Ocr => pool.resolve_module_ocr(module),
+            };
+            result.map(|binding| (binding.asset.id.clone(), binding.follows_default))
+        };
+        let default = if kind == ModelKind::Translation {
+            "volcengine-free"
+        } else {
+            "baidu-ocr"
+        };
+        assert_eq!(
+            resolve(&JsonSettingsStore::open(&paths).unwrap().pool().unwrap()),
+            Some((default.into(), true))
+        );
+
+        let explicit = if kind == ModelKind::Translation {
+            "bing-free"
+        } else {
+            "rapidocr-default"
+        };
+        saved["bindings"][key][field] = json!(explicit);
+        atomic_write(&path, &serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(
+            resolve(&JsonSettingsStore::open(&paths).unwrap().pool().unwrap()),
+            Some((explicit.into(), false))
+        );
+
+        saved["bindings"][key]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        let damaged = serde_json::to_vec(&saved).unwrap();
+        atomic_write(&path, &damaged).unwrap();
+        if module == ModuleId::SilentOcr {
+            // Resume the repair after a crash between moving the corrupt file and saving.
+            backup_corrupt_file(&path).unwrap().unwrap();
+        }
+        for _ in 0..2 {
+            let store = JsonSettingsStore::open(&paths).unwrap();
+            let pool = store.pool().unwrap();
+            assert_eq!(resolve(&pool), None);
+            let guard = match kind {
+                ModelKind::Translation => pool.unconfirmed_translation_modules(),
+                ModelKind::Ocr => pool.unconfirmed_ocr_modules(),
+            };
+            assert_eq!(guard.iter().copied().collect::<Vec<_>>(), [module]);
+            assert_eq!(
+                pool.resolve_module_translation(ModuleId::SelectionTranslate)
+                    .unwrap()
+                    .asset
+                    .id,
+                "volcengine-free"
+            );
+        }
+        let archived = fs::read_dir(&paths.settings_dir)
+            .unwrap()
+            .find_map(|entry| {
+                let entry = entry.unwrap();
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("model-pool.json.corrupt.")
+                    .then(|| fs::read(entry.path()).unwrap())
+            });
+        assert_eq!(archived, Some(damaged));
+    }
+}
+
+#[test]
 fn corrupt_pool_recovery_requires_module_confirmation_across_restart() {
     let (_dir, paths) = sandbox();
     let path = paths.settings_dir.join("model-pool.json");
@@ -259,9 +513,19 @@ fn corrupt_pool_recovery_requires_module_confirmation_across_restart() {
     drop(settings);
 
     let settings = JsonSettingsStore::open(&paths).unwrap();
+    settings
+        .update_pool(|pool| {
+            pool.with_default(ModelKind::Translation, "bing-free")?
+                .with_default(ModelKind::Ocr, "baidu-ocr")
+        })
+        .unwrap();
+    let settings = JsonSettingsStore::open(&paths).unwrap();
     for module in ModuleBinding::MODULES {
         assert!(matches!(settings.pool_for_translation(module),
             Err(StorageError::TranslationModelUnconfirmed(actual)) if actual == module));
+        let pool = settings.pool().unwrap();
+        assert!(pool.resolve_module_translation(module).is_none());
+        assert!(pool.resolve_module_ocr(module).is_none());
     }
     let module = ModuleId::Capture;
     let binding = ModuleBinding::default_for(module).unwrap();
@@ -270,6 +534,19 @@ fn corrupt_pool_recovery_requires_module_confirmation_across_restart() {
     settings.bind_module(binding, true).unwrap();
     let settings = JsonSettingsStore::open(&paths).unwrap();
     assert!(settings.pool_for_translation(module).is_ok());
+    let resolved = settings.pool().unwrap();
+    assert_eq!(
+        resolved
+            .resolve_module_translation(module)
+            .unwrap()
+            .asset
+            .id,
+        "bing-free"
+    );
+    assert_eq!(
+        resolved.resolve_module_ocr(module).unwrap().asset.id,
+        "baidu-ocr"
+    );
     assert!(
         settings
             .pool_for_translation(ModuleId::IoTranslate)

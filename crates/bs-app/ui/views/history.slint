@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { HistoryDetail, HistoryRowItem } from "../types.slint";
-import { I18n, Palette, Metrics, Card, ChoiceButton, ActionButton, PageHeader, TabStrip, SegmentedTab, SettingInput, SettingPicker, Divider, WorkbenchText, SectionTitle, Badge, Hint, CopyButton } from "../theme.slint";
+import { I18n, Palette, Metrics, Card, ChoiceButton, ActionButton, PageHeader, SettingInput, SettingPicker, Divider, WorkbenchText, SectionTitle, Badge, Hint, CopyButton } from "../theme.slint";
 
 component ReadingWell inherits Rectangle {
     in property <string> title;
@@ -92,14 +92,17 @@ export component HistoryView inherits VerticalLayout {
             field-label: self.placeholder-text;
             edited(text) => { root.query(text, root.filter-index); }
         }
-        TabStrip {
-            for item[index] in [
-                I18n.t("全部", "All"), I18n.t("截图", "Capture"), I18n.t("文字", "Text"),
-                I18n.t("图片", "Image"), I18n.t("文档", "Document"), I18n.t("划词", "Selection"),
-            ]: SegmentedTab {
-                label: item; selected: root.filter-index == index;
-                activated => { root.filter-index = index; root.query(root.search, index); }
-            }
+        SettingPicker {
+            width: 226px; field-label: I18n.t("翻译来源", "Translation source");
+            model: [
+                I18n.t("全部", "All"), I18n.t("截图", "Capture"),
+                I18n.t("窗口翻译 · 文字", "Window Translate · Text"),
+                I18n.t("窗口翻译 · 图片", "Window Translate · Image"),
+                I18n.t("窗口翻译 · 文档", "Window Translate · Document"),
+                I18n.t("划词", "Selection"),
+            ];
+            current-index: root.filter-index;
+            selected => { root.filter-index = self.current-index; root.query(root.search, self.current-index); }
         }
     }
     if root.rows.length == 0: Card {

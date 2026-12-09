@@ -50,6 +50,7 @@ export component SelectionPopup inherits Window {
     in property <int> model-index: -1;
     callback select-model(int);
     callback check-bounds();
+    callback pin-changed();
     Timer { interval: 1s; running: true; triggered => { root.check-bounds(); } }
     callback drag(); callback dismiss(); callback copy() -> bool; callback retry(); callback save(); callback target(int);
     // Restore the stored selection after ComboBox clamps its index on model changes.
@@ -61,9 +62,10 @@ export component SelectionPopup inherits Window {
             model-picker.current-value = root.translation-models[root.model-index];
         }
     }
-    public function reset-text-scroll() {
+    public function reset-session() {
         source-card.scroll-to-top();
         translated-card.scroll-to-top();
+        copy-button.reset-feedback();
     }
 
     Rectangle {
@@ -92,8 +94,8 @@ export component SelectionPopup inherits Window {
                         selected => { root.target(self.current-index); }
                     }
                     Rectangle { width: 12px; }
-                    IconChoiceButton { glyph: Glyph.pin; accessible-checkable: true; accessible-checked: root.pinned; label: I18n.t("钉住","Pin"); selected: root.pinned; activated => { root.pinned = !root.pinned; } }
-                    CopyButton { outlined: true; label: I18n.t("复制","Copy"); enabled: root.translated != ""; copy-requested => { return root.copy(); } }
+                    IconChoiceButton { glyph: Glyph.pin; accessible-checkable: true; accessible-checked: root.pinned; label: I18n.t("钉住","Pin"); selected: root.pinned; activated => { root.pinned = !root.pinned; root.pin-changed(); } }
+                    copy-button := CopyButton { outlined: true; label: I18n.t("复制","Copy"); enabled: root.translated != ""; copy-requested => { return root.copy(); } }
                     IconButton { glyph: Glyph.close; danger-hover: true; label: I18n.t("关闭","Close"); activated => { root.dismiss(); } }
                 }
             }

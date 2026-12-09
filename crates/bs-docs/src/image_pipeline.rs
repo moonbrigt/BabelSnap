@@ -1,7 +1,7 @@
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use bs_core::{CoreError, ModuleId, OcrLine};
-use bs_ocr::OcrPoolRouter;
+use bs_ocr::{CapturedFrame, OcrPoolRouter};
 use bs_providers::{ProviderError, TranslationRequest, TranslationResult, TranslationRouter};
 use bs_storage::JsonSettingsStore;
 use futures_util::{StreamExt, stream::FuturesOrdered};
@@ -29,6 +29,11 @@ pub struct ImageTranslationResult {
     pub model_name: String,
     pub ocr_name: String,
     pub latency_ms: u64,
+}
+
+enum ImageSource {
+    Encoded(Vec<u8>),
+    Frame(Arc<CapturedFrame>),
 }
 
 pub struct ImageTranslationService<'a> {
@@ -65,8 +70,32 @@ impl<'a> ImageTranslationService<'a> {
         target: &str,
         stop: &CancellationToken,
     ) -> Result<ImageTranslationResult, DocsError> {
-        self.run(bytes, (source, target), (module, None), true, stop)
-            .await
+        self.run(
+            ImageSource::Encoded(bytes),
+            (source, target),
+            (module, None),
+            true,
+            stop,
+        )
+        .await
+    }
+
+    pub async fn translate_frame(
+        &self,
+        module: ModuleId,
+        frame: Arc<CapturedFrame>,
+        source: &str,
+        target: &str,
+        stop: &CancellationToken,
+    ) -> Result<ImageTranslationResult, DocsError> {
+        self.run(
+            ImageSource::Frame(frame),
+            (source, target),
+            (module, None),
+            true,
+            stop,
+        )
+        .await
     }
 
     pub(crate) async fn translate_pdf_image(
@@ -76,7 +105,7 @@ impl<'a> ImageTranslationService<'a> {
         stop: &CancellationToken,
     ) -> Result<ImageTranslationResult, DocsError> {
         self.run(
-            bytes,
+            ImageSource::Encoded(bytes),
             (&request.source_language, &request.target_language),
             (ModuleId::IoTranslate, request.model_id.as_deref()),
             false,
@@ -87,7 +116,7 @@ impl<'a> ImageTranslationService<'a> {
 
     async fn run(
         &self,
-        bytes: Vec<u8>,
+        input: ImageSource,
         (source, target): (&str, &str),
         (module, model_id): (ModuleId, Option<&str>),
         preview: bool,
@@ -99,17 +128,32 @@ impl<'a> ImageTranslationService<'a> {
         let model_id = match model_id {
             Some(id) => id.to_owned(),
             None => pool
-                .bindings()
-                .get(&module)
+                .resolve_module_translation(module)
                 .ok_or(CoreError::InvalidBinding)?
-                .translation_model_id
+                .asset
+                .id
                 .clone(),
         };
-        let (bytes, image) =
-            tokio::task::spawn_blocking(move || decode(&bytes).map(|image| (bytes, image)))
+        let (image, ocr) = match input {
+            ImageSource::Encoded(bytes) => {
+                let (bytes, image) =
+                    tokio::task::spawn_blocking(move || decode(&bytes).map(|image| (bytes, image)))
+                        .await??;
+                let ocr = cancellable(stop, self.ocr.recognize(module, &bytes)).await?;
+                (image, ocr)
+            }
+            ImageSource::Frame(frame) => {
+                let ocr =
+                    cancellable(stop, self.ocr.recognize_frame(module, frame.clone())).await?;
+                let image = tokio::task::spawn_blocking(move || {
+                    let frame = Arc::unwrap_or_clone(frame);
+                    image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
+                        .ok_or(CoreError::InvalidImageSize)
+                })
                 .await??;
-        let ocr = cancellable(stop, self.ocr.recognize(module, &bytes)).await?;
-        drop(bytes);
+                (image, ocr)
+            }
+        };
         let lines: Vec<_> = ocr
             .lines
             .into_iter()

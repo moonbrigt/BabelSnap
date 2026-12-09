@@ -263,6 +263,13 @@ impl Canvas {
         {
             self.composited_pixels = 0;
         }
+        let marked_areas = partial.then(|| {
+            local
+                .items()
+                .iter()
+                .map(|item| self.painter.annotation_damage(item))
+                .collect::<Vec<_>>()
+        });
         let clip = backdrop.clip(r);
         for &area in &self.damage {
             backdrop.restore(
@@ -275,7 +282,11 @@ impl Canvas {
             };
             if let Some(frame) = translated {
                 copy_marked(&mut self.frame, repaint, r, &frame.rgba);
-            } else if !doc.items().is_empty() {
+            } else if !doc.items().is_empty()
+                && marked_areas
+                    .as_ref()
+                    .is_none_or(|areas| areas.iter().any(|area| area.intersect(repaint).is_some()))
+            {
                 let requested = IntRect::new(
                     repaint.x + s.offset_x,
                     repaint.y + s.offset,
@@ -363,15 +374,47 @@ fn annotation_damage(
     if previous.items.is_empty() && current.items.is_empty() {
         return;
     }
-    if previous.selection != current.selection {
+    let old = previous.selection;
+    let new = current.selection;
+    if (old.width, old.height) != (new.width, new.height) {
         // Cropping can change the sampling grid of every mosaic.
-        add(previous.selection);
-        add(current.selection);
+        add(old);
+        add(new);
+        return;
+    }
+    if old != new {
+        // Moving the selection changes the mosaic grid origin. Invalidate every
+        // annotation's old and new footprint, including its own mosaic cells.
+        // The dim mask and decorations already contribute their own damage.
+        let mut regions = Vec::new();
+        for painted in [previous, current] {
+            let selection = painted.selection;
+            let bounds = IntRect::new(0, 0, selection.width, selection.height);
+            for item in painted.items.values() {
+                if let Some(area) = painter.annotation_damage(item).intersect(selection) {
+                    if !matches!(item.kind, bs_core::AnnotationKind::Mosaic { .. }) {
+                        merge_annotation_region(&mut regions, area);
+                        continue;
+                    }
+                    let mut local = item.clone();
+                    local.translate(-selection.x, -selection.y);
+                    let area = CaptureRenderer::mosaic_damage(
+                        translate_rect(area, -selection.x, -selection.y),
+                        bounds,
+                        &local,
+                    );
+                    merge_annotation_region(
+                        &mut regions,
+                        translate_rect(area, selection.x, selection.y),
+                    );
+                }
+            }
+        }
+        regions.into_iter().for_each(add);
         return;
     }
     let selection = current.selection;
     let bounds = IntRect::new(0, 0, selection.width, selection.height);
-    let shift = |r: IntRect, dx, dy| IntRect::new(r.x + dx, r.y + dy, r.width, r.height);
     let mosaics: Vec<_> = layers
         .iter()
         .filter(|item| matches!(item.kind, bs_core::AnnotationKind::Mosaic { .. }))
@@ -386,12 +429,32 @@ fn annotation_damage(
             if other.items.get(&item.id) != Some(item)
                 && let Some(area) = painter.annotation_damage(item).intersect(selection)
             {
-                let mut area = shift(area, -selection.x, -selection.y);
+                let mut area = translate_rect(area, -selection.x, -selection.y);
                 for mosaic in &mosaics {
                     area = CaptureRenderer::mosaic_damage(area, bounds, mosaic);
                 }
-                add(shift(area, selection.x, selection.y));
+                add(translate_rect(area, selection.x, selection.y));
             }
         }
     }
+}
+
+fn merge_annotation_region(regions: &mut Vec<IntRect>, mut area: IntRect) {
+    // Rasterize overlapping annotations together so a mosaic's local sample
+    // cannot clip an underlay curve and overwrite its antialiased pixels.
+    while let Some(i) = regions.iter().position(|r| r.intersect(area).is_some()) {
+        let other = regions.swap_remove(i);
+        area = IntRect::from_points(
+            IntPoint::new(area.x.min(other.x), area.y.min(other.y)),
+            IntPoint::new(
+                area.right().max(other.right()),
+                area.bottom().max(other.bottom()),
+            ),
+        );
+    }
+    regions.push(area);
+}
+
+fn translate_rect(r: IntRect, dx: i32, dy: i32) -> IntRect {
+    IntRect::new(r.x + dx, r.y + dy, r.width, r.height)
 }

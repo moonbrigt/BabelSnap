@@ -1,7 +1,8 @@
 import { ScrollView } from "std-widgets.slint";
 import { LabCardItem, LabCardPair, UiPage } from "../types.slint";
 import { PageIcon } from "../page_icon.slint";
-import { SettingInput, I18n, Palette, Card, Metrics, TabStrip, SegmentedTab, ToggleSwitch, PageHeader, SectionTitle, Hint } from "../theme.slint";
+import { SettingInput, I18n, Palette, Card, Metrics, TabStrip, SegmentedTab, ToggleSwitch, PageHeader, SectionTitle, Hint, Divider, SettingRow, ActionButton } from "../theme.slint";
+import { HotkeyRecorder } from "hotkey_recorder.slint";
 
 component FeatureCard inherits Card {
     in property <LabCardItem> item;
@@ -15,8 +16,11 @@ component FeatureCard inherits Card {
     hover := TouchArea {}
     preferred-width: 0px;
     min-width: 0px;
-    HorizontalLayout {
+    VerticalLayout {
         padding: Metrics.card-inset;
+        spacing: 8px;
+        alignment: start;
+        HorizontalLayout {
         spacing: 12px;
         VerticalLayout {
             alignment: start;
@@ -53,6 +57,39 @@ component FeatureCard inherits Card {
             }
             Hint { text: root.item.description; min-height: 30px; }
         }
+        }
+        @children
+    }
+}
+
+component SilentOcrFields inherits VerticalLayout {
+    in property <string> hotkey;
+    in property <bool> registered;
+    in property <string> warning;
+    in-out property <bool> recording;
+    in property <string> binding;
+    callback record(string);
+    callback change();
+    spacing: 4px;
+    Divider {}
+    SettingRow {
+        label: I18n.t("全局快捷键", "Global shortcut");
+        HotkeyRecorder {
+            shortcut: root.hotkey;
+            active-dot: root.registered;
+            can-clear: true;
+            recording <=> root.recording;
+            recorded(key) => { root.record(key); }
+        }
+    }
+    if root.warning != "": Hint { text: root.warning; }
+    SettingRow {
+        label: I18n.t("OCR 服务", "OCR service");
+        details: root.binding;
+        ActionButton {
+            label: I18n.t("更换 OCR", "Switch OCR");
+            activated => { root.change(); }
+        }
     }
 }
 
@@ -60,6 +97,13 @@ export component LabsView inherits VerticalLayout {
     in property <[LabCardPair]> cards;
     in-out property <string> search;
     in-out property <int> category;
+    in property <string> silent-hotkey;
+    in property <bool> silent-registered;
+    in property <string> silent-warning;
+    in-out property <bool> silent-recording;
+    in property <string> silent-binding;
+    callback record-silent(string);
+    callback change-engine();
     callback filter(string, int);
     callback toggle(UiPage, bool);
     spacing: Metrics.group-gap;
@@ -74,7 +118,6 @@ export component LabsView inherits VerticalLayout {
             edited(text) => { root.filter(text, root.category); }
         }
     }
-    Hint { text: I18n.t("启用所需功能，工作台侧栏会即时更新。", "Enable features to show them in the workspace sidebar."); }
     HorizontalLayout {
         alignment: start;
         TabStrip {
@@ -93,8 +136,20 @@ export component LabsView inherits VerticalLayout {
             if root.cards.length == 0: Hint { text: I18n.t("没有匹配的功能。", "No matching features."); }
             for pair in root.cards: HorizontalLayout {
                 spacing: 12px;
-                FeatureCard { item: pair.first; toggled(page, value) => { root.toggle(page, value); } }
-                if pair.has-second: FeatureCard { item: pair.second; toggled(page, value) => { root.toggle(page, value); } }
+                cross-axis-alignment: start;
+                for item in pair.has-second ? [pair.first, pair.second] : [pair.first]: FeatureCard {
+                    item: item;
+                    toggled(page, value) => { root.toggle(page, value); }
+                    if item.page == UiPage.silent-ocr && item.enabled: SilentOcrFields {
+                        hotkey: root.silent-hotkey;
+                        registered: root.silent-registered;
+                        warning: root.silent-warning;
+                        recording <=> root.silent-recording;
+                        binding: root.silent-binding;
+                        record(key) => { root.record-silent(key); }
+                        change => { root.change-engine(); }
+                    }
+                }
                 if !pair.has-second: Rectangle { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; }
             }
         }

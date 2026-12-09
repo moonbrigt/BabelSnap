@@ -1,6 +1,7 @@
 use crate::controller::{AppResult, AppService};
 use bs_core::{HistorySourceKind, ModuleId, NewHistoryEntry};
 use bs_docs::ImageTranslationResult;
+use bs_platform::CapturedFrame;
 use bs_providers::TranslationRequest;
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -13,8 +14,18 @@ pub struct RecognizedText {
 }
 
 pub enum CaptureWork {
-    Recognize(Vec<u8>, oneshot::Sender<AppResult<RecognizedText>>),
-    Translate(Vec<u8>, oneshot::Sender<AppResult<ImageTranslationResult>>),
+    Recognize(
+        Arc<CapturedFrame>,
+        oneshot::Sender<AppResult<RecognizedText>>,
+    ),
+    SilentOcr(
+        CapturedFrame,
+        oneshot::Sender<AppResult<bs_core::OcrResult>>,
+    ),
+    Translate(
+        Arc<CapturedFrame>,
+        oneshot::Sender<AppResult<ImageTranslationResult>>,
+    ),
     Text(ModuleId, String, oneshot::Sender<AppResult<String>>),
 }
 const MODULE: ModuleId = ModuleId::Capture;
@@ -22,9 +33,21 @@ impl CaptureWork {
     pub fn start(self, service: Arc<AppService>) {
         tokio::spawn(async move {
             match self {
-                Self::Recognize(bytes, mut reply) => {
+                Self::SilentOcr(frame, mut reply) => {
+                    let work = super::silent_ocr::recognize(&service, frame);
+                    tokio::select! {
+                        biased;
+                        _ = reply.closed() => {}
+                        result = work => { let _ = reply.send(result); }
+                    }
+                }
+                Self::Recognize(frame, mut reply) => {
                     let work = async {
-                        let ocr = service.network()?.ocr.recognize(MODULE, &bytes).await?;
+                        let ocr = service
+                            .network()?
+                            .ocr
+                            .recognize_frame(MODULE, frame)
+                            .await?;
                         Ok(RecognizedText {
                             text: ocr.full_text,
                             lines: ocr.lines,
@@ -38,11 +61,11 @@ impl CaptureWork {
                         result = work => { let _ = reply.send(result); }
                     }
                 }
-                Self::Translate(bytes, mut reply) => {
+                Self::Translate(frame, mut reply) => {
                     tokio::select! {
                         biased;
                         _ = reply.closed() => {},
-                        result = service.translate_capture(bytes) => { let _ = reply.send(result); }
+                        result = service.translate_capture(frame) => { let _ = reply.send(result); }
                     }
                 }
                 Self::Text(module, text, reply) => {
@@ -56,7 +79,7 @@ impl CaptureWork {
                                 text: text.clone(),
                                 source_language: b.source_language,
                                 target_language: b.target_language.clone(),
-                                model_id: Some(b.translation_model_id),
+                                model_id: None,
                                 module_id: Some(module),
                             })
                             .await?;

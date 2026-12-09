@@ -6,62 +6,80 @@ use std::{
 };
 
 use bs_core::{OcrLine, OcrPoint, OcrQuad};
+use bs_platform::CapturedFrame;
 use bs_providers::ProviderError;
 use image::{ImageReader, Limits, RgbImage, imageops::FilterType};
 use ort::{environment::Environment, session::Session, value::Tensor};
 
 use crate::{RapidOcrBackend, RapidOcrFiles, RapidOcrSession};
 
+mod batch;
+#[cfg(all(test, windows))]
+mod real_tests;
+use batch::LineModels;
+
 pub(crate) struct OnnxRapidOcr;
 
 impl RapidOcrBackend for OnnxRapidOcr {
     fn load(&self, files: &RapidOcrFiles) -> Result<Box<dyn RapidOcrSession>, ProviderError> {
-        let environment = runtime(files.detector.parent().ok_or_else(model_error)?)?;
-        let detector = open_model(&environment, &files.detector).map_err(|_| model_error())?;
-        let classifier = open_model(&environment, &files.classifier).map_err(|_| model_error())?;
-        let recognizer = open_model(&environment, &files.recognizer).map_err(|_| model_error())?;
-        let dictionary = fs::read_to_string(&files.dictionary).map_err(|_| model_error())?;
-        let mut vocabulary = Vec::from([String::new()]); // CTC blank
-        vocabulary.extend(
-            dictionary
-                .trim_start_matches('\u{feff}')
-                .lines()
-                .map(str::to_owned),
-        );
-        if vocabulary.len() < 2 {
+        Ok(Box::new(load_session(files, open_model)?))
+    }
+}
+
+fn load_session(
+    files: &RapidOcrFiles,
+    open_model: impl Fn(&Environment, &Path) -> ort::Result<Session>,
+) -> Result<OnnxSession, ProviderError> {
+    let environment = runtime(files.detector.parent().ok_or_else(model_error)?)?;
+    let detector = open_model(&environment, &files.detector).map_err(|_| model_error())?;
+    let classifier = open_model(&environment, &files.classifier).map_err(|_| model_error())?;
+    let recognizer = open_model(&environment, &files.recognizer).map_err(|_| model_error())?;
+    let dictionary = fs::read_to_string(&files.dictionary).map_err(|_| model_error())?;
+    let mut vocabulary = Vec::from([String::new()]); // CTC blank
+    vocabulary.extend(
+        dictionary
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(str::to_owned),
+    );
+    if vocabulary.len() < 2 {
+        return Err(model_error());
+    }
+    if !vocabulary.iter().any(|entry| entry == " ") {
+        vocabulary.push(" ".into());
+    }
+    let dimensions = |session: &Session| {
+        let [input] = session.inputs() else {
             return Err(model_error());
-        }
-        if !vocabulary.iter().any(|entry| entry == " ") {
-            vocabulary.push(" ".into());
-        }
-        let dimensions = |session: &Session| {
-            let [input] = session.inputs() else {
-                return Err(model_error());
-            };
-            let shape = input.dtype().tensor_shape().ok_or_else(model_error)?;
-            let [batch, channels, height, width] = **shape else {
-                return Err(model_error());
-            };
-            if (batch != -1 && batch != 1) || channels != 3 || height > 2048 || width > 2048 {
-                return Err(model_error());
-            }
-            Ok((height, width))
         };
-        // The shared PP-LCNet line orientation model accepts BGR 3x80x160 crops.
-        if dimensions(&classifier)? != (80, 160) {
+        let shape = input.dtype().tensor_shape().ok_or_else(model_error)?;
+        let [batch, channels, height, width] = **shape else {
+            return Err(model_error());
+        };
+        if (batch != -1 && batch != 1) || channels != 3 || height > 2048 || width > 2048 {
             return Err(model_error());
         }
-        let detector_dimensions = dimensions(&detector)?;
-        let recognizer_dimensions = dimensions(&recognizer)?;
-        Ok(Box::new(OnnxSession {
-            detector,
+        Ok((batch == -1, (height, width)))
+    };
+    // The shared PP-LCNet line orientation model accepts BGR 3x80x160 crops.
+    let (classifier_dynamic, classifier_dimensions) = dimensions(&classifier)?;
+    if classifier_dimensions != (80, 160) {
+        return Err(model_error());
+    }
+    let (_, detector_dimensions) = dimensions(&detector)?;
+    let (recognizer_dynamic, recognizer_dimensions) = dimensions(&recognizer)?;
+    Ok(OnnxSession {
+        detector,
+        detector_dimensions,
+        lines: LineModels::new(
             classifier,
+            classifier_dynamic,
             recognizer,
-            detector_dimensions,
+            recognizer_dynamic,
             recognizer_dimensions,
             vocabulary,
-        }))
-    }
+        ),
+    })
 }
 
 fn runtime(directory: &Path) -> Result<Environment, ProviderError> {
@@ -140,11 +158,8 @@ fn inference_error() -> ProviderError {
 
 struct OnnxSession {
     detector: Session,
-    classifier: Session,
-    recognizer: Session,
     detector_dimensions: (i64, i64),
-    recognizer_dimensions: (i64, i64),
-    vocabulary: Vec<String>,
+    lines: LineModels,
 }
 
 impl RapidOcrSession for OnnxSession {
@@ -159,29 +174,30 @@ impl RapidOcrSession for OnnxSession {
         limits.max_alloc = Some(512 * 1024 * 1024);
         reader.limits(limits);
         let image = reader.decode().map_err(|_| decode_error())?.into_rgba8();
-        // Transparent pixels are composited on white for consistent OCR across decoders.
-        let image = RgbImage::from_fn(image.width(), image.height(), |x, y| {
-            let [r, g, b, a] = image.get_pixel(x, y).0;
-            let a = u16::from(a);
-            image::Rgb(
-                [r, g, b]
-                    .map(|channel| ((u16::from(channel) * a + 255 * (255 - a) + 127) / 255) as u8),
-            )
-        });
-        let boxes = self.detect(&image)?;
-        let mut lines = Vec::new();
-        for quad in boxes {
-            if let Some(line) = self.read_line(&image, quad)? {
-                lines.push(line);
-            }
-        }
-        Ok(lines)
+        self.recognize_rgba(image.width(), image.height(), image.as_raw())
+    }
+
+    fn recognize_frame(&mut self, frame: &CapturedFrame) -> Result<Vec<OcrLine>, ProviderError> {
+        frame.validate_ocr_pixels()?;
+        self.recognize_rgba(frame.width, frame.height, &frame.rgba)
     }
 }
 
 impl OnnxSession {
+    fn recognize_rgba(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<Vec<OcrLine>, ProviderError> {
+        let image = composite_rgba(width, height, rgba)?;
+        let boxes = self.detect(&image)?;
+        self.lines.recognize(&image, boxes)
+    }
+
     fn detect(&mut self, image: &RgbImage) -> Result<Vec<OcrQuad>, ProviderError> {
         let (w, h) = (f64::from(image.width()), f64::from(image.height()));
+        // Changing the sampling grid moves the detected quads in source coordinates.
         let scale = (736.0 / w.min(h)).min(1536.0 / w.max(h));
         let multiple = |n: f64| ((n * scale / 32.0).round().max(1.0) * 32.0) as u32;
         let (fixed_h, fixed_w) = self.detector_dimensions;
@@ -193,8 +209,14 @@ impl OnnxSession {
             .ok()
             .filter(|h| *h != 0)
             .unwrap_or_else(|| multiple(h));
-        let resized = image::imageops::resize(image, det_w, det_h, FilterType::Triangle);
-        let input = tensor(&resized, det_w)?;
+        let resized;
+        let pixels = if (det_w, det_h) == image.dimensions() {
+            image
+        } else {
+            resized = image::imageops::resize(image, det_w, det_h, FilterType::Triangle);
+            &resized
+        };
+        let input = tensor(std::slice::from_ref(pixels), det_w)?;
         let output = self
             .detector
             .run(ort::inputs![input])
@@ -229,103 +251,41 @@ impl OnnxSession {
         }
         Ok(boxes)
     }
-
-    fn is_upside_down(&mut self, crop: &RgbImage) -> Result<bool, ProviderError> {
-        let width = (80 * crop.width()).div_ceil(crop.height()).clamp(1, 160);
-        let resized = image::imageops::resize(crop, width, 80, FilterType::Triangle);
-        let input = tensor(&resized, 160)?;
-        let outputs = self
-            .classifier
-            .run(ort::inputs![input])
-            .map_err(|_| inference_error())?;
-        let (shape, scores) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|_| inference_error())?;
-        if **shape != [1, 2] {
-            return Err(model_error());
-        }
-        Ok(scores[1] > scores[0] && scores[1] > 0.9)
-    }
-
-    fn read_line(
-        &mut self,
-        image: &RgbImage,
-        bounds: OcrQuad,
-    ) -> Result<Option<OcrLine>, ProviderError> {
-        let [a, b, c, d] = bounds.points;
-        let width = (b.x - a.x).hypot(b.y - a.y);
-        let height = (d.x - a.x).hypot(d.y - a.y);
-        let tall = height > width * 1.5;
-        let (width, height) = if tall {
-            (height, width)
-        } else {
-            (width, height)
-        };
-        let (fixed_h, fixed_w) = self.recognizer_dimensions;
-        let rows = u32::try_from(fixed_h)
-            .ok()
-            .filter(|h| *h != 0)
-            .unwrap_or(48);
-        let scaled = (f64::from(rows) * width / height.max(1.0))
-            .ceil()
-            .clamp(1.0, 2048.0) as u32;
-        let cols = u32::try_from(fixed_w)
-            .ok()
-            .filter(|w| *w != 0)
-            .unwrap_or(scaled.max(320));
-        let crop_width = scaled.min(cols);
-        let mut crop = RgbImage::from_fn(crop_width, rows, |x, y| {
-            let (u, v) = (
-                (f64::from(x) + 0.5) / f64::from(crop_width),
-                (f64::from(y) + 0.5) / f64::from(rows),
-            );
-            let (u, v) = if tall { (1.0 - v, u) } else { (u, v) };
-            let interp =
-                |a, b, c, d| (a * (1.0 - u) + b * u) * (1.0 - v) + (d * (1.0 - u) + c * u) * v;
-            sample(
-                image,
-                interp(a.x, b.x, c.x, d.x),
-                interp(a.y, b.y, c.y, d.y),
-            )
-        });
-        if self.is_upside_down(&crop)? {
-            image::imageops::rotate180_in_place(&mut crop);
-        }
-        let input = tensor(&crop, cols)?;
-        let output = self
-            .recognizer
-            .run(ort::inputs![input])
-            .map_err(|_| inference_error())?;
-        let (shape, data) = output[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|_| inference_error())?;
-        let [1, _, classes] = **shape else {
-            return Err(inference_error());
-        };
-        let classes = usize::try_from(classes).map_err(|_| inference_error())?;
-        if classes == 0 || classes != self.vocabulary.len() {
-            return Err(model_error());
-        }
-        Ok(ctc_line(data, &self.vocabulary, bounds))
-    }
 }
 
-fn tensor(image: &RgbImage, width: u32) -> Result<Tensor<f32>, ProviderError> {
-    let stride = width as usize;
-    let plane = stride * image.height() as usize;
-    let mut input = vec![0.0; 3 * plane];
-    let normalize = |channel: u8| f32::from(channel) / 127.5 - 1.0;
-    for (x, y, pixel) in image.enumerate_pixels() {
-        let offset = y as usize * stride + x as usize;
-        for (channel, value) in pixel.0.iter().rev().enumerate() {
-            input[channel * plane + offset] = normalize(*value);
+fn composite_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<RgbImage, ProviderError> {
+    let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
+    // Match the decoded PNG path by compositing transparency on white.
+    for pixel in rgba.as_chunks::<4>().0 {
+        let alpha = u16::from(pixel[3]);
+        for &color in &pixel[..3] {
+            rgb.push(((u16::from(color) * alpha + 255 * (255 - alpha) + 127) / 255) as u8);
         }
     }
-    Tensor::from_array((
-        [1, 3, image.height() as usize, stride],
-        input.into_boxed_slice(),
-    ))
-    .map_err(|_| inference_error())
+    RgbImage::from_raw(width, height, rgb).ok_or_else(inference_error)
+}
+
+fn tensor(images: &[RgbImage], width: u32) -> Result<Tensor<f32>, ProviderError> {
+    let stride = width as usize;
+    let rows = images[0].height() as usize;
+    let plane = stride * rows;
+    let mut input = vec![0.0; images.len() * 3 * plane];
+    let normalize = |channel: u8| f32::from(channel) / 127.5 - 1.0;
+    for (image, planes) in images.iter().zip(input.chunks_exact_mut(3 * plane)) {
+        let (b, rg) = planes.split_at_mut(plane);
+        let (g, r) = rg.split_at_mut(plane);
+        let source_stride = image.width() as usize * 3;
+        for (y, row) in image.as_raw().chunks_exact(source_stride).enumerate() {
+            let offset = y * stride;
+            for (x, pixel) in row.as_chunks::<3>().0.iter().enumerate() {
+                b[offset + x] = normalize(pixel[2]);
+                g[offset + x] = normalize(pixel[1]);
+                r[offset + x] = normalize(pixel[0]);
+            }
+        }
+    }
+    Tensor::from_array(([images.len(), 3, rows, stride], input.into_boxed_slice()))
+        .map_err(|_| inference_error())
 }
 
 fn sample(image: &RgbImage, x: f64, y: f64) -> image::Rgb<u8> {
@@ -353,15 +313,10 @@ fn ctc_line(data: &[f32], vocabulary: &[String], bounds: OcrQuad) -> Option<OcrL
     let mut sum = 0.0;
     let mut count = 0;
     for step in data.chunks_exact(vocabulary.len()) {
-        if let Some((id, &probability)) = step
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.is_finite())
-            .max_by(|a, b| a.1.total_cmp(b.1))
-        {
+        if let Some(id) = best_logit(step) {
             if id != 0 && id != previous {
                 text.push_str(&vocabulary[id]);
-                sum += probability;
+                sum += step[id];
                 count += 1;
             }
             previous = id;
@@ -376,6 +331,27 @@ fn ctc_line(data: &[f32], vocabulary: &[String], bounds: OcrQuad) -> Option<OcrL
         bounds,
         confidence: Some(confidence),
     })
+}
+
+// Reduce unsigned keys so LLVM can vectorize the maximum across the vocabulary.
+fn best_logit(step: &[f32]) -> Option<usize> {
+    let key = |score: f32| {
+        let bits = score.to_bits();
+        let ordered = bits ^ (((bits as i32 >> 31) as u32) | 0x8000_0000);
+        if score.is_finite() { ordered } else { 0 }
+    };
+    let best = step.iter().copied().map(key).max().unwrap_or(0);
+    if best == 0 {
+        return None;
+    }
+    let bits = best
+        ^ if best & 0x8000_0000 == 0 {
+            u32::MAX
+        } else {
+            0x8000_0000
+        };
+    // Match total_cmp and max_by's last-on-tie behavior, including signed zero.
+    step.iter().rposition(|score| score.to_bits() == bits)
 }
 
 /// Extract DBNet components, estimate their baseline, and expand their projected rectangles.
@@ -489,6 +465,17 @@ mod tests {
     use super::*;
 
     const LIB_NAME: &str = "onnxruntime.dll";
+
+    #[test]
+    fn ctc_maximum_preserves_finite_total_order_and_last_tie() {
+        assert_eq!(
+            best_logit(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
+            None
+        );
+        assert_eq!(best_logit(&[-1.0, -0.0, 0.0, -0.0, f32::INFINITY]), Some(2));
+        assert_eq!(best_logit(&[f32::MIN, -7.0, -8.0, -7.0, f32::NAN]), Some(3));
+        assert_eq!(best_logit(&[0.3, 0.4, 0.4]), Some(2));
+    }
 
     #[test]
     fn explicit_runtime_path_wins_even_when_missing() {

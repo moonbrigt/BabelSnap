@@ -27,6 +27,7 @@ pub(crate) struct Connection {
     sender: UnboundedSender<Command>,
     thread: Option<JoinHandle<()>>,
     sink: Arc<Mutex<EventSink>>,
+    diagnostic_path: PathBuf,
 }
 
 enum EventSink {
@@ -36,6 +37,7 @@ enum EventSink {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        crate::selection::Floating::uninstall();
         let _ = self.sender.send(Command::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -45,8 +47,6 @@ impl Drop for Connection {
 
 #[derive(Default)]
 pub(crate) struct UiState {
-    pub floating: Option<crate::selection::Floating>,
-    pub capture_hotkey: crate::capture::CaptureRegistration,
     pub snapshot: Option<Box<AppSnapshot>>,
     pub pool_module: Option<ModuleId>,
     pub history: Vec<HistoryEntry>,
@@ -72,6 +72,7 @@ impl Connection {
     pub fn start(paths: AppDataPaths) -> std::io::Result<Self> {
         let sink = Arc::new(Mutex::new(EventSink::Starting(Vec::new())));
         let controller_sink = sink.clone();
+        let diagnostic_path = bs_platform::diagnostics::log_path(&paths.data_root);
         let (sender, thread) =
             AppController::spawn(paths, move |event| {
                 match &mut *controller_sink.lock().expect("UI event sink poisoned") {
@@ -83,6 +84,7 @@ impl Connection {
             sender,
             thread: Some(thread),
             sink,
+            diagnostic_path,
         })
     }
 
@@ -99,10 +101,8 @@ impl Connection {
         quitting: Arc<AtomicBool>,
     ) {
         let weak = window.as_weak();
-        let state = Arc::new(Mutex::new(UiState {
-            floating: Some(crate::selection::Floating::new(self.sender.clone())),
-            ..Default::default()
-        }));
+        crate::selection::Floating::install(self.sender.clone());
+        let state = Arc::new(Mutex::new(UiState::default()));
         let receiving_state = state.clone();
         let receiving_clock = ready_at.clone();
         let receiving_tray = tray.clone();
@@ -136,7 +136,7 @@ impl Connection {
         bridge.bind(window);
         bridge.bind_updates(window);
         bridge.bind_capture(window);
-        bridge.bind_developer(window, Bridge::copy_text);
+        bridge.bind_developer(window, self.diagnostic_path.clone(), Bridge::copy_text);
         bridge.bind_selection(window);
         bridge.bind_translation_history(window);
         bridge.bind_io_files(
@@ -220,6 +220,10 @@ impl Bridge {
             }
             if page != UiPage::Capture {
                 ui.set_recording_hotkey(false);
+                ui.set_quick_pin_recording(false);
+            }
+            if page != UiPage::Labs {
+                ui.set_silent_ocr_recording(false);
             }
             if page != UiPage::Selection {
                 ui.set_selection_recording(false);

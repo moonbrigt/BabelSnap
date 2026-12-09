@@ -58,7 +58,7 @@ async fn selection_queue_survives_failure_and_only_latest_result_reaches_history
     let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     configure_mock(&f, &server);
     let mut binding = s.binding(MODULE).unwrap();
-    binding.translation_model_id = "openai-compatible".into();
+    binding.translation_model_id = Some("openai-compatible".into());
     s.select_module_binding(binding, true).unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut c = Coordinator::new(tx.clone(), false);
@@ -146,6 +146,67 @@ async fn selection_queue_survives_failure_and_only_latest_result_reaches_history
     c.shutdown().await;
 }
 #[tokio::test]
+async fn hold_modifier_drag_survives_same_process_activation_and_rejects_other_targets() {
+    use SelectionInput::*;
+
+    let fixture = Fixture::new(false);
+    let service = &fixture.service;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut coordinator = Coordinator::new(tx, false);
+    coordinator.settings = Some(SelectionSettings {
+        blacklisted_processes: vec!["blocked popup".into()],
+        ..Default::default()
+    });
+
+    let mut send = |window, pid, title: &str, input, x, elapsed| {
+        coordinator
+            .trigger(
+                service,
+                SelectionSample {
+                    target: SelectionTarget { window, pid },
+                    input,
+                    point: IntPoint::new(x, 0),
+                    time: coordinator.origin + Duration::from_millis(elapsed),
+                    clipboard_sequence: 0,
+                },
+                ForegroundAppInfo {
+                    pid,
+                    process_name: "fixture-editor".into(),
+                    window_title: title.into(),
+                    ..Default::default()
+                },
+                &|_| {},
+            )
+            .unwrap();
+        coordinator
+            .queue
+            .request
+            .as_ref()
+            .map(|request| request.sample.target)
+    };
+    let down = Down { held: true };
+    let up = Up { held: false };
+    let release = Modifier {
+        key: HoldModifier::Ctrl,
+        pressed: false,
+    };
+    assert_eq!(send(1, 10, "main", down, 0, 0), None);
+    assert_eq!(send(2, 11, "other process", up, 40, 75), None);
+    assert_eq!(send(1, 10, "main", down, 0, 100), None);
+    assert_eq!(send(2, 10, "blocked popup", up, 40, 175), None);
+    assert_eq!(send(1, 10, "main", down, 0, 200), None);
+    assert_eq!(send(2, 10, "blocked popup", release, 30, 260), None);
+    assert_eq!(send(1, 10, "main", up, 40, 275), None);
+    assert_eq!(send(1, 10, "main", down, 0, 300), None);
+    assert_eq!(send(2, 10, "popup", release, 30, 365), None);
+    assert_eq!(
+        send(2, 10, "popup", up, 40, 375),
+        Some(SelectionTarget { window: 2, pid: 10 })
+    );
+    coordinator.shutdown().await;
+}
+
+#[tokio::test]
 async fn all_selection_modes_reach_acquisition_with_mode_specific_feedback() {
     use SelectionInput::*;
     use SelectionTriggerMode::*;
@@ -186,13 +247,13 @@ async fn all_selection_modes_reach_acquisition_with_mode_specific_feedback() {
                 send(&mut coordinator, -3, Copy, 0);
             }
             _ => {
-                send(&mut coordinator, 1, Down, 0);
+                send(&mut coordinator, 1, Down { held: true }, 0);
                 send(&mut coordinator, 2, Up { held: true }, 40);
                 assert!(coordinator.hover.is_none() && coordinator.queue.request.is_none());
-                send(&mut coordinator, 2, Down, 0);
+                send(&mut coordinator, 2, Down { held: true }, 0);
                 send(&mut coordinator, 2, Up { held: true }, 0);
                 assert!(coordinator.hover.is_none() && coordinator.queue.request.is_none());
-                send(&mut coordinator, 2, Down, 0);
+                send(&mut coordinator, 2, Down { held: true }, 0);
                 send(&mut coordinator, 2, Up { held: true }, 40);
                 if mode == SelectionHoverIcon {
                     assert!(coordinator.queue.request.is_none());
@@ -283,8 +344,10 @@ async fn popup_model_choice_confirms_only_selection_and_retranslates_the_same_se
             .contains(&ModuleId::Capture)
     );
     assert_eq!(
-        snapshot.pool.bindings()[&MODULE].translation_model_id,
-        "openai-compatible"
+        snapshot.pool.bindings()[&MODULE]
+            .translation_model_id
+            .as_deref(),
+        Some("openai-compatible")
     );
     let binding = crate::view_model::binding(&snapshot, Some(MODULE), true);
     assert!(!binding.unconfirmed);
@@ -294,8 +357,12 @@ async fn popup_model_choice_confirms_only_selection_and_retranslates_the_same_se
     );
     let reopened = open(&f.paths);
     assert_eq!(
-        reopened.binding(MODULE).unwrap().translation_model_id,
-        "openai-compatible"
+        reopened
+            .binding(MODULE)
+            .unwrap()
+            .translation_model_id
+            .as_deref(),
+        Some("openai-compatible")
     );
     assert!(reopened.settings.pool_for_translation(MODULE).is_ok());
     reply(

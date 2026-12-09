@@ -1,5 +1,5 @@
 use super::{
-    Result,
+    Mode, Result,
     annotations::{self, EMOJI, Gesture, STROKES, TOOL_LABELS, TOOLS, Tool},
     coordinator::{Output, SessionLease},
     image::{self, SelectionImage, Source},
@@ -133,7 +133,7 @@ impl Editor {
     }
 }
 
-async fn edit(source: Source) -> Result<Option<(i32, SelectionImage)>> {
+async fn edit(source: Source, mode: Mode) -> Result<Option<(i32, SelectionImage)>> {
     let ui = CaptureOverlay::new().map_err(|e| e.to_string())?;
     let bounds = source.bounds();
     let pinned = matches!(source, Source::Pinned(_));
@@ -148,6 +148,7 @@ async fn edit(source: Source) -> Result<Option<(i32, SelectionImage)>> {
     ));
     ui.set_aspect(bounds.width as f32 / bounds.height as f32);
     ui.set_pinned(pinned);
+    ui.set_one_step(mode != Mode::Normal);
     ui.set_tools(view_model::list(TOOL_LABELS.map(SharedString::from)));
     ui.set_glyphs(view_model::list(EMOJI.map(SharedString::from)));
     ui.set_emoji(EMOJI[0].into());
@@ -171,9 +172,12 @@ async fn edit(source: Source) -> Result<Option<(i32, SelectionImage)>> {
     ui.on_pointer(move |phase, x, y| {
         if let Some(ui) = weak.upgrade()
             && let Some(state) = state.borrow_mut().as_mut()
-            && let Err(e) = state.pointer(&ui, phase, x, y)
         {
-            ui.set_error(e.into());
+            if let Err(e) = state.pointer(&ui, phase, x, y) {
+                ui.set_error(e.into());
+            } else if phase == 2 && mode != Mode::Normal && !state.image.rect.is_empty() {
+                ui.invoke_finish(if mode == Mode::QuickPin { 2 } else { 5 });
+            }
         }
     });
     let weak = ui.as_weak();
@@ -231,10 +235,20 @@ async fn edit(source: Source) -> Result<Option<(i32, SelectionImage)>> {
     Ok(Some((action, state.image)))
 }
 
-pub(super) async fn capture(source: Source, directory: &Path) -> Result<Output> {
-    let Some((action, mut selected)) = edit(source).await? else {
+pub(super) async fn capture(source: Source, directory: &Path, mode: Mode) -> Result<Output> {
+    let Some((action, mut selected)) = edit(source, mode).await? else {
         return Ok(Output::Cancelled);
     };
+    let origin = match &selected.source {
+        Source::Desktop(desktop) => IntPoint::new(desktop.bounds.x, desktop.bounds.y),
+        _ => IntPoint::default(),
+    };
+    let bounds = IntRect::new(
+        origin.x + selected.rect.x,
+        origin.y + selected.rect.y,
+        selected.rect.width,
+        selected.rect.height,
+    );
     Ok(match action {
         0 => {
             image::copy(&selected.materialize()?)?;
@@ -244,20 +258,16 @@ pub(super) async fn capture(source: Source, directory: &Path) -> Result<Output> 
             "已保存到 {}",
             image::save(directory, |out| selected.write(out))?.display()
         )),
-        2 => Output::Pin(
-            selected.materialize()?,
-            bs_core::IntPoint::new(selected.rect.x, selected.rect.y),
-        ),
+        2 => Output::Pin(selected.materialize()?, IntPoint::new(bounds.x, bounds.y)),
         3 | 4 => {
             let frame = selected.materialize()?;
-            let mut png = Vec::new();
-            image::encode(&mut png, &frame)?;
             if action == 3 {
-                Output::Ocr(frame, png)
+                Output::Ocr(frame)
             } else {
-                Output::Translate(png)
+                Output::Translate(frame)
             }
         }
+        5 => Output::SilentOcr(selected.materialize()?, bounds),
         _ => Output::Cancelled,
     })
 }
@@ -271,7 +281,7 @@ pub(super) fn bind_pin_editor(ui: &PinWindow, frame: Rc<RefCell<Arc<CapturedFram
         let frame = frame.clone();
         let weak = weak.clone();
         let _ = slint::spawn_local(async move {
-            let result = edit(source)
+            let result = edit(source, Mode::Normal)
                 .await
                 .and_then(|selected| selected.map(|(_, image)| image.materialize()).transpose());
             if let Some(ui) = weak.upgrade() {

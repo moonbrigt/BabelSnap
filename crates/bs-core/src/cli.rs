@@ -10,6 +10,7 @@ pub struct StartupOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliOptions {
     Help,
+    Version,
     Run {
         startup: StartupOptions,
         smoke_exit_ms: Option<u64>,
@@ -29,6 +30,7 @@ pub fn parse_cli_args(
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(CliOptions::Help),
+            Some("-V" | "--version") => return Ok(CliOptions::Version),
             Some("--isolated") => startup.isolated = true,
             Some("--data-root") => {
                 let value = args
@@ -81,7 +83,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_default_run_and_help() {
+    fn parses_default_run_help_and_version() {
         assert_eq!(
             parse_cli_args([] as [&str; 0]),
             Ok(CliOptions::Run {
@@ -92,6 +94,9 @@ mod tests {
         );
         for flag in ["--help", "-h"] {
             assert_eq!(parse_cli_args(["--isolated", flag]), Ok(CliOptions::Help));
+        }
+        for flag in ["--version", "-V"] {
+            assert_eq!(parse_cli_args([flag]), Ok(CliOptions::Version));
         }
     }
 

@@ -47,6 +47,15 @@ pub struct GeneralSettings {
     pub rapidocr_idle_unload_secs: u64,
     pub auto_check_updates: bool,
     pub ignored_update_version: Option<String>,
+    #[serde(default = "default_silent_ocr_hotkey")]
+    pub silent_ocr_hotkey: Option<String>,
+    /// Legacy override, used when model-pool.json has no Silent OCR binding yet.
+    #[serde(default)]
+    pub silent_ocr_engine_id: Option<String>,
+}
+
+fn default_silent_ocr_hotkey() -> Option<String> {
+    Some("Ctrl+Alt+O".into())
 }
 
 impl Default for GeneralSettings {
@@ -68,6 +77,8 @@ impl GeneralSettings {
             rapidocr_idle_unload_secs: 120,
             auto_check_updates: true,
             ignored_update_version: None,
+            silent_ocr_hotkey: default_silent_ocr_hotkey(),
+            silent_ocr_engine_id: None,
         }
     }
 

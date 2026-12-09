@@ -3,6 +3,9 @@ use bs_capture::{CaptureRenderer, overlay_ui::Pixmap};
 use bs_core::{AnnotationDocument, AnnotationItem, AnnotationKind, AnnotationStyle, RgbaColor};
 use std::{fs, path::Path};
 
+#[path = "win_scroll_modal_review.rs"]
+mod modal;
+
 #[test]
 fn manual_idle_and_automatic_bottom_keep_the_session_open() {
     let idle = Sample::Frame(ScrollMatchOutcome::Stationary);
@@ -16,25 +19,26 @@ fn manual_idle_and_automatic_bottom_keep_the_session_open() {
     mode.accepted(Sample::Frame(ScrollMatchOutcome::NoOverlap), true);
     assert!(mode.automatic());
     mode.accepted(idle, true);
-    let mut cycle = WheelCycle::new();
+    let point = IntPoint::new(10, 20);
+    let mut cycle = WheelCycle::new(vec![point]);
     let start = Instant::now();
-    for attempt in 0..4 {
-        assert!(
-            cycle
-                .dispatch(start + WHEEL_INTERVAL * attempt, 400, 400, false)
-                .is_some()
-        );
-        for _ in 0..8 {
-            cycle.observe(Sample::Unchanged);
-            cycle.observe(idle);
-        }
-    }
-    assert!(
-        cycle
-            .dispatch(start + WHEEL_INTERVAL * 4, 400, 400, false)
-            .is_none()
+    assert_eq!(
+        cycle.advance(start, 400, 400, false),
+        wheel::Action::Wheel(point, wheel::Method::Posted, -120)
     );
-    assert_eq!(cycle.quiet, 4);
+    cycle.observe(start + SAMPLE_INTERVAL, Sample::AlreadyCaptured);
+    for attempt in 1..=4 {
+        let now = start + WHEEL_INTERVAL * attempt;
+        assert_eq!(
+            cycle.advance(now, 400, 400, false),
+            wheel::Action::Wheel(point, wheel::Method::Posted, -120)
+        );
+        cycle.observe(now + SAMPLE_INTERVAL, idle);
+    }
+    assert_eq!(
+        cycle.advance(start + WHEEL_INTERVAL * 5, 400, 400, false),
+        wheel::Action::Bottom
+    );
     mode = Mode::Bottom;
     mode.accepted(idle, true);
     assert_eq!(mode, Mode::Bottom);
@@ -56,6 +60,67 @@ fn manual_idle_and_automatic_bottom_keep_the_session_open() {
     mode.accepted(Sample::Limit, false);
     mode.toggle();
     assert_eq!(mode, Mode::Limit);
+}
+
+#[test]
+fn quiet_posts_probe_system_input_and_alternate_points_before_pausing() {
+    use wheel::{Action, Method};
+    let region = IntRect::new(-40, 50, 200, 400);
+    let cursor = IntPoint::new(-20, 90);
+    let viewport = IntRect::new(50, 60, 100, 140);
+    let center = IntPoint::new(60, 180);
+    let targets = wheel::targets(
+        region,
+        Some(cursor),
+        Some(viewport),
+        &[IntRect::new(-40, 240, 140, 30)],
+    );
+    assert_eq!(targets[..2], [cursor, center]);
+    assert!(!targets.contains(&IntPoint::new(60, 250)));
+    let start = Instant::now();
+    let mut cycle = WheelCycle::new(vec![cursor, center]);
+    let expected = [
+        Action::Wheel(cursor, Method::Posted, -120),
+        Action::Wheel(cursor, Method::System, -120),
+        Action::Wheel(center, Method::Posted, -120),
+        Action::Wheel(center, Method::System, -120),
+        Action::Unavailable,
+    ];
+    for (attempt, action) in expected.into_iter().enumerate() {
+        let now = start + WHEEL_INTERVAL * attempt as u32;
+        assert_eq!(cycle.advance(now, 400, 400, false), action);
+        if action == Action::Wheel(center, Method::System, -120) {
+            assert!(!cycle.pointer_moved(now, cursor, center));
+            assert!(cycle.pointer_moved(now, cursor, IntPoint::new(center.x + 12, center.y)));
+            assert!(cycle.pointer_moved(now + SAMPLE_INTERVAL, cursor, center));
+        }
+        cycle.observe(now + SAMPLE_INTERVAL, Sample::Unchanged);
+    }
+    let mut mode = Mode::Unavailable;
+    assert!(mode.hint().contains("手动"));
+    mode.accepted(Sample::AlreadyCaptured, true);
+    assert_eq!(mode, Mode::Manual);
+}
+
+#[test]
+fn successful_wheel_tunes_against_inner_height() {
+    let point = IntPoint::new(10, 20);
+    let start = Instant::now();
+    let mut cycle = WheelCycle::new(vec![point]);
+    cycle.advance(start, 742, 742, false);
+    cycle.observe(
+        start + SAMPLE_INTERVAL,
+        Sample::Frame(ScrollMatchOutcome::Matched {
+            shift_px: 140,
+            seam_in_prev: 240,
+            seam_in_next: 100,
+            score: 1.,
+        }),
+    );
+    assert_eq!(
+        cycle.advance(start + WHEEL_INTERVAL, 882, 250, false),
+        wheel::Action::Wheel(point, wheel::Method::Posted, -90)
+    );
 }
 
 fn canvas(width: u32, height: u32, color: [u8; 4]) -> CapturedFrame {

@@ -8,6 +8,7 @@ export component SelectionSettingsView inherits VerticalLayout {
     in property <ActiveBindingInfo> binding;
     in property <int> mode; in property <int> modifier; in property <bool> paused;
     in property <string> status; in property <string> hotkey;
+    in property <bool> registered; in property <string> warning;
     in property <[string]> blacklist; in property <[string]> apps;
     in-out property <bool> recording;
     callback pause(bool); callback choose(int); callback hold(int); callback record(string);
@@ -41,8 +42,8 @@ export component SelectionSettingsView inherits VerticalLayout {
                 }
                 if root.mode == 1: SettingRow {
                     label: I18n.t("划选后按快捷键", "Shortcut after selection");
-                    details: root.recording ? I18n.t("按 Esc 取消录制", "Press Esc to cancel") : "";
-                    HotkeyRecorder { shortcut: root.hotkey; recording <=> root.recording; can-clear: false; recorded(k) => { root.record(k); } }
+                    details: root.recording ? I18n.t("按 Esc 取消录制", "Press Esc to cancel") : root.warning;
+                    HotkeyRecorder { shortcut: root.hotkey; active-dot: root.registered; recording <=> root.recording; recorded(k) => { root.record(k); } }
                 }
                 if root.mode >= 2: HorizontalLayout {
                     padding-top: 8px; padding-bottom: 8px;

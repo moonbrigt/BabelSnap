@@ -23,7 +23,7 @@ pub(crate) mod selection_hooks;
 pub(crate) mod selection_text;
 pub use capture::enable_per_monitor_dpi_awareness;
 pub use dwm::{CaptureHideGuard, exclude_window_from_capture, hide_window_for_capture};
-pub use scroll::cursor_position;
+pub use scroll::{ScrollTarget, ScrollWheelError, cursor_position};
 mod ocr;
 pub use ocr::WindowsNativeOcr;
 

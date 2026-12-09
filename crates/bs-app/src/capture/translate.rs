@@ -1,12 +1,14 @@
 use crate::controller::{AppResult, AppService};
 use bs_core::{HistorySourceKind, ModuleId, NewHistoryEntry};
 use bs_docs::{ImageTranslationResult, ImageTranslationService};
+use bs_platform::CapturedFrame;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 const MODULE: ModuleId = ModuleId::Capture;
 impl AppService {
     pub(crate) async fn translate_capture(
         &self,
-        bytes: Vec<u8>,
+        frame: Arc<CapturedFrame>,
     ) -> AppResult<ImageTranslationResult> {
         self.settings.pool_for_translation(MODULE)?;
         let binding = self.binding(MODULE)?;
@@ -14,9 +16,9 @@ impl AppService {
         let cancel = CancellationToken::new();
         let _on_drop = cancel.clone().drop_guard();
         let result = ImageTranslationService::new(&self.settings, &net.ocr, &net.router)
-            .translate_for(
+            .translate_frame(
                 MODULE,
-                bytes,
+                frame,
                 &binding.source_language,
                 &binding.target_language,
                 &cancel,

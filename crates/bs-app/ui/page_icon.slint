@@ -16,7 +16,7 @@ export component PageIcon inherits Rectangle {
     in property <color> ink: Palette.muted;
     width: 16px;
     height: 16px;
-    if root.page == UiPage.capture: PageStroke {
+    if root.page == UiPage.capture || root.page == UiPage.silent-ocr: PageStroke {
         stroke: root.ink;
         commands: "M6 2H2V6 M10 2H14V6 M14 10V14H10 M6 14H2V10 M5.5 8H10.5 M8 5.5V10.5";
     }

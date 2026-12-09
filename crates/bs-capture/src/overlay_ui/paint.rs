@@ -376,11 +376,20 @@ impl OverlayPainter {
         ))
     }
 
-    fn tooltip(&mut self, ui: &Scene<'_>) -> Option<(IntRect, &'static str)> {
+    fn tooltip(&mut self, ui: &Scene<'_>) -> Option<(IntRect, std::borrow::Cow<'static, str>)> {
         let c = ui.layout.hit(ui.pointer)?;
         let screen = ui.screen;
         let d = |n| px(n, ui.scale);
-        let w = self.width(c.label, 15. * ui.scale) + d(16.);
+        let label = if matches!(c.button, Button::Tool(_)) {
+            format!(
+                "{} · 再点或右键退出 / Click again or right-click to exit",
+                c.label
+            )
+            .into()
+        } else {
+            std::borrow::Cow::Borrowed(c.label)
+        };
+        let w = (self.width(&label, 15. * ui.scale) + d(16.)).min(screen.width);
         let h = d(26.);
         let y = if c.area.y - d(8.) - h >= screen.y {
             c.area.y - d(8.) - h
@@ -399,7 +408,7 @@ impl OverlayPainter {
                 w,
                 h,
             ),
-            c.label,
+            label,
         ))
     }
 
@@ -575,7 +584,7 @@ impl OverlayPainter {
                 self.button(pm, c, ui);
             }
             if let Some((area, label)) = self.tooltip(ui) {
-                self.pill(pm, area, label, s, INK, 6.);
+                self.pill(pm, area, &label, s, INK, 6.);
                 tooltip = Some(area);
             }
         }

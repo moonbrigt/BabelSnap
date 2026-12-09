@@ -14,18 +14,30 @@ pub(crate) fn on_event(ui: &MainWindow, state: &mut UiState, event: Event) {
     let english = english(ui);
     match event {
         Event::Selection(display) => {
-            if let Some(f) = &mut state.floating {
-                f.display(ui, display);
+            if let crate::selection::Display::Status(status) = &display {
+                ui.set_selection_registered(matches!(
+                    status,
+                    crate::selection::Status::Notice("selection-hotkey")
+                        | crate::selection::Status::HotkeyConflict { retained: true, .. }
+                ));
             }
+            crate::selection::Floating::with(|f| f.display(ui, display));
         }
-        Event::TriggerCapture => {
+        Event::TriggerCapture(mode) => {
             // Let the activation callback borrow UI state after the event dispatch unlocks it.
             let weak = ui.as_weak();
             slint::Timer::single_shot(std::time::Duration::ZERO, move || {
                 if let Some(ui) = weak.upgrade() {
-                    ui.invoke_launch_capture();
+                    ui.invoke_launch_capture(match mode {
+                        crate::capture::Mode::Normal => crate::CaptureMode::Normal,
+                        crate::capture::Mode::QuickPin => crate::CaptureMode::QuickPin,
+                        crate::capture::Mode::SilentOcr => crate::CaptureMode::SilentOcr,
+                    });
                 }
             });
+        }
+        Event::ShortcutStatus(shortcut, registered, warning) => {
+            crate::shortcuts::paint_status(ui, shortcut, registered, warning.as_ref());
         }
         Event::Snapshot(snapshot) => paint_snapshot(ui, state, snapshot),
         Event::Io(event) => crate::io_ui::on_io_event(ui, &mut state.files, event),
@@ -177,11 +189,11 @@ fn paint_snapshot(ui: &MainWindow, state: &mut UiState, snapshot: Box<AppSnapsho
     }
     ui.set_settings(settings);
     crate::selection::paint_settings(ui, &snapshot.selection);
-    if let Some(f) = &mut state.floating {
+    crate::selection::Floating::with(|f| {
         f.paint_status(ui);
         f.refresh_models(ui, &snapshot);
-    }
-    crate::capture::paint_settings(ui, state, &snapshot);
+    });
+    crate::capture::paint_settings(ui, &snapshot);
     if let Some(module) = vm::module(ui.get_active_page())
         && !snapshot.labs.is_enabled(module)
     {
@@ -230,8 +242,7 @@ pub(crate) fn paint_binding(ui: &MainWindow, snapshot: &AppSnapshot) {
     ui.set_binding(vm::binding(snapshot, vm::module(page), english(ui)));
     if page == UiPage::Developer {
         ui.set_diagnostic_rows(vm::list(crate::developer::environment_rows(
-            &snapshot.labs,
-            &snapshot.pool,
+            snapshot,
             english(ui),
         )));
     }

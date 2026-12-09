@@ -1,12 +1,13 @@
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, path::PathBuf, rc::Rc};
 
-use bs_core::{APP_NAME, APP_VERSION, LabsCatalog, LabsState, ModelPoolState};
+use bs_core::{APP_NAME, APP_VERSION, LabsCatalog, ModuleId};
 use bs_platform::diagnostics;
 use slint::Model;
 
 use crate::{
     DiagnosticRow, MainWindow,
     commands::Command,
+    controller::AppSnapshot,
     ui_bridge::{Bridge, show_notice},
     view_model::tr,
 };
@@ -15,8 +16,10 @@ impl Bridge {
     pub(crate) fn bind_developer(
         self: &Rc<Self>,
         window: &MainWindow,
+        log_path: PathBuf,
         copy: impl Fn(&Self, &MainWindow, &str) -> bool + 'static,
     ) {
+        window.set_diagnostic_path(log_path.to_string_lossy().as_ref().into());
         let revision = Rc::new(Cell::new(u64::MAX));
         let polling = revision.clone();
         window.on_poll_diagnostics(self.listen0(move |_, ui| {
@@ -25,9 +28,6 @@ impl Bridge {
         let refresh = revision.clone();
         window.on_refresh_diagnostics(self.listen0(move |_, ui| {
             ui.set_diagnostic_rss(crate::rss_label());
-            if let Some(path) = diagnostics::path() {
-                ui.set_diagnostic_path(path.to_string_lossy().as_ref().into());
-            }
             refresh_logs(ui, &refresh);
         }));
         window.on_copy_diagnostics(self.listen0(move |bridge, ui| {
@@ -40,8 +40,8 @@ impl Bridge {
             );
             copy(bridge, ui, &summary)
         }));
-        window.on_open_diagnostics(self.listen0(|bridge, ui| {
-            if let Some(directory) = diagnostics::path().and_then(std::path::Path::parent) {
+        window.on_open_diagnostics(self.listen0(move |bridge, ui| {
+            if let Some(directory) = log_path.parent() {
                 if std::fs::create_dir_all(directory).is_ok() {
                     bridge.send(ui, Command::OpenPath(directory.to_path_buf()));
                 } else {
@@ -67,27 +67,33 @@ fn refresh_logs(ui: &MainWindow, seen: &Cell<u64>) {
     }
 }
 
-pub(crate) fn environment_rows<'a>(
-    labs: &'a LabsState,
-    pool: &'a ModelPoolState,
+pub(crate) fn environment_rows(
+    snapshot: &AppSnapshot,
     english: bool,
-) -> impl Iterator<Item = DiagnosticRow> + 'a {
-    let key = |id: &str| pool.asset(id).map_or("unknown", diagnostics::model_key);
+) -> impl Iterator<Item = DiagnosticRow> + '_ {
     LabsCatalog::all()
         .iter()
-        .filter(move |feature| labs.is_enabled(feature.id))
-        .map(move |feature| DiagnosticRow {
-            label: tr(english, feature.title_zh, feature.title_en).into(),
-            value: pool.bindings().get(&feature.id).map_or_else(
-                || tr(english, "已启用", "Enabled").into(),
-                |binding| {
-                    let translation = key(&binding.translation_model_id);
-                    binding.ocr_model_id.as_deref().map_or_else(
-                        || translation.into(),
-                        |id| format!("{translation} · OCR {}", key(id)).into(),
-                    )
-                },
-            ),
+        .filter(move |feature| snapshot.labs.is_enabled(feature.id))
+        .map(move |feature| {
+            let module = feature.id;
+            let ocr = snapshot.ocr_engine(module).map(|ocr| {
+                ocr.fallback
+                    .map_or_else(|| diagnostics::model_key(ocr.binding.asset), |(id, _)| id)
+            });
+            let value = if module == ModuleId::SilentOcr {
+                format!("OCR {}", ocr.unwrap_or("unknown")).into()
+            } else if snapshot.unconfirmed_translation_modules.contains(&module) {
+                tr(english, "待确认", "Needs confirmation").into()
+            } else if let Some(binding) = snapshot.pool.resolve_module_translation(module) {
+                let key = diagnostics::model_key(binding.asset);
+                ocr.map_or_else(|| key.into(), |ocr| format!("{key} · OCR {ocr}").into())
+            } else {
+                tr(english, "已启用", "Enabled").into()
+            };
+            DiagnosticRow {
+                label: tr(english, feature.title_zh, feature.title_en).into(),
+                value,
+            }
         })
 }
 
@@ -121,23 +127,26 @@ fn summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bs_core::LabsState;
 
     #[test]
     fn environment_rows_follow_every_labs_switch() {
-        let pool = ModelPoolState::default();
+        let fixture = crate::tests::Fixture::new(false);
+        let mut snapshot = fixture.service.snapshot().unwrap();
         let features = LabsCatalog::all();
         for mask in 0..1usize << features.len() {
             let mut labs = LabsState::default();
             for (index, feature) in features.iter().enumerate() {
                 labs = labs.with_toggle(feature.id, mask & (1 << index) != 0);
             }
+            snapshot.labs = labs.clone();
             for english in [false, true] {
                 let expected: Vec<_> = features
                     .iter()
                     .filter(|feature| labs.is_enabled(feature.id))
                     .map(|feature| tr(english, feature.title_zh, feature.title_en))
                     .collect();
-                let rows: Vec<_> = environment_rows(&labs, &pool, english).collect();
+                let rows: Vec<_> = environment_rows(&snapshot, english).collect();
                 assert_eq!(
                     rows.iter()
                         .map(|row| row.label.as_str())

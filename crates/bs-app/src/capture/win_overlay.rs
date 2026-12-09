@@ -1,4 +1,5 @@
 use super::{
+    Mode,
     annotations::*,
     image::{SelectionImage, Source},
     native::*,
@@ -73,6 +74,8 @@ enum Drag {
     Resize(IntPoint, IntRect, ResizeHandle),
 }
 pub struct Editor {
+    mode: Mode,
+    english: bool,
     pressed: Option<Button>,
     revision: u64,
     translated_cache: Option<(u64, CapturedFrame)>,
@@ -115,6 +118,8 @@ impl Editor {
             IntRect::default()
         };
         Self {
+            mode: Mode::Normal,
+            english: false,
             pressed: None,
             revision: 0,
             translated_cache: None,
@@ -243,6 +248,9 @@ impl Editor {
         )
     }
     pub fn toolbar(&self) -> Layout {
+        if self.mode != Mode::Normal {
+            return Layout::default();
+        }
         let mut layout = Layout::new(
             self.local_selection(),
             self.monitor(),
@@ -265,6 +273,14 @@ impl Editor {
             self.cached_translation().is_some(),
             self.waiting,
         );
+        if self.english
+            && let Some(cell) = layout
+                .cells
+                .iter_mut()
+                .find(|cell| cell.button == Button::Action(Action::Pin))
+        {
+            cell.label = "Pin (Ctrl+T)";
+        }
         if self.crop_bounds.is_some()
             && let Some(cell) = layout
                 .cells
@@ -333,7 +349,12 @@ impl Editor {
         result
     }
     pub fn preview_doc(&self) -> AnnotationDocument {
-        let mut doc = self.text_backdrop();
+        let (dx, dy) = self.selection_move_offset();
+        let mut doc = if dx == 0 && dy == 0 {
+            self.text_backdrop()
+        } else {
+            self.image.document.offset_copy(dx, dy)
+        };
         if let Some(g) = &self.gesture
             && self.edit.is_none()
         {
@@ -344,6 +365,13 @@ impl Editor {
         }
         doc
     }
+    fn selection_move_offset(&self) -> (i32, i32) {
+        if let Some(Drag::Resize(_, origin, ResizeHandle::Move)) = self.drag {
+            return (self.image.rect.x - origin.x, self.image.rect.y - origin.y);
+        }
+        (0, 0)
+    }
+
     fn gesture_item(&self, gesture: &Gesture) -> AnnotationItem {
         let mut item = gesture.item(self.next_id);
         item.limit_raster_size(self.text_raster_scale);
@@ -357,17 +385,11 @@ impl Editor {
         }
         doc
     }
-    fn edit_target(&self, p: IntPoint) -> Option<(&AnnotationItem, EditHandle)> {
+    fn editable_items(&self) -> &[AnnotationItem] {
         if self.showing_translated || self.translating || self.waiting {
-            return None;
+            return &[];
         }
-        annotation_target(
-            self.image.document.items(),
-            self.selected,
-            p,
-            self.image.rect,
-            self.scale(),
-        )
+        self.image.document.items()
     }
     fn near(&self, a: IntPoint, b: IntPoint) -> bool {
         let n = px(6., self.scale()) as u32;
@@ -412,10 +434,23 @@ impl Editor {
         {
             return Hit::Selection(handle);
         }
-        if let Some((item, handle)) = self.edit_target(point) {
+        let items = self.editable_items();
+        let scale = self.scale();
+        if let Some((item, handle)) = selected_annotation_handle(items, self.selected, point, scale)
+        {
             return Hit::Annotation(item, handle);
         }
-        selection.map_or(Hit::Canvas, Hit::Selection)
+        if let Some(handle) = selection {
+            return Hit::Selection(handle);
+        }
+        let region = self.image.rect;
+        if let Some((item, handle)) = annotation_target(items, point, region, scale) {
+            return Hit::Annotation(item, handle);
+        }
+        if !self.editing_image() && on_selection_border(region, point, px(7., scale)) {
+            return Hit::Selection(ResizeHandle::Move);
+        }
+        Hit::Canvas
     }
 
     fn cursor(&self) -> *const u16 {
@@ -543,8 +578,24 @@ impl Editor {
             }
         } else if self.dragging() && !self.lost_capture(hwnd) {
             self.release();
+            return Ok(self.release_flow());
         }
         Ok(Flow::Continue)
+    }
+    fn release_flow(&self) -> Flow {
+        match (self.mode, self.image.rect.is_empty()) {
+            (Mode::QuickPin, false) => Flow::Done(Action::Pin),
+            (Mode::SilentOcr, false) => Flow::Done(Action::SilentOcr),
+            _ => Flow::Continue,
+        }
+    }
+    fn pin_shortcut(&self, ctrl: bool, key: u16) -> bool {
+        self.mode == Mode::Normal
+            && !self.editing_image()
+            && self.edit.is_none()
+            && !self.image.rect.is_empty()
+            && ctrl
+            && key == b'T' as u16
     }
     fn click(&mut self, hwnd: HWND) -> Result<Flow> {
         let style_click = self
@@ -883,6 +934,8 @@ impl Editor {
         {
             self.changed();
         }
+        let (dx, dy) = self.selection_move_offset();
+        self.image.document.offset(dx, dy);
         if let Some(Drag::Pending(_, Some(candidate))) = self.drag.take() {
             self.image.rect = candidate;
         }
@@ -925,39 +978,62 @@ impl Editor {
         active
     }
 }
-fn annotation_target(
+fn on_selection_border(region: IntRect, p: IntPoint, tolerance: i32) -> bool {
+    if region.is_empty() {
+        return false;
+    }
+    let between = |value, start, end| (start..=end).contains(&value);
+    let near_edge = |value: i32, first, second| {
+        value.abs_diff(first).min(value.abs_diff(second)) <= tolerance as u32
+    };
+    (between(p.x, region.x, region.right()) && near_edge(p.y, region.y, region.bottom()))
+        || (between(p.y, region.y, region.bottom()) && near_edge(p.x, region.x, region.right()))
+}
+
+fn closest_annotation_handle(
+    item: &AnnotationItem,
+    p: IntPoint,
+    radius: i32,
+    endpoints_only: bool,
+) -> Option<EditHandle> {
+    if !item.kind.has_drawable_geometry() {
+        return None;
+    }
+    item_handles(item)
+        .into_iter()
+        .filter(|(_, handle)| !endpoints_only || matches!(handle, EditHandle::Endpoint(_)))
+        .filter_map(|(point, handle)| {
+            let distance =
+                (f64::from(p.x) - f64::from(point.x)).hypot(f64::from(p.y) - f64::from(point.y));
+            (distance <= f64::from(radius)).then_some((distance, handle))
+        })
+        .min_by(|(a, _), (b, _)| a.total_cmp(b))
+        .map(|(_, handle)| handle)
+}
+
+fn selected_annotation_handle(
     items: &[AnnotationItem],
     selected: Option<u64>,
+    p: IntPoint,
+    scale: f32,
+) -> Option<(&AnnotationItem, EditHandle)> {
+    let id = selected?;
+    let item = items.iter().find(|item| item.id == id)?;
+    closest_annotation_handle(item, p, px(8., scale), false).map(|handle| (item, handle))
+}
+
+fn annotation_target(
+    items: &[AnnotationItem],
     p: IntPoint,
     region: IntRect,
     scale: f32,
 ) -> Option<(&AnnotationItem, EditHandle)> {
-    let closest = |item: &AnnotationItem, radius: i32, endpoints_only: bool| {
-        if !item.kind.has_drawable_geometry() {
-            return None;
-        }
-        item_handles(item)
-            .into_iter()
-            .filter(|(_, handle)| !endpoints_only || matches!(handle, EditHandle::Endpoint(_)))
-            .filter_map(|(point, handle)| {
-                let distance = (f64::from(p.x) - f64::from(point.x))
-                    .hypot(f64::from(p.y) - f64::from(point.y));
-                (distance <= f64::from(radius)).then_some((distance, handle))
-            })
-            .min_by(|(a, _), (b, _)| a.total_cmp(b))
-            .map(|(_, handle)| handle)
-    };
-    if let Some(item) = items.iter().find(|item| Some(item.id) == selected)
-        && let Some(handle) = closest(item, px(8., scale), false)
-    {
-        return Some((item, handle));
-    }
     if !region.contains(p) {
         return None;
     }
     items.iter().rev().find_map(|item| {
         if matches!(item.kind, AnnotationKind::Arrow { .. })
-            && let Some(handle) = closest(item, px(9., scale), true)
+            && let Some(handle) = closest_annotation_handle(item, p, px(9., scale), true)
         {
             return Some((item, handle));
         }
@@ -974,16 +1050,21 @@ enum Flow {
 }
 pub fn run(
     snapshot: bs_platform::DesktopSnapshot,
+    mode: Mode,
+    english: bool,
     service: tokio::sync::mpsc::UnboundedSender<crate::commands::Command>,
     export: impl FnMut(Action, &mut SelectionImage, Option<RecognizedText>) -> Result<()>,
 ) -> Result<Option<(Action, SelectionImage)>> {
     let desktop = snapshot.bounds;
     let mut editor = Editor::new(Source::Desktop(snapshot), desktop, String::new());
+    editor.mode = mode;
+    editor.english = english;
     editor.candidates = bs_platform::capture_window_candidates(desktop);
+    let window = NativeWindow::popup(desktop, 0)?;
     session(
         editor,
-        NativeWindow::popup(desktop, 0)?,
-        Some(service),
+        window,
+        (mode == Mode::Normal).then_some(service),
         export,
     )
 }
@@ -994,13 +1075,21 @@ fn session(
     export: impl FnMut(Action, &mut SelectionImage, Option<RecognizedText>) -> Result<()>,
 ) -> Result<Option<(Action, SelectionImage)>> {
     let hwnd = window.0;
+    let restore_focus = s.mode != Mode::Normal;
+    let previous = unsafe { GetForegroundWindow() };
     let canvas = Canvas::new(s.screen)?;
     window.show(true);
     unsafe {
         SetFocus(hwnd);
         InvalidateRect(hwnd, null(), 0);
     }
-    message_loop(s, &window, canvas, service, export)
+    let result = message_loop(s, &window, canvas, service, export);
+    if restore_focus && !previous.is_null() && unsafe { GetForegroundWindow() } == hwnd {
+        unsafe {
+            SetForegroundWindow(previous);
+        }
+    }
+    result
 }
 
 fn message_loop(
@@ -1087,6 +1176,9 @@ fn message_loop(
                 } else if key == VK_ESCAPE {
                     return Ok(None);
                 }
+                if s.mode != Mode::Normal {
+                    continue;
+                }
                 if (s.translating || s.waiting) && key != VK_ESCAPE {
                     continue;
                 }
@@ -1109,6 +1201,7 @@ fn message_loop(
                 }
                 if !s.image.rect.is_empty() {
                     match (ctrl, key) {
+                        _ if s.pin_shortcut(ctrl, key) => flow = Flow::Done(Action::Pin),
                         (_, VK_RETURN) | (true, VK_C) => flow = Flow::Done(Action::Copy),
                         (true, VK_S) => flow = Flow::Done(Action::Save),
                         (false, VK_DELETE | VK_BACK) => s.delete_selected(),
@@ -1151,7 +1244,9 @@ fn message_loop(
                 }
             }
             WM_RBUTTONDOWN if is_main || s.edit.as_ref().is_some_and(|e| e.0 == msg.hwnd) => {
-                if s.translating || s.waiting {
+                if s.mode != Mode::Normal {
+                    return Ok(None);
+                } else if s.translating || s.waiting {
                     flow = Flow::Cancel;
                 } else if s.edit.is_some() {
                     s.finish_text(false);
@@ -1531,13 +1626,13 @@ mod tests {
                         post(WM_LBUTTONDOWN, 1, x, y);
                         post(WM_LBUTTONUP, 0, x, y);
                         let command = tokio::time::timeout(WAIT, commands.recv()).await.unwrap();
-                        let Some(Command::CaptureWork(CaptureWork::Recognize(png, mut reply))) =
+                        let Some(Command::CaptureWork(CaptureWork::Recognize(frame, mut reply))) =
                             command
                         else {
                             panic!("提取文字 did not submit a recognition request");
                         };
-                        let image = bs_core::validate_image_payload(&png).unwrap();
-                        assert_eq!((image.width, image.height), (520, 340));
+                        frame.validate_ocr_pixels().unwrap();
+                        assert_eq!((frame.width, frame.height), (520, 340));
                         if cancel {
                             post(WM_KEYDOWN, VK_ESCAPE as usize, 0, 0);
                             tokio::time::timeout(WAIT, reply.closed()).await.unwrap();
@@ -1795,5 +1890,62 @@ mod tests {
         e.finish_text(false);
         assert_eq!(e.image.document.items().len(), 2);
         super::super::win_scroll_host::test_native_layer(area);
+    }
+
+    #[test]
+    fn one_step_overlay_returns_on_drag_or_snap_and_cancels_on_escape_or_right_click() {
+        let bounds = IntRect::new(0, 0, 96, 96);
+        let start = IntPoint::new(12, 12);
+        let snapped = IntRect::new(4, 5, 60, 65);
+        let editor = |mode| {
+            let mut editor = Editor::new(
+                Source::Desktop(bs_platform::DesktopSnapshot {
+                    bounds,
+                    width: 96,
+                    height: 96,
+                    rgba: vec![255; 96 * 96 * 4],
+                }),
+                bounds,
+                String::new(),
+            );
+            editor.mode = mode;
+            editor
+        };
+        for (mode, action) in [
+            (Mode::QuickPin, Action::Pin),
+            (Mode::SilentOcr, Action::SilentOcr),
+        ] {
+            for (end, expected) in [
+                (start, snapped),
+                (IntPoint::new(50, 60), IntRect::new(12, 12, 38, 48)),
+            ] {
+                let mut s = editor(mode);
+                assert!(matches!(s.release_flow(), Flow::Continue));
+                s.drag = Some(Drag::Pending(start, Some(snapped)));
+                s.pointer = end;
+                s.release();
+                assert_eq!(s.image.rect, expected);
+                assert!(matches!(s.release_flow(), Flow::Done(found) if found == action));
+                assert!(s.toolbar().cells.is_empty());
+            }
+            for (msg, key) in [(WM_KEYDOWN, VK_ESCAPE as usize), (WM_RBUTTONDOWN, 0)] {
+                let s = editor(mode);
+                let window = NativeWindow::popup(bounds, WS_EX_NOACTIVATE).unwrap();
+                assert_ne!(unsafe { PostMessageW(window.0, msg, key, 0) }, 0);
+                let result =
+                    message_loop(s, &window, Canvas::new(bounds).unwrap(), None, |_, _, _| {
+                        panic!("cancel must never export a capture")
+                    })
+                    .unwrap();
+                assert!(result.is_none());
+            }
+        }
+        let mut normal = editor(Mode::Normal);
+        assert!(!normal.pin_shortcut(true, b'T' as u16));
+        normal.image.rect = snapped;
+        assert!(normal.pin_shortcut(true, b'T' as u16));
+        assert!(!normal.pin_shortcut(false, b'T' as u16));
+        normal.edit = Some(NativeWindow::popup(bounds, WS_EX_NOACTIVATE).unwrap());
+        assert!(!normal.pin_shortcut(true, b'T' as u16));
     }
 }

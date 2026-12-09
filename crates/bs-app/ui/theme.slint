@@ -229,6 +229,7 @@ export component CopyButton inherits IconChoiceButton {
     normal := Text { visible: false; text: root.label; font-size: Metrics.body-type; font-weight: 500; }
     done := Text { visible: false; text: I18n.t("已复制", "Copied"); font-size: Metrics.body-type; font-weight: 500; }
     revert := Timer { running: false; interval: 1400ms; triggered => { self.stop(); } }
+    public function reset-feedback() { revert.stop(); }
     activated => {
         if root.copy-requested() { revert.start(); revert.restart(); }
         else { revert.stop(); }

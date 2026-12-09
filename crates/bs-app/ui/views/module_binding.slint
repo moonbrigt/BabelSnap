@@ -10,7 +10,7 @@ export component ModuleBindingView inherits SettingCard {
     SettingRow {
         label: I18n.t("翻译模型", "Translation model");
         Badge {
-            max-width: 200px;
+            max-width: 300px;
             label: root.binding.unconfirmed ? I18n.t("待确认", "Needs confirmation")
                 : root.binding.translation == "" ? I18n.t("未绑定", "Unassigned") : root.binding.translation;
         }
@@ -22,7 +22,7 @@ export component ModuleBindingView inherits SettingCard {
     if root.capture: Divider {}
     if root.capture: SettingRow {
         label: I18n.t("OCR 模型", "OCR model");
-        Badge { max-width: 200px; label: root.binding.ocr == "" ? I18n.t("未绑定", "Unassigned") : root.binding.ocr; }
+        Badge { max-width: 300px; label: root.binding.ocr == "" ? I18n.t("未绑定", "Unassigned") : root.binding.ocr; }
         ActionButton { label: I18n.t("更换 OCR", "Switch OCR"); activated => { root.pool(PoolKind.ocr); } }
     }
     Divider {}

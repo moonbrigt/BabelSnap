@@ -8,7 +8,7 @@ use std::{
 use bs_core::{
     CoreError, GeneralSettings, HistoryEntry, HistoryQuery, HistoryRetention, LabsState,
     ModelAsset, ModelInstallState, ModelKind, ModelPoolState, ModelSource, ModuleBinding, ModuleId,
-    NewHistoryEntry, ProviderRegistry, UiLanguage, catalog::RAPID_MULTILANG,
+    NewHistoryEntry, ProviderRegistry, ResolvedBinding, UiLanguage, catalog::RAPID_MULTILANG,
 };
 use bs_docs::{DocsError, DocumentJobQueue};
 use bs_ocr::{OcrPoolRouter, RapidOcrSlot};
@@ -61,6 +61,11 @@ pub(crate) struct ModelFiles {
     unavailable: BTreeSet<String>,
 }
 
+pub(crate) struct EffectiveOcr<'a> {
+    pub binding: ResolvedBinding<'a>,
+    pub fallback: Option<(&'static str, &'static str)>,
+}
+
 impl AppSnapshot {
     pub(crate) fn model_ready(&self, asset: &ModelAsset) -> bool {
         matches!(
@@ -71,14 +76,16 @@ impl AppSnapshot {
                 || self.configured.contains(&asset.id))
     }
 
-    pub(crate) fn ocr_engine(&self, binding: &ModuleBinding) -> Option<(&str, &str)> {
-        let asset = self.pool.asset(binding.ocr_model_id.as_deref()?).ok()?;
-        if self.model_files.unavailable.contains(&asset.id)
-            && let Some(fallback) = OcrPoolRouter::missing_files_fallback(asset)
+    pub(crate) fn ocr_engine(&self, module: ModuleId) -> Option<EffectiveOcr<'_>> {
+        let binding = self.pool.resolve_module_ocr(module)?;
+        let fallback = if self.model_files.unavailable.contains(&binding.asset.id)
+            && (module != ModuleId::SilentOcr || binding.follows_default)
         {
-            return Some(fallback);
-        }
-        Some((&asset.id, &asset.name))
+            OcrPoolRouter::missing_files_fallback(binding.asset)
+        } else {
+            None
+        };
+        Some(EffectiveOcr { binding, fallback })
     }
 }
 
@@ -98,6 +105,7 @@ pub struct AppService {
     pub(crate) downloads: Arc<ModelDownloadService>,
     pub(crate) rapid_ocr: RapidOcrSlot,
     history: Mutex<Option<Arc<SqliteHistoryStore>>>,
+    http: Mutex<Option<Arc<TranslationHttpClient>>>,
     network: OnceLock<Arc<Network>>,
     pub(crate) documents: OnceLock<DocumentJobQueue>,
 }
@@ -130,6 +138,7 @@ impl AppService {
             downloads,
             rapid_ocr,
             history: Mutex::new(None),
+            http: Mutex::new(None),
             network: OnceLock::new(),
             documents: OnceLock::new(),
         };
@@ -137,12 +146,25 @@ impl AppService {
         Ok(service)
     }
 
+    pub(crate) fn translation_http(&self) -> AppResult<Arc<TranslationHttpClient>> {
+        let mut slot = self.http.lock().map_err(|_| StorageError::LockPoisoned)?;
+        if let Some(http) = slot.as_ref() {
+            return Ok(http.clone());
+        }
+        let timing = bs_platform::selection_diag::Timer::start();
+        let http = TranslationHttpClient::new().map(Arc::new);
+        timing.finish("client_init", if http.is_ok() { "ready" } else { "failed" });
+        let http = http?;
+        *slot = Some(http.clone());
+        Ok(http)
+    }
+
     pub(crate) fn network(&self) -> AppResult<Arc<Network>> {
         // The workbench can open and read local settings without initializing TLS.
         if let Some(network) = self.network.get() {
             return Ok(network.clone());
         }
-        let http = Arc::new(TranslationHttpClient::new()?);
+        let http = self.translation_http()?;
         let runtime = Arc::new(LocalLlamaRuntime::new(
             &self.paths.data_root,
             http.clone(),
@@ -248,7 +270,7 @@ impl AppService {
             }
         }
         if assets != pool.assets() {
-            pool = ModelPoolState::new(assets, pool.bindings().clone())?;
+            pool = pool.with_assets(assets)?;
         }
         let configured = self.secrets.configured_models(Some(pool.assets()))?;
         Ok(AppSnapshot {
@@ -256,10 +278,10 @@ impl AppService {
             selection: self.settings.selection()?,
             general: self.settings.general()?,
             labs: self.settings.labs()?,
+            unconfirmed_translation_modules: pool.unconfirmed_translation_modules().clone(),
             pool,
             model_files,
             configured,
-            unconfirmed_translation_modules: self.settings.unconfirmed_translation_modules()?,
         })
     }
 
@@ -328,16 +350,41 @@ impl AppService {
         binding: ModuleBinding,
         confirm_translation: bool,
     ) -> AppResult<()> {
+        self.select_module_binding_confirming(
+            binding,
+            confirm_translation.then_some(ModelKind::Translation),
+        )
+    }
+
+    pub(crate) fn select_module_binding_confirming(
+        &self,
+        binding: ModuleBinding,
+        confirm: Option<ModelKind>,
+    ) -> AppResult<()> {
         if binding.ocr_model_id != self.binding(binding.module_id)?.ocr_model_id
             && let Some(id) = &binding.ocr_model_id
         {
-            let snapshot = self.snapshot()?;
-            let asset = snapshot.pool.asset(id)?;
-            if asset.kind == ModelKind::Ocr && !snapshot.model_ready(asset) {
-                return Err(AppError::Message("ocr-not-ready"));
-            }
+            self.check_ocr_ready(id)?;
         }
-        self.settings.bind_module(binding, confirm_translation)?;
+        self.settings.bind_module_confirming(binding, confirm)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_global_default(&self, kind: ModelKind, id: &str) -> AppResult<()> {
+        if kind == ModelKind::Ocr {
+            self.check_ocr_ready(id)?;
+        }
+        self.settings
+            .update_pool(|pool| pool.with_default(kind, id))?;
+        Ok(())
+    }
+
+    fn check_ocr_ready(&self, id: &str) -> AppResult<()> {
+        let snapshot = self.snapshot()?;
+        let asset = snapshot.pool.asset(id)?;
+        if asset.kind == ModelKind::Ocr && !snapshot.model_ready(asset) {
+            return Err(AppError::Message("ocr-not-ready"));
+        }
         Ok(())
     }
 

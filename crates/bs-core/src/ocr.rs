@@ -127,6 +127,15 @@ pub fn validate_image_payload(bytes: &[u8]) -> Result<ImagePayloadMeta, CoreErro
         return Err(CoreError::InvalidImageFormat);
     };
     let (width, height) = dimensions.ok_or(CoreError::InvalidImageFormat)?;
+    validate_image_dimensions(width, height)?;
+    Ok(ImagePayloadMeta {
+        mime_type,
+        width,
+        height,
+    })
+}
+
+pub fn validate_image_dimensions(width: u32, height: u32) -> Result<(), CoreError> {
     if width == 0
         || height == 0
         || width > 16384
@@ -135,11 +144,7 @@ pub fn validate_image_payload(bytes: &[u8]) -> Result<ImagePayloadMeta, CoreErro
     {
         return Err(CoreError::InvalidImageSize);
     }
-    Ok(ImagePayloadMeta {
-        mime_type,
-        width,
-        height,
-    })
+    Ok(())
 }
 
 fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {

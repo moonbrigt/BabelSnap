@@ -513,12 +513,13 @@ fn bind_work(
             );
             let _ = slint::spawn_local(async move {
                 let result: Result<()> = async {
-                    let mut png = Vec::new();
-                    image::encode(&mut png, &snapshot)?;
                     if translate {
                         let (tx, rx) = oneshot::channel();
                         sender
-                            .send(Command::CaptureWork(CaptureWork::Translate(png, tx)))
+                            .send(Command::CaptureWork(CaptureWork::Translate(
+                                snapshot.clone(),
+                                tx,
+                            )))
                             .map_err(|_| "翻译服务已关闭")?;
                         let r = receive(rx).await?;
                         if let Some(ui) = weak.upgrade()
@@ -543,7 +544,10 @@ fn bind_work(
                     } else {
                         let (tx, rx) = oneshot::channel();
                         sender
-                            .send(Command::CaptureWork(CaptureWork::Recognize(png, tx)))
+                            .send(Command::CaptureWork(CaptureWork::Recognize(
+                                snapshot.clone(),
+                                tx,
+                            )))
                             .map_err(|_| "识别服务已关闭")?;
                         let text = receive(rx).await?;
                         if weak.upgrade().is_some_and(|ui| ui.window().is_visible()) {

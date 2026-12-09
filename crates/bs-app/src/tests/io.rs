@@ -20,7 +20,7 @@ fn configure(fixture: &Fixture, endpoint: &str, image: bool) {
         ))
         .unwrap();
     let mut binding = service.binding(MODULE).unwrap();
-    binding.translation_model_id = "openai-compatible".into();
+    binding.translation_model_id = Some("openai-compatible".into());
     if image {
         let mut vision = draft("cloud-vision-ocr", "cloud-vision-ocr", endpoint, KEY);
         vision.kind = ModelKind::Ocr;
@@ -62,7 +62,7 @@ async fn capture_translation_uses_only_capture_confirmation_and_records_capture_
         .unwrap();
     let mut binding = f.service.binding(ModuleId::Capture).unwrap();
     binding.ocr_model_id = Some("cloud-vision-ocr".into());
-    binding.translation_model_id = "openai-compatible".into();
+    binding.translation_model_id = Some("openai-compatible".into());
     binding.target_language = "en".into();
     f.service.select_module_binding(binding, true).unwrap();
     assert!(
@@ -73,7 +73,12 @@ async fn capture_translation_uses_only_capture_confirmation_and_records_capture_
             .contains(&ModuleId::IoTranslate)
     );
     let service = f.service.clone();
-    let job = tokio::spawn(async move { service.translate_capture(image()).await });
+    let frame = bs_platform::CapturedFrame {
+        width: 160,
+        height: 80,
+        rgba: [245, 245, 245, 255].repeat(160 * 80),
+    };
+    let job = tokio::spawn(async move { service.translate_capture(frame.into()).await });
     let mut ocr = accept_request(&server, "data:image/png;base64").await;
     reply(&mut ocr, OCR_REPLY).await;
     for _ in 0..2 {

@@ -1,0 +1,49 @@
+name: 问题反馈 / Bug Report
+description: 反馈程序报错、划词/截图异常或识别问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！项目正处于持续迭代阶段，请尽量提供复现步骤与脱敏诊断摘要，方便快速定位。
+  - type: input
+    id: version
+    attributes:
+      label: BabelSnap 版本
+      placeholder: 例如：v0.1.3
+    validations:
+      required: true
+  - type: dropdown
+    id: install-type
+    attributes:
+      label: 安装方式
+      options:
+        - 安装版（Setup.exe）
+        - 便携版（ZIP）
+        - 源码自行构建
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows 版本与显示器缩放
+      placeholder: 例如：Windows 11 24H2，4K 150% 缩放
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: |
+        1. 在哪个软件里做了什么操作
+        2. 预期表现是什么
+        3. 实际发生了什么（可附截图）
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏诊断摘要（可选，强烈建议）
+      description: 可在「实验室 → 开发者模式」复现问题后点击「复制诊断摘要」粘贴到下方（不含原文、译文、剪贴板内容或密钥）。
+      render: text

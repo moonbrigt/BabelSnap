@@ -40,8 +40,8 @@ pub use linux::{PlatformBundle, current_process_rss_bytes, cursor_position, proc
 pub use macos::{PlatformBundle, current_process_rss_bytes, cursor_position, process_rss_bytes};
 #[cfg(target_os = "windows")]
 pub use win::{
-    CaptureHideGuard, PlatformBundle, WindowsNativeOcr, capture_window_candidates,
-    clamp_window_position, current_process_rss_bytes, cursor_position,
+    CaptureHideGuard, PlatformBundle, ScrollTarget, ScrollWheelError, WindowsNativeOcr,
+    capture_window_candidates, clamp_window_position, current_process_rss_bytes, cursor_position,
     enable_per_monitor_dpi_awareness, exclude_window_from_capture, hide_window_for_capture,
     process_rss_bytes, trim_working_set,
 };
@@ -157,6 +157,17 @@ pub struct CapturedFrame {
     pub rgba: Vec<u8>,
 }
 
+impl CapturedFrame {
+    pub fn validate_ocr_pixels(&self) -> Result<(), bs_core::CoreError> {
+        bs_core::validate_image_dimensions(self.width, self.height)?;
+        let bytes = u64::from(self.width) * u64::from(self.height) * 4;
+        if u64::try_from(self.rgba.len()).ok() != Some(bytes) {
+            return Err(bs_core::CoreError::InvalidImageSize);
+        }
+        Ok(())
+    }
+}
+
 pub trait ScrollInjector {
     fn inject_wheel_delta(&self, delta: i32) -> Result<(), PlatformError>;
 }
@@ -171,6 +182,12 @@ pub trait NativeOcr {
     fn recognize_image(
         &self,
         image_bytes: &[u8],
+        language: &str,
+    ) -> Result<Vec<OcrLine>, PlatformError>;
+    #[cfg(windows)]
+    fn recognize_frame(
+        &self,
+        frame: &CapturedFrame,
         language: &str,
     ) -> Result<Vec<OcrLine>, PlatformError>;
 }
@@ -237,6 +254,15 @@ impl NativeOcr for PlatformBundle {
         return Ok(Vec::new());
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         return Err(PlatformError::Unsupported(NATIVE_OCR_UNAVAILABLE));
+    }
+
+    #[cfg(windows)]
+    fn recognize_frame(
+        &self,
+        frame: &CapturedFrame,
+        language: &str,
+    ) -> Result<Vec<OcrLine>, PlatformError> {
+        WindowsNativeOcr.recognize_frame(frame, language)
     }
 
     fn recognize_image(

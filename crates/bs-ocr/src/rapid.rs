@@ -10,6 +10,7 @@ use bs_core::{
         RAPID_BASE_FILES, RAPID_DIRECTORY, RAPID_MULTILANG, RapidOcrDownload, rapid_package,
     },
 };
+use bs_platform::CapturedFrame;
 use bs_providers::ProviderError;
 use tokio::sync::{Mutex, watch};
 
@@ -30,6 +31,10 @@ pub trait RapidOcrBackend: Send + Sync {
 
 pub trait RapidOcrSession: Send {
     fn recognize(&mut self, bytes: &[u8]) -> Result<Vec<OcrLine>, ProviderError>;
+
+    fn recognize_frame(&mut self, frame: &CapturedFrame) -> Result<Vec<OcrLine>, ProviderError> {
+        self.recognize(&crate::encode_frame(frame)?)
+    }
 }
 
 struct Resident {
@@ -178,6 +183,27 @@ impl RapidOcrSlot {
         model: &ModelAsset,
         image: Vec<u8>,
     ) -> Result<Vec<OcrLine>, ProviderError> {
+        self.run(model, move |session| session.recognize(&image))
+            .await
+    }
+
+    pub async fn recognize_frame(
+        &self,
+        model: &ModelAsset,
+        frame: Arc<CapturedFrame>,
+    ) -> Result<Vec<OcrLine>, ProviderError> {
+        frame.validate_ocr_pixels()?;
+        self.run(model, move |session| session.recognize_frame(&frame))
+            .await
+    }
+
+    async fn run(
+        &self,
+        model: &ModelAsset,
+        recognize: impl FnOnce(&mut dyn RapidOcrSession) -> Result<Vec<OcrLine>, ProviderError>
+        + Send
+        + 'static,
+    ) -> Result<Vec<OcrLine>, ProviderError> {
         let mut state = self.0.state.clone().lock_owned().await;
         let extension = model.provider_key == RAPID_MULTILANG;
         let files = self.resolve_files(model)?;
@@ -206,7 +232,7 @@ impl RapidOcrSlot {
                 slot.publish(Some(id));
             }
             let resident = state.resident.as_mut().expect("model was loaded");
-            let result = resident.session.recognize(&image);
+            let result = recognize(resident.session.as_mut());
             resident.last_used = Instant::now();
             result
         })

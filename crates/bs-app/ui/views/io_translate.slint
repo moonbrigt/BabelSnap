@@ -27,7 +27,7 @@ export component IoTranslateView inherits VerticalLayout {
     spacing: Metrics.group-gap;
     horizontal-stretch: 1;
     PageHeader {
-        title: I18n.t("输入输出翻译", "Input & output translation");
+        title: I18n.t("窗口翻译", "Window Translate");
         TabStrip {
             for label[index] in [I18n.t("文字", "Text"), I18n.t("图片", "Image"), I18n.t("文档", "Document")]: SegmentedTab {
                 label: label;
@@ -58,13 +58,17 @@ export component IoTranslateView inherits VerticalLayout {
             width: min(bar.width, self.preferred-width); height: Metrics.h-md;
             x: bar.stacked ? 0px : bar.width - self.width; y: bar.stacked ? 40px : 0px;
             spacing: 8px; cross-axis-alignment: center;
-            Badge { label: root.binding.translation; }
+            Badge {
+                max-width: 260px;
+                label: root.binding.unconfirmed ? I18n.t("待确认", "Needs confirmation") : root.binding.translation;
+            }
             ActionButton {
                 label: root.binding.unconfirmed ? I18n.t("重新确认", "Reconfirm") : I18n.t("更换模型", "Switch model");
                 enabled: root.ready;
                 activated => { root.show-models(); }
             }
             if root.active-tab == 1: ActionButton {
+                max-width: 270px;
                 label: root.binding.ocr == "" ? I18n.t("OCR 模型", "OCR model") : root.binding.ocr;
                 accessible-label: I18n.t("更换 OCR 模型", "Switch OCR model") + " · " + root.binding.ocr;
                 activated => { root.show-ocr-models(); }

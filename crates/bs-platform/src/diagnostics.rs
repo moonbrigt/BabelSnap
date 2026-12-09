@@ -63,7 +63,7 @@ pub fn start(data_root: &Path) -> io::Result<Session> {
 
 fn initialize(data_root: &Path, forced: bool, selection_stderr: bool) -> io::Result<Session> {
     SINK.set(Sink {
-        path: data_root.join("logs").join("diagnostics.log"),
+        path: log_path(data_root),
         forced: forced || selection_stderr,
         selection_stderr,
         disk_write_failed: AtomicBool::new(false),
@@ -76,6 +76,10 @@ fn initialize(data_root: &Path, forced: bool, selection_stderr: bool) -> io::Res
     .map_err(|_| io::Error::other("diagnostics already initialized"))?;
     set_developer(data_root, false)?;
     Ok(Session)
+}
+
+pub fn log_path(data_root: &Path) -> PathBuf {
+    data_root.join("logs").join("diagnostics.log")
 }
 
 pub fn set_developer(data_root: &Path, developer: bool) -> io::Result<()> {
@@ -252,6 +256,7 @@ pub fn model_key(model: &ModelAsset) -> &'static str {
 pub fn module_key(module: ModuleId) -> &'static str {
     match module {
         ModuleId::Capture => "capture",
+        ModuleId::SilentOcr => "silent-ocr",
         ModuleId::IoTranslate => "io-translate",
         ModuleId::SelectionTranslate => "selection-translate",
         ModuleId::History => "history",
@@ -322,6 +327,7 @@ impl Drop for Operation {
 #[derive(Clone, Copy)]
 pub enum ErrorCode {
     Ok,
+    Empty,
     Validation,
     ConfirmationRequired,
     Unauthorized,
@@ -342,6 +348,7 @@ impl ErrorCode {
     fn key(self) -> &'static str {
         match self {
             Self::Ok => "ok",
+            Self::Empty => "empty",
             Self::Validation => "validation",
             Self::ConfirmationRequired => "confirmation_required",
             Self::Unauthorized => "unauthorized",
@@ -509,8 +516,13 @@ impl Event {
                     OperationKind::Translate => ("translate", "chunks"),
                 };
                 let module = module.map_or("model_probe", module_key);
+                let stage = if module == "silent-ocr" {
+                    "ocr"
+                } else {
+                    "complete"
+                };
                 format!(
-                    "{subsystem} unix_ms={unix_ms} stage=complete module={module} engine={engine} {units}={count} elapsed_ms={} outcome={}\n",
+                    "{subsystem} unix_ms={unix_ms} stage={stage} module={module} engine={engine} {units}={count} elapsed_ms={} outcome={}\n",
                     elapsed.as_millis(),
                     outcome.key()
                 )
@@ -523,6 +535,76 @@ impl Event {
 mod tests {
     use super::*;
     use crate::selection_diag;
+    use bs_core::selection::GestureMiss;
+
+    #[test]
+    fn silent_ocr_diagnostics_have_only_sanitized_metadata() {
+        let event = Event(EventData::Operation {
+            kind: OperationKind::Ocr,
+            module: Some(ModuleId::SilentOcr),
+            engine: bs_core::catalog::WINDOWS_NATIVE_OCR,
+            count: 2,
+            elapsed: Duration::from_millis(15),
+            outcome: ErrorCode::Ok,
+        });
+        assert_eq!(
+            event.line(SystemTime::UNIX_EPOCH),
+            format!(
+                "ocr unix_ms=0 stage=ocr module=silent-ocr engine={} lines=2 elapsed_ms=15 outcome=ok\n",
+                bs_core::catalog::WINDOWS_NATIVE_OCR
+            )
+        );
+    }
+
+    #[test]
+    fn gesture_no_match_reasons_are_serialized_as_fixed_tokens() {
+        for (reason, token) in [
+            (GestureMiss::MissingStart, "missing_start"),
+            (GestureMiss::ShortDrag, "short_drag"),
+            (GestureMiss::Modifier, "modifier"),
+            (GestureMiss::WindowChanged, "window_changed"),
+            (GestureMiss::Blocked, "blocked"),
+            (GestureMiss::TargetUnavailable, "target_unavailable"),
+            (GestureMiss::Incomplete, "incomplete"),
+        ] {
+            let line = selection_diag::gesture_miss_event(reason, Instant::now())
+                .line(SystemTime::UNIX_EPOCH);
+            let (prefix, outcome) = line.split_once(" outcome=").unwrap();
+            let elapsed = prefix
+                .strip_prefix("selection unix_ms=0 stage=gesture elapsed_ms=")
+                .unwrap();
+            assert!(elapsed.parse::<u128>().is_ok());
+            assert_eq!(outcome, format!("no_match_{token}\n"));
+        }
+    }
+
+    #[test]
+    fn focus_check_serializes_only_allowlisted_reason_tokens() {
+        for token in [
+            "foreground_changed",
+            "native_focus_changed",
+            "uia_focus_missing",
+            "uia_element_changed",
+            "uia_compare_error",
+            "cancelled",
+            "protected",
+        ] {
+            let line = selection_diag::event("focus_check", token, Instant::now())
+                .line(SystemTime::UNIX_EPOCH);
+            let (prefix, outcome) = line.split_once(" outcome=").unwrap();
+            assert!(
+                prefix
+                    .strip_prefix("selection unix_ms=0 stage=focus_check elapsed_ms=")
+                    .unwrap()
+                    .parse::<u128>()
+                    .is_ok()
+            );
+            assert_eq!(outcome, format!("{token}\n"));
+        }
+        let line = selection_diag::event("focus_check", "private window title", Instant::now())
+            .line(SystemTime::UNIX_EPOCH);
+        assert!(line.ends_with(" outcome=unknown\n"));
+    }
 
     #[test]
     fn selection_stderr_is_opt_in_and_disk_failures_preserve_recent_events() {
@@ -542,7 +624,18 @@ mod tests {
                 record(|| Event::windows(1, Duration::ZERO));
                 thread::sleep(Duration::from_millis(5));
             }
+            for (stage, outcome) in [
+                ("client_init", "ready"),
+                ("client_ready", "ready"),
+                ("provider", "ok"),
+                ("popup_show", "shown"),
+            ] {
+                selection_diag::Timer::start().finish(stage, outcome);
+            }
             stop(&mut sink.worker.lock().unwrap());
+            for stage in ["client_init", "client_ready", "provider", "popup_show"] {
+                assert!(recent().contains(&format!("stage={stage} elapsed_ms=")));
+            }
             assert!(recent().contains("selection "));
             assert!(recent().contains("capture "));
             assert!(disk_write_failed());
@@ -573,8 +666,18 @@ mod tests {
                 assert!(!stderr.is_empty());
                 assert!(stderr.lines().all(|line| {
                     line.starts_with("selection unix_ms=")
-                        && line.contains("stage=gesture elapsed_ms=")
-                        && line.ends_with("outcome=allowed")
+                        && [
+                            ("gesture", "allowed"),
+                            ("client_init", "ready"),
+                            ("client_ready", "ready"),
+                            ("provider", "ok"),
+                            ("popup_show", "shown"),
+                        ]
+                        .iter()
+                        .any(|(stage, outcome)| {
+                            line.contains(&format!("stage={stage} elapsed_ms="))
+                                && line.ends_with(&format!("outcome={outcome}"))
+                        })
                 }));
             } else {
                 assert!(stderr.is_empty());

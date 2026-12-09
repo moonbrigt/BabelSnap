@@ -27,7 +27,9 @@ impl ForegroundAppInfo {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionInput {
-    Down,
+    Down {
+        held: bool,
+    },
     OtherButtonDown,
     /// A selection owner reported a completed selection (XFixes).
     Selected {
@@ -36,9 +38,30 @@ pub enum SelectionInput {
     Up {
         held: bool,
     },
-    Released(HoldModifier),
+    Modifier {
+        key: HoldModifier,
+        pressed: bool,
+    },
     Copy,
     Hotkey,
+}
+impl SelectionInput {
+    pub fn completes_gesture(self) -> bool {
+        matches!(
+            self,
+            Self::Up { .. } | Self::Selected { .. } | Self::Copy | Self::Hotkey
+        )
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureMiss {
+    MissingStart,
+    ShortDrag,
+    Modifier,
+    WindowChanged,
+    Blocked,
+    TargetUnavailable,
+    Incomplete,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionKind {
@@ -56,6 +79,11 @@ struct Gesture {
     point: IntPoint,
     time: u64,
 }
+struct DragStart {
+    point: IntPoint,
+    modifier_participated: bool,
+    released_at: Option<u64>,
+}
 impl Gesture {
     fn recent(&self, now: u64, window: u64) -> bool {
         now.checked_sub(self.time).is_some_and(|dt| dt <= window)
@@ -70,11 +98,9 @@ fn distance(a: IntPoint, b: IntPoint) -> u64 {
 pub struct SelectionTriggerStateMachine {
     pid: u32,
     process: String,
-    down: Option<IntPoint>,
+    down: Option<DragStart>,
     click: Option<Gesture>,
     copy: Option<Gesture>,
-    released: Option<Gesture>,
-    pending: Option<Gesture>,
 }
 impl SelectionTriggerStateMachine {
     pub fn handle(
@@ -84,11 +110,11 @@ impl SelectionTriggerStateMachine {
         input: SelectionInput,
         point: IntPoint,
         now: u64,
-    ) -> Option<SelectionAction> {
+    ) -> Result<Option<SelectionAction>, GestureMiss> {
         use SelectionTriggerMode::*;
         if !app.allowed(settings) {
             *self = Self::default();
-            return None;
+            return Err(GestureMiss::Blocked);
         }
         if self.pid != app.pid || !self.process.eq_ignore_ascii_case(&app.process_name) {
             *self = Self {
@@ -99,72 +125,74 @@ impl SelectionTriggerStateMachine {
         }
         let current = Gesture { point, time: now };
         let kind = match input {
-            SelectionInput::Down => {
-                self.down = Some(point);
-                self.pending = None;
-                self.released = None;
-                return None;
+            SelectionInput::Down { held } => {
+                self.down = Some(DragStart {
+                    point,
+                    modifier_participated: held,
+                    released_at: None,
+                });
+                return Ok(None);
             }
             SelectionInput::Up { held } => {
-                let drag = distance(self.down.take()?, point) >= 64;
+                let down = self.down.take().ok_or(GestureMiss::MissingStart)?;
+                let drag = distance(down.point, point) >= 64;
                 let double = self
                     .click
                     .take()
                     .is_some_and(|g| g.recent(now, 400) && distance(g.point, point) <= 36);
                 if !drag && !double {
                     self.click = Some(current);
-                    return None;
+                    return Err(GestureMiss::ShortDrag);
                 }
                 match settings.mode {
                     HoldModifierDrag
                         if !held
-                            && !self
-                                .released
-                                .take()
-                                .is_some_and(|g| g.recent(now, MODIFIER_RELEASE_GRACE_MS)) =>
+                            && !down.modifier_participated
+                            && !down
+                                .released_at
+                                .and_then(|time| now.checked_sub(time))
+                                .is_some_and(|elapsed| elapsed <= MODIFIER_RELEASE_GRACE_MS) =>
                     {
-                        self.pending = Some(current);
-                        return None;
+                        return Err(GestureMiss::Modifier);
                     }
                     HoldModifierDrag | AutoOnSelect => ActionKind::Translate,
                     SelectionHoverIcon => ActionKind::Hover,
-                    _ => return None,
+                    _ => return Err(GestureMiss::Incomplete),
                 }
             }
-            SelectionInput::Released(key)
+            SelectionInput::Modifier { key, pressed }
                 if settings.mode == HoldModifierDrag && key == settings.hold_modifier =>
             {
-                if self.down.is_some() {
-                    self.released = Some(current);
+                if let Some(down) = &mut self.down {
+                    if pressed {
+                        down.modifier_participated = true;
+                    } else {
+                        down.released_at = Some(now);
+                    }
                 }
-                return self
-                    .pending
-                    .take()
-                    .filter(|g| g.recent(now, MODIFIER_RELEASE_GRACE_MS))
-                    .map(|g| SelectionAction {
-                        kind: ActionKind::Translate,
-                        position: g.point,
-                    });
+                return Ok(None);
             }
             SelectionInput::Selected { held } => match settings.mode {
                 HoldModifierDrag if held => ActionKind::Translate,
+                HoldModifierDrag => return Err(GestureMiss::Modifier),
                 AutoOnSelect => ActionKind::Translate,
                 SelectionHoverIcon => ActionKind::Hover,
-                _ => return None,
+                _ => return Err(GestureMiss::Incomplete),
             },
             SelectionInput::Copy if settings.mode == DoubleCtrlC => {
                 if !self.copy.take().is_some_and(|g| g.recent(now, 400)) {
                     self.copy = Some(current);
-                    return None;
+                    return Err(GestureMiss::Incomplete);
                 }
                 ActionKind::DirectCopy
             }
             SelectionInput::Hotkey if settings.mode == SelectThenHotkey => ActionKind::Translate,
-            _ => return None,
+            _ if input.completes_gesture() => return Err(GestureMiss::Incomplete),
+            _ => return Ok(None),
         };
-        Some(SelectionAction {
+        Ok(Some(SelectionAction {
             kind,
             position: point,
-        })
+        }))
     }
 }

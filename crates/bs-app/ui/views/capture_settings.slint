@@ -10,10 +10,14 @@ export component CaptureSettingsView inherits VerticalLayout {
     in property <string> hotkey;
     in property <bool> registered;
     in property <string> warning;
-    in property <bool> warning-in-toast;
+    in property <string> quick-hotkey;
+    in property <bool> quick-registered;
+    in property <string> quick-warning;
     in property <bool> hide-main;
     in-out property <bool> recording;
+    in-out property <bool> quick-recording;
     callback record(string); callback hide(bool);
+    callback record-quick(string);
     callback capture-now(); callback pool(PoolKind); callback target(int);
     spacing: Metrics.group-gap;
     PageHeader {
@@ -32,14 +36,27 @@ export component CaptureSettingsView inherits VerticalLayout {
             SettingCard {
                 title: I18n.t("快捷键与行为", "Shortcut and behavior");
                 SettingRow {
-                    label: I18n.t("全局快捷键", "Global shortcut");
-                    details: root.recording ? I18n.t("Esc 取消 · Backspace 清除", "Esc to cancel · Backspace to clear")
-                        : root.warning-in-toast ? "" : root.warning;
+                    label: I18n.t("截图", "Capture");
+                    details: root.warning != "" ? root.warning
+                        : I18n.t("框选屏幕后显示工具栏，可标注、译图、识别或钉图", "Select a region to annotate, translate, recognize text, or pin.");
                     HotkeyRecorder {
                         shortcut: root.hotkey;
                         active-dot: root.registered;
                         recording <=> root.recording;
                         recorded(key) => { root.record(key); }
+                    }
+                }
+                Divider {}
+                SettingRow {
+                    label: I18n.t("快速钉图", "Quick pin");
+                    details: root.quick-warning != "" ? root.quick-warning
+                        : I18n.t("框选松手后直接置顶贴在屏幕上（普通截图内也可按 Ctrl+T）", "Release to pin the region on top. In normal capture, use Ctrl+T.");
+                    HotkeyRecorder {
+                        shortcut: root.quick-hotkey;
+                        active-dot: root.quick-registered;
+                        can-clear: true;
+                        recording <=> root.quick-recording;
+                        recorded(key) => { root.record-quick(key); }
                     }
                 }
                 Divider {}

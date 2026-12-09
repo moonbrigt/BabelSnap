@@ -70,7 +70,9 @@ impl ModelAsset {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleBinding {
     pub module_id: ModuleId,
-    pub translation_model_id: String,
+    #[serde(default)]
+    pub translation_model_id: Option<String>,
+    #[serde(default)]
     pub ocr_model_id: Option<String>,
     pub source_language: String,
     pub target_language: String,
@@ -83,32 +85,77 @@ impl ModuleBinding {
         ModuleId::SelectionTranslate,
     ];
 
+    pub fn supports(module: ModuleId, kind: ModelKind) -> bool {
+        match kind {
+            ModelKind::Translation => Self::MODULES.contains(&module),
+            ModelKind::Ocr => matches!(
+                module,
+                ModuleId::Capture | ModuleId::IoTranslate | ModuleId::SilentOcr
+            ),
+        }
+    }
+
+    pub fn model_id(&self, kind: ModelKind) -> Option<&str> {
+        match kind {
+            ModelKind::Translation => self.translation_model_id.as_deref(),
+            ModelKind::Ocr => self.ocr_model_id.as_deref(),
+        }
+    }
+
     pub fn default_for(module_id: ModuleId) -> Result<Self, CoreError> {
-        if !Self::MODULES.contains(&module_id) {
+        if !Self::MODULES.contains(&module_id) && module_id != ModuleId::SilentOcr {
             return Err(CoreError::InvalidBinding);
         }
         Ok(Self {
             module_id,
-            // Prefer a mainland-direct engine with no key or resident model.
-            translation_model_id: "volcengine-free".into(),
-            ocr_model_id: (module_id != ModuleId::SelectionTranslate).then(|| {
-                if cfg!(windows) {
-                    WINDOWS_NATIVE_OCR
-                } else {
-                    RAPID_DEFAULT
-                }
-                .into()
-            }),
+            translation_model_id: None,
+            ocr_model_id: None,
             source_language: "auto".into(),
             target_language: "zh-Hans".into(),
         })
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelDefaults {
+    pub default_translation_binding: Option<String>,
+    pub default_ocr_binding: Option<String>,
+}
+
+impl ModelDefaults {
+    pub fn binding(&self, kind: ModelKind) -> &str {
+        match kind {
+            // Prefer a mainland-direct engine with no key or resident model.
+            ModelKind::Translation => self
+                .default_translation_binding
+                .as_deref()
+                .unwrap_or("volcengine-free"),
+            ModelKind::Ocr => self
+                .default_ocr_binding
+                .as_deref()
+                .unwrap_or(if cfg!(windows) {
+                    WINDOWS_NATIVE_OCR
+                } else {
+                    RAPID_DEFAULT
+                }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedBinding<'a> {
+    pub asset: &'a ModelAsset,
+    pub follows_default: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelPoolState {
     assets: Vec<ModelAsset>,
     bindings: BTreeMap<ModuleId, ModuleBinding>,
+    defaults: ModelDefaults,
+    unconfirmed: BTreeSet<ModuleId>,
+    unconfirmed_ocr: BTreeSet<ModuleId>,
 }
 
 impl Default for ModelPoolState {
@@ -121,28 +168,58 @@ impl Default for ModelPoolState {
 impl ModelPoolState {
     pub fn new(
         assets: Vec<ModelAsset>,
-        mut bindings: BTreeMap<ModuleId, ModuleBinding>,
+        bindings: BTreeMap<ModuleId, ModuleBinding>,
     ) -> Result<Self, CoreError> {
+        Self::from_settings(assets, bindings, ModelDefaults::default(), BTreeSet::new())
+    }
+
+    pub fn from_settings(
+        assets: Vec<ModelAsset>,
+        mut bindings: BTreeMap<ModuleId, ModuleBinding>,
+        defaults: ModelDefaults,
+        unconfirmed: BTreeSet<ModuleId>,
+    ) -> Result<Self, CoreError> {
+        for module in ModuleBinding::MODULES
+            .into_iter()
+            .chain([ModuleId::SilentOcr])
+        {
+            if let std::collections::btree_map::Entry::Vacant(entry) = bindings.entry(module) {
+                entry.insert(ModuleBinding::default_for(module)?);
+            }
+        }
+        let pool = Self {
+            assets,
+            bindings,
+            defaults,
+            unconfirmed: BTreeSet::new(),
+            unconfirmed_ocr: BTreeSet::new(),
+        }
+        .with_unconfirmed(unconfirmed)?;
+        pool.validate()?;
+        Ok(pool)
+    }
+
+    fn validate(&self) -> Result<(), CoreError> {
         let mut ids = BTreeSet::new();
-        if assets
+        if self
+            .assets
             .iter()
             .any(|asset| asset.id.trim().is_empty() || !ids.insert(&asset.id))
         {
             return Err(CoreError::InvalidModelId);
         }
-        for module in ModuleBinding::MODULES {
-            if let std::collections::btree_map::Entry::Vacant(entry) = bindings.entry(module) {
-                entry.insert(ModuleBinding::default_for(module)?);
+        for kind in [ModelKind::Translation, ModelKind::Ocr] {
+            if !self.matches_kind(self.defaults.binding(kind), kind) {
+                return Err(CoreError::InvalidBinding);
             }
         }
-        let pool = Self { assets, bindings };
-        for (&module, binding) in &pool.bindings {
+        for (&module, binding) in &self.bindings {
             if module != binding.module_id {
                 return Err(CoreError::InvalidBinding);
             }
-            pool.validate_binding(binding)?;
+            self.validate_binding(binding)?;
         }
-        Ok(pool)
+        Ok(())
     }
 
     pub fn assets(&self) -> &[ModelAsset] {
@@ -153,6 +230,97 @@ impl ModelPoolState {
         &self.bindings
     }
 
+    pub fn defaults(&self) -> &ModelDefaults {
+        &self.defaults
+    }
+
+    pub fn unconfirmed_translation_modules(&self) -> &BTreeSet<ModuleId> {
+        &self.unconfirmed
+    }
+
+    pub fn with_unconfirmed(mut self, modules: BTreeSet<ModuleId>) -> Result<Self, CoreError> {
+        if !modules.iter().all(|id| ModuleBinding::MODULES.contains(id)) {
+            return Err(CoreError::InvalidBinding);
+        }
+        self.unconfirmed = modules;
+        Ok(self)
+    }
+
+    pub fn unconfirmed_ocr_modules(&self) -> &BTreeSet<ModuleId> {
+        &self.unconfirmed_ocr
+    }
+
+    pub fn with_unconfirmed_ocr(mut self, modules: BTreeSet<ModuleId>) -> Result<Self, CoreError> {
+        if !modules
+            .iter()
+            .all(|&module| ModuleBinding::supports(module, ModelKind::Ocr))
+        {
+            return Err(CoreError::InvalidBinding);
+        }
+        self.unconfirmed_ocr = modules;
+        Ok(self)
+    }
+
+    pub fn with_default(&self, kind: ModelKind, id: &str) -> Result<Self, CoreError> {
+        if !self.matches_kind(id, kind) {
+            return Err(CoreError::InvalidBinding);
+        }
+        let mut pool = self.clone();
+        match kind {
+            ModelKind::Translation => pool.defaults.default_translation_binding = Some(id.into()),
+            ModelKind::Ocr => pool.defaults.default_ocr_binding = Some(id.into()),
+        }
+        Ok(pool)
+    }
+
+    pub fn with_assets(&self, assets: Vec<ModelAsset>) -> Result<Self, CoreError> {
+        Self::from_settings(
+            assets,
+            self.bindings.clone(),
+            self.defaults.clone(),
+            self.unconfirmed.clone(),
+        )?
+        .with_unconfirmed_ocr(self.unconfirmed_ocr.clone())
+    }
+
+    pub fn resolve_module_translation(&self, module: ModuleId) -> Option<ResolvedBinding<'_>> {
+        if !ModuleBinding::MODULES.contains(&module) || self.unconfirmed.contains(&module) {
+            return None;
+        }
+        let id = self.bindings.get(&module)?.translation_model_id.as_deref();
+        self.resolve(ModelKind::Translation, id)
+    }
+
+    pub fn resolve_module_ocr(&self, module: ModuleId) -> Option<ResolvedBinding<'_>> {
+        if !ModuleBinding::supports(module, ModelKind::Ocr)
+            || self.unconfirmed_ocr.contains(&module)
+        {
+            return None;
+        }
+        let id = self.bindings.get(&module)?.ocr_model_id.as_deref();
+        let resolved = self.resolve(ModelKind::Ocr, id)?;
+        // Recovered translation modules may still use offline OCR while awaiting confirmation.
+        if resolved.follows_default
+            && self.unconfirmed.contains(&module)
+            && (matches!(
+                resolved.asset.source,
+                ModelSource::Cloud | ModelSource::Free
+            ) || resolved.asset.endpoint.is_some())
+        {
+            return None;
+        }
+        Some(resolved)
+    }
+
+    fn resolve(&self, kind: ModelKind, id: Option<&str>) -> Option<ResolvedBinding<'_>> {
+        Some(ResolvedBinding {
+            asset: self
+                .asset(id.unwrap_or_else(|| self.defaults.binding(kind)))
+                .ok()?,
+            follows_default: id.is_none(),
+        })
+    }
+
     pub fn asset(&self, id: &str) -> Result<&ModelAsset, CoreError> {
         self.assets
             .iter()
@@ -160,18 +328,19 @@ impl ModelPoolState {
             .ok_or(CoreError::UnknownModel)
     }
 
+    fn matches_kind(&self, id: &str, kind: ModelKind) -> bool {
+        self.asset(id).is_ok_and(|asset| asset.kind == kind)
+    }
+
     fn validate_binding(&self, binding: &ModuleBinding) -> Result<(), CoreError> {
-        let valid_ocr = match (binding.module_id, binding.ocr_model_id.as_deref()) {
-            (ModuleId::SelectionTranslate, None) => true,
-            (ModuleId::Capture | ModuleId::IoTranslate, Some(id)) => self
-                .asset(id)
-                .is_ok_and(|asset| asset.kind == ModelKind::Ocr),
-            _ => false,
-        };
-        if !valid_ocr
-            || !self
-                .asset(&binding.translation_model_id)
-                .is_ok_and(|asset| asset.kind == ModelKind::Translation)
+        let module = binding.module_id;
+        if (!ModuleBinding::MODULES.contains(&module) && module != ModuleId::SilentOcr)
+            || binding.ocr_model_id.as_deref().is_some_and(|id| {
+                module == ModuleId::SelectionTranslate || !self.matches_kind(id, ModelKind::Ocr)
+            })
+            || binding.translation_model_id.as_deref().is_some_and(|id| {
+                module == ModuleId::SilentOcr || !self.matches_kind(id, ModelKind::Translation)
+            })
             || binding.source_language.trim().is_empty()
             || !matches!(
                 binding.target_language.as_str(),
@@ -209,7 +378,7 @@ impl ModelPoolState {
             }
             assets.push(asset);
         }
-        Self::new(assets, self.bindings.clone())
+        self.with_assets(assets)
     }
 
     pub fn remove_custom_asset(&self, id: &str) -> Result<Self, CoreError> {
@@ -217,17 +386,51 @@ impl ModelPoolState {
         if asset.is_built_in || asset.is_mandatory {
             return Err(CoreError::BuiltInModel);
         }
+        let kind = asset.kind;
         let mut pool = self.clone();
         pool.assets.retain(|asset| asset.id != id);
+        let default = match kind {
+            ModelKind::Translation => &mut pool.defaults.default_translation_binding,
+            ModelKind::Ocr => &mut pool.defaults.default_ocr_binding,
+        };
+        if default.as_deref() == Some(id) {
+            *default = None;
+        }
+        let fallback = pool.asset(pool.defaults.binding(kind))?;
+        if matches!(
+            asset.source,
+            ModelSource::LocalManaged | ModelSource::LocalExternal
+        ) && matches!(fallback.source, ModelSource::Cloud | ModelSource::Free)
+        {
+            let guard = match kind {
+                ModelKind::Translation => &mut pool.unconfirmed,
+                ModelKind::Ocr => &mut pool.unconfirmed_ocr,
+            };
+            guard.extend(self.modules_using_asset(asset));
+        }
         for binding in pool.bindings.values_mut() {
-            let default = ModuleBinding::default_for(binding.module_id)?;
-            if binding.translation_model_id == id {
-                binding.translation_model_id = default.translation_model_id;
-            }
-            if binding.ocr_model_id.as_deref() == Some(id) {
-                binding.ocr_model_id = default.ocr_model_id;
+            let model_id = match kind {
+                ModelKind::Translation => &mut binding.translation_model_id,
+                ModelKind::Ocr => &mut binding.ocr_model_id,
+            };
+            if model_id.as_deref() == Some(id) {
+                *model_id = None;
             }
         }
-        Self::new(pool.assets, pool.bindings)
+        pool.validate()?;
+        Ok(pool)
+    }
+
+    pub fn modules_using_asset<'a>(
+        &'a self,
+        asset: &'a ModelAsset,
+    ) -> impl Iterator<Item = ModuleId> + 'a {
+        self.bindings.values().filter_map(move |binding| {
+            let id = binding
+                .model_id(asset.kind)
+                .unwrap_or_else(|| self.defaults.binding(asset.kind));
+            (ModuleBinding::supports(binding.module_id, asset.kind) && id == asset.id)
+                .then_some(binding.module_id)
+        })
     }
 }

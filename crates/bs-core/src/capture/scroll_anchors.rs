@@ -12,7 +12,7 @@ fn detailed(row: &[u8]) -> bool {
     let mut edges = 0;
     let mut next = 1;
     for x in 1..pixels.len() {
-        if x >= next && (0..3).any(|c| pixels[x][c].abs_diff(pixels[x - 1][c]) >= 10) {
+        if x >= next && (0..3).any(|c| pixels[x][c].abs_diff(pixels[x - 1][c]) >= 5) {
             edges += 1;
             if edges == 4 {
                 return true;
@@ -80,7 +80,14 @@ pub(super) fn exact(
     let a = Rows::new(previous, span);
     let b = Rows::new(next, span);
     let h = a.hashes.len();
-    let mut fixed_top = a
+    if let Some(body) = known {
+        return if a.pixels[body.clone()] == b.pixels[body.clone()] {
+            Some((ScrollMatchOutcome::Stationary, None))
+        } else {
+            search(&a, &b, body.clone())
+        };
+    }
+    let fixed_top = a
         .hashes
         .iter()
         .zip(&b.hashes)
@@ -98,26 +105,19 @@ pub(super) fn exact(
         .count();
     // Limit provisional chrome so that white gaps touching either edge cannot
     // remove all the moving content from the search.
-    fixed_top = fixed_top.min(h / 3);
-    let detected = fixed_top..h - fixed_bottom.min(h / 3);
-    if let Some(body) = known
-        && *body != detected
-        && let Some(result) = search(&a, &b, body.clone())
-    {
-        return Some(result);
-    }
+    let detected = fixed_top.min(h / 3)..h - fixed_bottom.min(h / 3);
     search(&a, &b, detected)
 }
 
 fn search(a: &Rows<'_>, b: &Rows<'_>, body: Range<usize>) -> Option<Match> {
     let h = a.hashes.len();
     let mut locations = HashMap::<u64, Vec<usize>>::new();
-    for (y, hash) in a.hashes.iter().copied().enumerate() {
-        locations.entry(hash).or_default().push(y);
+    for y in body.clone() {
+        locations.entry(a.hashes[y]).or_default().push(y);
     }
     let mut votes = vec![0u32; h * 2];
-    for (y, hash) in b.hashes.iter().enumerate() {
-        if let Some(rows) = locations.get(hash)
+    for y in body.clone() {
+        if let Some(rows) = locations.get(&b.hashes[y])
             && rows.len() <= 24
         {
             for pos in rows {

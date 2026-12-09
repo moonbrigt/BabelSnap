@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod popup_dismiss;
 mod queue;
 mod settings;
 #[cfg(test)]
@@ -9,10 +11,13 @@ use crate::{
 };
 use bs_core::{
     ModelKind, ModuleId, SelectionSettings, SelectionTriggerMode,
-    selection::{ActionKind, SelectionInput, SelectionTriggerStateMachine},
+    selection::{
+        ActionKind, ForegroundAppInfo, GestureMiss, SelectionInput, SelectionTriggerStateMachine,
+    },
 };
 use bs_platform::{
     GlobalHotkeyHost, PlatformError, SelectionHookHost, SelectionSample, SelectionTarget,
+    selection_diag,
 };
 pub(crate) use queue::{Display, Status, Update};
 use queue::{Queue, Request};
@@ -215,7 +220,7 @@ impl Coordinator {
                             return Err(AppError::Message("selection-translation-failed"));
                         }
                         let mut binding = snapshot.pool.bindings()[&MODULE].clone();
-                        binding.translation_model_id.clone_from(model_id);
+                        binding.translation_model_id = Some(model_id.clone());
                         service.select_module_binding(binding, true)?;
                         true
                     } else {
@@ -249,8 +254,8 @@ impl Coordinator {
         };
         if matches!(
             sample.input,
-            SelectionInput::Down | SelectionInput::OtherButtonDown
-        ) && (self.hover.is_some() || self.queue.request.is_some())
+            SelectionInput::Down { .. } | SelectionInput::OtherButtonDown
+        ) && (self.hover.is_some() || (!cfg!(windows) && self.queue.request.is_some()))
         {
             emit(Display::Outside(sample.point));
         }
@@ -267,6 +272,9 @@ impl Coordinator {
         let Some(app) = info else {
             self.machine = Default::default();
             self.gesture_target = None;
+            if sample.input.completes_gesture() {
+                selection_diag::gesture_miss(GestureMiss::TargetUnavailable, sample.time);
+            }
             if sample.input == SelectionInput::Hotkey {
                 emit(Display::notice("selection-target"));
             }
@@ -278,13 +286,22 @@ impl Coordinator {
         &mut self,
         service: &Arc<AppService>,
         sample: SelectionSample,
-        app: bs_core::selection::ForegroundAppInfo,
+        mut app: ForegroundAppInfo,
         emit: &impl Fn(Display),
     ) -> AppResult<()> {
         let Some(settings) = &self.settings else {
             return Ok(());
         };
-        if self.gesture_target != Some(sample.target) {
+        let previous = self.gesture_target;
+        let same_process_drag = settings.mode == SelectionTriggerMode::HoldModifierDrag
+            && matches!(
+                sample.input,
+                SelectionInput::Up { .. } | SelectionInput::Modifier { .. }
+            )
+            && previous.is_some_and(|target| target.pid != 0 && target.pid == sample.target.pid);
+        let window_changed =
+            previous.is_some_and(|target| target != sample.target) && !same_process_drag;
+        if previous != Some(sample.target) && !same_process_drag {
             self.machine = Default::default();
             self.gesture_target = Some(sample.target);
         }
@@ -292,22 +309,25 @@ impl Coordinator {
             .time
             .saturating_duration_since(self.origin)
             .as_millis() as u64;
-        let Some(action) = self
+        let action = match self
             .machine
             .handle(settings, &app, sample.input, sample.point, time)
-        else {
-            if matches!(
-                sample.input,
-                SelectionInput::Up { .. }
-                    | SelectionInput::Selected { .. }
-                    | SelectionInput::Copy
-                    | SelectionInput::Hotkey
-            ) {
-                bs_platform::selection_diag::record("gesture", "no_match", sample.time);
+        {
+            Ok(Some(action)) => action,
+            Ok(None) => return Ok(()),
+            Err(reason) => {
+                if sample.input.completes_gesture() {
+                    let reason = if reason == GestureMiss::MissingStart && window_changed {
+                        GestureMiss::WindowChanged
+                    } else {
+                        reason
+                    };
+                    selection_diag::gesture_miss(reason, sample.time);
+                }
+                return Ok(());
             }
-            return Ok(());
         };
-        bs_platform::selection_diag::record(
+        selection_diag::record(
             "gesture",
             match settings.mode {
                 SelectionTriggerMode::HoldModifierDrag => "hold_modifier_drag",
@@ -318,8 +338,24 @@ impl Coordinator {
             },
             sample.time,
         );
+        let mut target = sample.target;
+        // If the pointer ended over a popup, use the original endpoint when it still has focus.
+        // Acquisition still checks the exact foreground window and the focused element.
+        if cfg!(windows)
+            && same_process_drag
+            && let Some(down) = previous.filter(|down| *down != sample.target)
+            && bs_platform::foreground_sample().is_some_and(|focused| focused.target == down)
+        {
+            let Some(focused_app) = bs_platform::app_info(down).filter(|app| app.allowed(settings))
+            else {
+                return Ok(());
+            };
+            target = down;
+            app = focused_app;
+        }
         let req = Request {
             sample: SelectionSample {
+                target,
                 point: action.position,
                 ..sample
             },

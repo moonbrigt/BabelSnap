@@ -171,20 +171,24 @@ impl Listener {
                 let flags = CGEventGetFlags(event);
                 let key = || CGEventGetIntegerValueField(event, 9);
                 let input = match kind {
-                    1 => SelectionInput::Down,
+                    1 => SelectionInput::Down {
+                        held: flags & flag != 0,
+                    },
                     2 => SelectionInput::Up {
                         held: flags & flag != 0,
                     },
                     3 | 25 => SelectionInput::OtherButtonDown,
-                    12 if flags & flag == 0
-                        && matches!(
-                            (modifier, key()),
-                            (HoldModifier::Ctrl, 59 | 62)
-                                | (HoldModifier::Shift, 56 | 60)
-                                | (HoldModifier::Alt, 58 | 61)
-                        ) =>
+                    12 if matches!(
+                        (modifier, key()),
+                        (HoldModifier::Ctrl, 59 | 62)
+                            | (HoldModifier::Shift, 56 | 60)
+                            | (HoldModifier::Alt, 58 | 61)
+                    ) =>
                     {
-                        SelectionInput::Released(modifier)
+                        SelectionInput::Modifier {
+                            key: modifier,
+                            pressed: flags & flag != 0,
+                        }
                     }
                     KEY_DOWN
                         if key() == 8

@@ -13,7 +13,7 @@ use bs_core::{
     validate_image_payload,
 };
 use bs_platform::{
-    NativeOcr, PlatformBundle,
+    CapturedFrame, NativeOcr, PlatformBundle,
     diagnostics::{ErrorCode, Operation, OperationKind},
 };
 use bs_providers::{
@@ -22,7 +22,44 @@ use bs_providers::{
 };
 use bs_storage::{JsonSettingsStore, SecretStore, StorageError};
 
-use crate::{RapidOcrSlot, probe_png};
+use crate::{RapidOcrSlot, encode_frame, probe_png};
+
+enum ImageInput<'a> {
+    Encoded(&'a [u8]),
+    Frame(Arc<CapturedFrame>),
+}
+
+impl ImageInput<'_> {
+    fn metadata(&self) -> Result<bs_core::ImagePayloadMeta, CoreError> {
+        match self {
+            Self::Encoded(bytes) => validate_image_payload(bytes),
+            Self::Frame(frame) => {
+                frame.validate_ocr_pixels()?;
+                Ok(bs_core::ImagePayloadMeta {
+                    mime_type: "image/png",
+                    width: frame.width,
+                    height: frame.height,
+                })
+            }
+        }
+    }
+
+    async fn remote_payload(
+        &self,
+        mime: &'static str,
+    ) -> Result<(std::borrow::Cow<'_, [u8]>, &'static str), ProviderError> {
+        match self {
+            Self::Encoded(bytes) => remote_payload(bytes, mime).await,
+            Self::Frame(frame) => {
+                let frame = frame.clone();
+                let png = tokio::task::spawn_blocking(move || encode_frame(&frame))
+                    .await
+                    .map_err(|_| worker_error())??;
+                Ok((png.into(), "image/png"))
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum LocalEngine {
@@ -88,7 +125,21 @@ impl OcrPoolRouter {
         module_id: ModuleId,
         image_bytes: &[u8],
     ) -> Result<OcrResult, ProviderError> {
-        self.recognize_inner(None, Some(module_id), "auto", image_bytes)
+        self.recognize_inner(
+            None,
+            Some(module_id),
+            "auto",
+            ImageInput::Encoded(image_bytes),
+        )
+        .await
+    }
+
+    pub async fn recognize_frame(
+        &self,
+        module_id: ModuleId,
+        frame: Arc<CapturedFrame>,
+    ) -> Result<OcrResult, ProviderError> {
+        self.recognize_inner(None, Some(module_id), "auto", ImageInput::Frame(frame))
             .await
     }
 
@@ -98,8 +149,13 @@ impl OcrPoolRouter {
         language: &str,
         image_bytes: &[u8],
     ) -> Result<OcrResult, ProviderError> {
-        self.recognize_inner(Some(model_id), None, language, image_bytes)
-            .await
+        self.recognize_inner(
+            Some(model_id),
+            None,
+            language,
+            ImageInput::Encoded(image_bytes),
+        )
+        .await
     }
 
     pub async fn probe(&self, model_id: &str) -> ModelTestResult {
@@ -142,18 +198,22 @@ impl OcrPoolRouter {
         id: Option<&str>,
         module: Option<ModuleId>,
         language: &str,
-        image: &[u8],
+        image: ImageInput<'_>,
     ) -> Result<OcrResult, ProviderError> {
         let started = Instant::now();
         let mut diagnostics = Operation::start(OperationKind::Ocr, module, started);
         let result = self
-            .recognize_image(id, module, language, image, started, &mut diagnostics)
+            .recognize_image(id, module, language, &image, started, &mut diagnostics)
             .await;
         if let Some(mut diagnostics) = diagnostics {
             let outcome = match &result {
                 Ok(result) => {
                     diagnostics.count(result.lines.len());
-                    ErrorCode::Ok
+                    if module == Some(ModuleId::SilentOcr) && result.full_text.trim().is_empty() {
+                        ErrorCode::Empty
+                    } else {
+                        ErrorCode::Ok
+                    }
                 }
                 Err(error) => error.diagnostic_code(),
             };
@@ -167,53 +227,56 @@ impl OcrPoolRouter {
         id: Option<&str>,
         module: Option<ModuleId>,
         language: &str,
-        image: &[u8],
+        image: &ImageInput<'_>,
         started: Instant,
         diagnostics: &mut Option<Operation>,
     ) -> Result<OcrResult, ProviderError> {
-        let meta = validate_image_payload(image)?;
+        let meta = image.metadata()?;
         let store = self.store.clone();
         let secrets = self.secrets.clone();
         let id = id.map(str::to_owned);
-        let resolve = move || -> Result<(ModelAsset, String), StorageError> {
+        let resolve = move || -> Result<(ModelAsset, String, bool), StorageError> {
             let pool = store.pool()?;
-            let (id, language) = if let Some(id) = id.as_deref() {
-                (id, "auto")
+            let (asset, language, allow_fallback) = if let Some(id) = id.as_deref() {
+                (pool.asset(id)?, "auto", false)
             } else {
-                let binding = module
-                    .and_then(|module| pool.bindings().get(&module))
+                let module = module.ok_or(CoreError::InvalidBinding)?;
+                let resolved = pool
+                    .resolve_module_ocr(module)
                     .ok_or(CoreError::InvalidBinding)?;
                 (
-                    binding
-                        .ocr_model_id
-                        .as_deref()
-                        .ok_or(CoreError::InvalidBinding)?,
-                    binding.source_language.as_str(),
+                    resolved.asset,
+                    if module == ModuleId::SilentOcr {
+                        "auto"
+                    } else {
+                        pool.bindings()[&module].source_language.as_str()
+                    },
+                    module != ModuleId::SilentOcr || resolved.follows_default,
                 )
             };
-            let asset = pool.asset(id)?;
             if asset.kind != ModelKind::Ocr {
                 return Err(CoreError::UnknownProvider.into());
             }
-            Ok((asset.clone(), language.into()))
+            Ok((asset.clone(), language.into(), allow_fallback))
         };
-        let (asset, bound_language, local, credentials) = tokio::task::spawn_blocking(move || {
-            let (asset, language) = resolve()?;
-            let local = LOCAL
-                .into_iter()
-                .find_map(|(key, engine)| (key == asset.provider_key).then_some(engine));
-            if local.is_some() {
-                return Ok::<_, StorageError>((asset, language, local, None));
-            }
-            let (current, credentials) =
-                secrets.resolve_with(|| resolve().map(|(current, _)| current))?;
-            if asset != current {
-                return Err(CoreError::InvalidBinding.into());
-            }
-            Ok((current, language, None, Some(credentials)))
-        })
-        .await
-        .map_err(|_| worker_error())??;
+        let (asset, bound_language, allow_fallback, local, credentials) =
+            tokio::task::spawn_blocking(move || {
+                let (asset, language, allow_fallback) = resolve()?;
+                let local = LOCAL
+                    .into_iter()
+                    .find_map(|(key, engine)| (key == asset.provider_key).then_some(engine));
+                if local.is_some() {
+                    return Ok::<_, StorageError>((asset, language, allow_fallback, local, None));
+                }
+                let (current, credentials) =
+                    secrets.resolve_with(|| resolve().map(|(current, _, _)| current))?;
+                if asset != current {
+                    return Err(CoreError::InvalidBinding.into());
+                }
+                Ok((current, language, allow_fallback, None, Some(credentials)))
+            })
+            .await
+            .map_err(|_| worker_error())??;
         let language = if module.is_some() {
             &bound_language
         } else {
@@ -226,8 +289,16 @@ impl OcrPoolRouter {
         let mut engine_name = asset.name.clone();
         let lines = match local {
             Some(LocalEngine::RapidOcr) => {
-                match self.rapid.recognize(&asset, image.to_vec()).await {
-                    Err(error @ ProviderError::NotInstalled(_)) if module.is_some() => {
+                let result = match image {
+                    ImageInput::Encoded(bytes) => {
+                        self.rapid.recognize(&asset, bytes.to_vec()).await
+                    }
+                    ImageInput::Frame(frame) => {
+                        self.rapid.recognize_frame(&asset, frame.clone()).await
+                    }
+                };
+                match result {
+                    Err(error @ ProviderError::NotInstalled(_)) if allow_fallback => {
                         let Some((id, name)) = Self::missing_files_fallback(&asset) else {
                             return Err(error);
                         };
@@ -249,7 +320,7 @@ impl OcrPoolRouter {
                 recognize_native(image, language).await?
             }
             None => {
-                let (bytes, mime_type) = remote_payload(image, meta.mime_type).await?;
+                let (bytes, mime_type) = image.remote_payload(meta.mime_type).await?;
                 self.remote
                     .recognize(&RemoteOcrContext {
                         asset: &asset,
@@ -303,14 +374,30 @@ async fn remote_payload<'a>(
 }
 
 async fn recognize_native(
-    image: &[u8],
+    image: &ImageInput<'_>,
     language: &str,
 ) -> Result<Vec<bs_core::OcrLine>, ProviderError> {
-    let image = image.to_vec();
     let language = language.to_owned();
-    tokio::task::spawn_blocking(move || PlatformBundle.recognize_image(&image, &language))
-        .await
-        .map_err(|_| worker_error())?
+    let work: tokio::task::JoinHandle<Result<_, ProviderError>> = match image {
+        ImageInput::Encoded(bytes) => {
+            let bytes = bytes.to_vec();
+            tokio::task::spawn_blocking(move || {
+                Ok(PlatformBundle.recognize_image(&bytes, &language))
+            })
+        }
+        ImageInput::Frame(frame) => {
+            let frame = frame.clone();
+            tokio::task::spawn_blocking(move || {
+                #[cfg(windows)]
+                let result = PlatformBundle.recognize_frame(&frame, &language);
+                #[cfg(not(windows))]
+                let result = PlatformBundle.recognize_image(&encode_frame(&frame)?, &language);
+                Ok(result)
+            })
+        }
+    };
+    work.await
+        .map_err(|_| worker_error())??
         .map_err(|error| match error {
             bs_platform::PlatformError::Unavailable(message)
             | bs_platform::PlatformError::Unsupported(message) => {
@@ -330,9 +417,31 @@ fn elapsed_ms(started: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::remote_payload;
+    use super::{CapturedFrame, ImageInput, remote_payload};
     use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
     use std::io::Cursor;
+
+    #[tokio::test]
+    async fn remote_capture_converts_rgba_to_lossless_png() {
+        let pixels =
+            image::RgbaImage::from_fn(11, 7, |x, y| image::Rgba([x as u8, y as u8, 200, 121]));
+        let raw = ImageInput::Frame(
+            CapturedFrame {
+                width: pixels.width(),
+                height: pixels.height(),
+                rgba: pixels.as_raw().clone(),
+            }
+            .into(),
+        );
+        let meta = raw.metadata().unwrap();
+        assert_eq!((meta.width, meta.height), pixels.dimensions());
+        let (payload, mime) = raw.remote_payload(meta.mime_type).await.unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(
+            image::load_from_memory(&payload).unwrap().into_rgba8(),
+            pixels
+        );
+    }
 
     #[tokio::test]
     async fn remote_bmp_uses_lossless_png_at_the_original_resolution() {

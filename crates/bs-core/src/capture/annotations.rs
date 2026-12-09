@@ -467,6 +467,14 @@ enum Change {
     Restore(Vec<AnnotationItem>),
 }
 impl Change {
+    fn offset(&mut self, dx: i32, dy: i32) {
+        match self {
+            Self::Insert(_, item) | Self::Replace(_, item) => item.translate(dx, dy),
+            Self::Restore(items) => items.iter_mut().for_each(|item| item.translate(dx, dy)),
+            Self::Remove(_) => {}
+        }
+    }
+
     fn apply(self, items: &mut Vec<AnnotationItem>) -> Self {
         match self {
             Self::Insert(index, item) => {
@@ -490,18 +498,27 @@ pub struct AnnotationDocument {
 impl AnnotationDocument {
     /// Copy committed gestures into a viewport or cropped output coordinate system.
     pub fn offset_copy(&self, dx: i32, dy: i32) -> Self {
-        let mut items = self.items.clone();
-        for item in &mut items {
-            item.kind.map(
-                |p| IntPoint::new(p.x.saturating_add(dx), p.y.saturating_add(dy)),
-                1.,
-            );
-        }
-        Self {
-            items,
+        let mut result = Self {
+            items: self.items.clone(),
             ..Self::default()
+        };
+        result.offset(dx, dy);
+        result
+    }
+
+    /// Move the coordinate system, including positions stored for undo and redo.
+    pub fn offset(&mut self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        for item in &mut self.items {
+            item.translate(dx, dy);
+        }
+        for change in self.undo.iter_mut().chain(&mut self.redo) {
+            change.offset(dx, dy);
         }
     }
+
     pub fn scaled_copy(&self, factor: f32) -> Self {
         let mut result = self.offset_copy(0, 0);
         for item in &mut result.items {

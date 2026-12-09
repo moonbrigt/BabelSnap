@@ -1,6 +1,6 @@
 import { UiPage, LabCardItem, LabCardPair, GeneralState, ActiveBindingInfo, ModelRowItem, ModelGroup, EditorMode, EditorState, EditValues, PoolKind, PresetGroup, PresetItem, ProviderChoice, HistoryRowItem, HistoryDetail } from "types.slint";
 import { I18n, Metrics, Palette, Card, ChoiceButton, ActionButton, Divider, Hint, ToastBanner } from "theme.slint";
-import { UpdateState, UpdatePhase } from "types.slint";
+import { CaptureMode, UpdateState, UpdatePhase } from "types.slint";
 import { UpdateDialog, UpdateBadge } from "views/update.slint";
 import { PageIcon } from "page_icon.slint";
 import { LabsView } from "views/labs.slint";
@@ -17,7 +17,7 @@ import { ModelPoolView } from "views/model_pool.slint";
 
 export { I18n, UiPage, LabCardItem, LabCardPair, GeneralState, ActiveBindingInfo, ModelRowItem, ModelGroup, EditorMode, EditorState, EditValues, PoolKind, PresetGroup, PresetItem, ProviderChoice, HistoryRowItem, HistoryDetail }
 export { IoFiles, DiagnosticRow }
-export { UpdateState, UpdatePhase }
+export { CaptureMode, UpdateState, UpdatePhase }
 export { CaptureOverlay } from "views/capture_overlay.slint";
 export { PinWindow } from "views/pin_window.slint";
 export { OcrResultWindow, OcrRow } from "views/ocr_window.slint";
@@ -118,6 +118,11 @@ export component MainWindow inherits Window {
     in property <PoolKind> pool-kind;
     in property <string> pool-module;
     in property <bool> pool-can-bind;
+    in property <bool> pool-show-translation: true;
+    in property <bool> pool-show-ocr: true;
+    in property <bool> pool-follows-default;
+    in property <string> global-translation-name;
+    in property <string> global-ocr-name;
     in property <[ModelGroup]> pool-groups;
     in property <EditorMode> editor-mode;
     in property <EditorState> editor-state;
@@ -208,18 +213,30 @@ export component MainWindow inherits Window {
     in-out property <string> selection-status; in property <string> selection-hotkey;
     in property <[string]> selection-blacklist; in property <[string]> selection-apps;
     in-out property <bool> selection-recording;
-    callback selection-recording-changed(bool);
-    changed selection-recording => { root.selection-recording-changed(root.selection-recording); }
+    in property <bool> selection-registered;
+    in property <string> selection-warning;
     callback selection-pause(bool); callback selection-choose(int); callback selection-hold(int); callback selection-record(string);
     callback selection-add(string); callback selection-remove(string); callback selection-refresh(); callback selection-pick(int);
     in property <string> capture-hotkey;
     in property <string> capture-warning;
-    in property <string> capture-status;
     in property <bool> capture-registered;
     in-out property <bool> recording-hotkey;
-    callback recording-changed();
-    changed recording-hotkey => { root.recording-changed(); }
-    callback launch-capture(); callback capture-now(); callback record-capture-key(string); callback capture-hide(bool);
+    in property <string> quick-pin-hotkey;
+    in property <string> quick-pin-warning;
+    in property <bool> quick-pin-registered;
+    in-out property <bool> quick-pin-recording;
+    in property <string> silent-ocr-hotkey;
+    in property <string> silent-ocr-warning;
+    in property <bool> silent-ocr-registered;
+    in-out property <bool> silent-ocr-recording;
+    in property <string> silent-ocr-binding;
+    private property <bool> recording-any: recording-hotkey || quick-pin-recording || silent-ocr-recording || selection-recording;
+    callback shortcut-recording(bool);
+    changed recording-any => { root.shortcut-recording(root.recording-any); }
+    callback record-quick-pin(string);
+    callback record-silent-ocr(string);
+    callback open-silent-ocr-pool();
+    callback launch-capture(CaptureMode); callback capture-now(); callback record-capture-key(string); callback capture-hide(bool);
     title: "BabelSnap";
     icon: @image-url("../assets/icon.png");
     background: Palette.shell;
@@ -263,7 +280,7 @@ export component MainWindow inherits Window {
                     Rectangle { height: 14px; }
                     for item in root.navigation: NavItem {
                         page: item.page;
-                        label: I18n.english && item.page == UiPage.io ? "Input & output" : item.title;
+                        label: item.title;
                         min-width: 0px;
                         enabled: !root.pool-saving;
                         selected: !root.pool-open && root.active-page == item.page;
@@ -394,6 +411,11 @@ export component MainWindow inherits Window {
                         if root.pool-open: ModelPoolView {
                             kind: root.pool-kind;
                             binding: root.pool-can-bind;
+                            show-translation: root.pool-show-translation;
+                            show-ocr: root.pool-show-ocr;
+                            follows-default: root.pool-follows-default;
+                            default-translation: root.global-translation-name;
+                            default-ocr: root.global-ocr-name;
                             module-title: root.pool-module;
                             groups: root.pool-groups;
                             mode: root.editor-mode;
@@ -439,7 +461,17 @@ export component MainWindow inherits Window {
                             search <=> root.lab-search;
                             category <=> root.lab-category;
                             filter(text, category) => { root.filter-labs(text, category); }
-                            toggle(page, value) => { root.toggle-lab(page, value); }
+                            silent-hotkey: root.silent-ocr-hotkey;
+                            silent-registered: root.silent-ocr-registered;
+                            silent-warning: root.silent-ocr-warning;
+                            silent-recording <=> root.silent-ocr-recording;
+                            silent-binding: root.silent-ocr-binding;
+                            record-silent(key) => { root.record-silent-ocr(key); }
+                            change-engine => { root.open-silent-ocr-pool(); }
+                            toggle(page, value) => {
+                                if page == UiPage.silent-ocr && !value { root.silent-ocr-recording = false; }
+                                root.toggle-lab(page, value);
+                            }
                         }
                         if root.ready && !root.pool-open && root.active-page == UiPage.developer: DeveloperView {
                             version: root.app-version;
@@ -497,16 +529,19 @@ export component MainWindow inherits Window {
                         }
                         if root.ready && !root.pool-open && root.active-page == UiPage.capture: CaptureSettingsView {
                             binding: root.binding; hotkey: root.capture-hotkey; registered: root.capture-registered; warning: root.capture-warning;
-                            warning-in-toast: root.toast == root.capture-warning;
+                            quick-hotkey: root.quick-pin-hotkey; quick-registered: root.quick-pin-registered; quick-warning: root.quick-pin-warning;
                             hide-main: root.settings.hide-on-capture;
                             recording <=> root.recording-hotkey;
+                            quick-recording <=> root.quick-pin-recording;
                             record(k) => { root.record-capture-key(k); }
+                            record-quick(k) => { root.record-quick-pin(k); }
                             hide(v) => { root.capture-hide(v); } capture-now => { root.capture-now(); }
                             pool(k) => { root.open-pool(k, true); } target(i) => { root.module-target(i); }
                         }
                         if root.ready && !root.pool-open && root.active-page == UiPage.selection: SelectionSettingsView {
                             mode: root.selection-mode; modifier: root.selection-modifier; paused: root.selection-paused;
                             status: root.selection-status; hotkey: root.selection-hotkey; apps: root.selection-apps; blacklist: root.selection-blacklist;
+                            registered: root.selection-registered; warning: root.selection-warning;
                             recording <=> root.selection-recording; pause(v) => { root.selection-pause(v); } choose(v) => { root.selection-choose(v); }
                             hold(v) => { root.selection-hold(v); } record(v) => { root.selection-record(v); } add(v) => { root.selection-add(v); }
                             remove(v) => { root.selection-remove(v); } refresh => { root.selection-refresh(); } pick(i) => { root.selection-pick(i); }

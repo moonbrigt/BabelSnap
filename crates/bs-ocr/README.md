@@ -16,7 +16,7 @@ PP-OCRv6 medium 使用 medium 检测器和识别器，与基础包共用 v6 字�
 
 基础模型使用 [RapidAI v3.10.0 模型表](https://github.com/RapidAI/RapidOCR/blob/v3.10.0/python/rapidocr/default_models.yaml) 中的 PP-OCRv6 small 检测和识别权重及配套字典。运行库可从 [ONNX Runtime 发布页](https://github.com/microsoft/onnxruntime/releases) 获取，也可用 `ORT_DYLIB_PATH` 指定已安装运行库的绝对路径。Windows GNU、Linux 和 macOS 的 Cargo 构建无需安装运行库。
 
-Windows 上，下载或导入完整基础包后，截图和输入输出翻译中使用 Windows 原生 OCR 的模块会自动切换到 RapidOCR。升级前已装齐基础包的用户也会获得一次切换。云端 OCR 绑定会保留，用户仍可在模型池更改选择。结果窗页脚显示本次实际使用的识别引擎。
+Windows 上，下载或导入完整基础包后，截图和窗口翻译中使用 Windows 原生 OCR 的模块会自动切换到 RapidOCR。升级前已装齐基础包的用户也会获得一次切换。云端 OCR 绑定会保留，用户仍可在模型池更改选择。结果窗页脚显示本次实际使用的识别引擎。
 
 Windows 上绑定 RapidOCR 的图片、截图和 PDF 图片，在所选模型包未装齐或模型无法加载时使用 Windows 系统原生 OCR。原生 OCR 使用本机已安装的识别语言。
 

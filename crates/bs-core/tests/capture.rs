@@ -41,7 +41,7 @@ fn geometry_edges_handles_and_crossed_anchor() {
 }
 #[test]
 fn default_hotkeys_and_blacklist_match_the_settings_contract() {
-    assert_eq!(CaptureSettings::default().hotkey, "Alt+A");
+    assert_eq!(CaptureSettings::default().hotkey, "Ctrl+Alt+A");
     assert_eq!(SelectionSettings::default().hotkey, "Alt+Q");
     for (entry, process, want) in [
         ("微信.exe", "WeChatAppEx.EXE", true),

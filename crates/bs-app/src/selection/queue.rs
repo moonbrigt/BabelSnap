@@ -145,9 +145,13 @@ async fn run(
                     return Err(AppError::Message("selection-target"));
                 }
                 check.finish("acquire_target", "allowed");
-                bs_platform::acquire_selected_text(sample, request.direct, &|| {
-                    cancel.is_cancelled()
-                })
+                bs_platform::acquire_selected_text(
+                    sample,
+                    request.direct,
+                    #[cfg(windows)]
+                    settings.mode,
+                    &|| cancel.is_cancelled(),
+                )
                 .map_err(|error| {
                     AppError::Message(match error {
                         PlatformError::SelectionProtected => "selection-protected",
@@ -168,7 +172,7 @@ async fn run(
     }
     let _ = updates.send(Update::Acquired(generation, text.clone()));
     let translate = translate_selection(
-        &service,
+        service,
         text,
         request.app.process_name,
         request.target,
@@ -188,7 +192,7 @@ async fn run(
     }
 }
 pub(crate) async fn translate_selection(
-    service: &AppService,
+    service: Arc<AppService>,
     text: String,
     process: String,
     target: String,
@@ -203,7 +207,23 @@ pub(crate) async fn translate_selection(
         model_id,
         module_id: Some(MODULE),
     };
-    let result = service.network()?.router.translate(&request).await?;
+    let timing = selection_diag::Timer::start();
+    let network = if let Some(network) = service.current_network() {
+        Ok(network.clone())
+    } else {
+        tokio::task::spawn_blocking(move || service.network())
+            .await
+            .unwrap_or(Err(AppError::Message("selection-service-failed")))
+    };
+    timing.finish(
+        "client_ready",
+        if network.is_ok() { "ready" } else { "failed" },
+    );
+    let network = network?;
+    let timing = selection_diag::Timer::start();
+    let result = network.router.translate(&request).await;
+    timing.finish("provider", if result.is_ok() { "ok" } else { "failed" });
+    let result = result?;
     Ok(NewHistoryEntry {
         source_kind: HistorySourceKind::Selection,
         source_app: Some(process),

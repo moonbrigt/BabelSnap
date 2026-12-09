@@ -9,7 +9,8 @@ use bs_core::{
     FrameView, IntPoint, IntRect, MAX_SCROLL_HEIGHT, ScrollError, ScrollMatchOutcome, ScrollSession,
 };
 use bs_platform::{
-    CapturedFrame, PlatformBundle, ScreenCapturer, compute_dim_mask_rects, cursor_position,
+    CapturedFrame, PlatformBundle, ScreenCapturer, ScrollTarget, ScrollWheelError,
+    compute_dim_mask_rects, cursor_position,
 };
 use std::{
     ptr::{null, null_mut},
@@ -21,6 +22,9 @@ use windows_sys::Win32::{
     Graphics::{Dwm::DwmFlush, Gdi::*},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
+#[path = "win_scroll_wheel.rs"]
+mod wheel;
+use wheel::WheelCycle;
 
 struct Panel {
     window: NativeWindow,
@@ -92,6 +96,7 @@ enum Mode {
     Manual,
     Automatic { gap: bool },
     Paused,
+    Unavailable,
     Bottom,
     Limit,
     NoOverlap,
@@ -115,19 +120,29 @@ impl Mode {
             Sample::Limit => *self = Self::Limit,
             Sample::AlreadyCaptured if same_run => match self {
                 Self::Automatic { gap } => *gap = false,
-                Self::NoOverlap | Self::Bottom => *self = Self::Manual,
+                Self::NoOverlap | Self::Bottom | Self::Unavailable => *self = Self::Manual,
                 _ => {}
             },
             Sample::Frame(outcome) if same_run => match self {
                 Self::Automatic { gap } => *gap = outcome == ScrollMatchOutcome::NoOverlap,
                 _ if outcome == ScrollMatchOutcome::NoOverlap => *self = Self::NoOverlap,
                 Self::NoOverlap => *self = Self::Manual,
-                Self::Bottom if matches!(outcome, ScrollMatchOutcome::Matched { .. }) => {
+                Self::Bottom | Self::Unavailable
+                    if matches!(outcome, ScrollMatchOutcome::Matched { .. }) =>
+                {
                     *self = Self::Manual
                 }
                 _ => {}
             },
             _ => {}
+        }
+    }
+
+    fn after_wheel(result: std::result::Result<(), ScrollWheelError>, gap: bool) -> Option<Self> {
+        match result {
+            Ok(()) => Some(Self::Automatic { gap }),
+            Err(ScrollWheelError::TargetChanged) => Some(Self::Paused),
+            Err(ScrollWheelError::Unavailable) => None,
         }
     }
 
@@ -139,6 +154,7 @@ impl Mode {
                 "滚动过快未衔接，请往回轻滚一点即可继续"
             }
             Self::Paused => "自动滚动已暂停，可手动滚动",
+            Self::Unavailable => "未能自动滚动，请直接手动滚动滚轮",
             Self::Bottom => "已滚到底部，可点击「完成」「保存」或「编辑」",
             Self::Limit => "已达长图上限，可保存或完成",
         }
@@ -467,79 +483,48 @@ impl Sampling {
     }
 }
 
-struct WheelCycle {
-    next: Instant,
-    baseline: Option<u32>,
-    delta: i32,
-    quiet: u8,
-    observed: bool,
-    changed: bool,
-}
-
-impl WheelCycle {
-    fn new() -> Self {
-        Self {
-            next: Instant::now(),
-            baseline: None,
-            delta: 120,
-            quiet: 0,
-            observed: false,
-            changed: false,
-        }
-    }
-
-    fn observe(&mut self, sample: Sample) {
-        self.observed = true;
-        self.changed |= matches!(
-            sample,
-            Sample::AlreadyCaptured
-                | Sample::Frame(ScrollMatchOutcome::Matched { .. } | ScrollMatchOutcome::NoOverlap)
-        );
-    }
-
-    // Count completed dispatch-and-observe windows, never individual idle samples.
-    fn dispatch(&mut self, now: Instant, height: u32, viewport: u32, gap: bool) -> Option<i32> {
-        if now < self.next || (self.baseline.is_some() && !self.observed) {
-            return None;
-        }
-        if let Some(before) = self.baseline {
-            let dy = height.saturating_sub(before);
-            if dy == 0 && !self.changed && !gap {
-                self.quiet += 1;
-                if self.quiet >= 4 {
-                    return None;
-                }
-            } else {
-                self.quiet = 0;
-            }
-            self.delta = bs_capture::adjusted_wheel_delta(self.delta, dy, viewport, gap);
-        }
-        self.baseline = Some(height);
-        self.next = now + WHEEL_INTERVAL;
-        self.observed = false;
-        self.changed = false;
-        Some(-self.delta)
-    }
-}
-
-fn wheel(region: IntRect, layers: &Layers, delta: i32) -> Result<()> {
+fn drive_wheel(
+    cycle: &mut Option<WheelCycle>,
+    pointer: Option<IntPoint>,
+    layers: &Layers,
+    session: &ScrollSession,
+    target: Option<ScrollTarget>,
+    gap: bool,
+) -> Mode {
+    let Some(target) = target else {
+        return Mode::Unavailable;
+    };
     let blocked = [
         Some(layers.layout.bounds),
         layers.hint_bounds,
         layers.preview_bounds,
     ];
-    for (x, y) in [(2, 2), (1, 2), (3, 2), (2, 1), (2, 3), (1, 1), (3, 3)] {
-        let p = IntPoint::new(
-            region.x + region.width * x / 4,
-            region.y + region.height * y / 4,
-        );
-        if !blocked.iter().flatten().any(|r| r.contains(p)) {
-            return PlatformBundle
-                .scroll_at(p, delta)
-                .map_err(|e| e.to_string());
+    let viewport = session.active_viewport();
+    let cycle = cycle.get_or_insert_with(|| {
+        let blocked: Vec<_> = blocked.into_iter().flatten().collect();
+        WheelCycle::new(wheel::targets(layers.region, pointer, viewport, &blocked))
+    });
+    let height = viewport.map_or(layers.region.height, |r| r.height);
+    loop {
+        match cycle.advance(Instant::now(), session.total_height(), height as u32, gap) {
+            wheel::Action::Wait => return Mode::Automatic { gap },
+            wheel::Action::Bottom => return Mode::Bottom,
+            wheel::Action::Unavailable => return Mode::Unavailable,
+            wheel::Action::Gap => return Mode::NoOverlap,
+            wheel::Action::Wheel(point, method, delta) => {
+                if !blocked.iter().flatten().any(|r| r.contains(point)) {
+                    let result = match method {
+                        wheel::Method::Posted => target.post_wheel(point, delta),
+                        wheel::Method::System => target.inject_wheel(point, delta),
+                    };
+                    if let Some(mode) = Mode::after_wheel(result, gap) {
+                        return mode;
+                    }
+                }
+                cycle.next_method();
+            }
         }
     }
-    Err("长截图选区没有可滚动空间".into())
 }
 
 pub(super) fn materialize(session: &ScrollSession) -> CapturedFrame {
@@ -608,6 +593,10 @@ fn run_session(desktop: IntRect, region: IntRect, debug: bool) -> Result<Outcome
     unsafe {
         DwmFlush();
     }
+    let target = ScrollTarget::at(IntPoint::new(
+        region.x + region.width / 2,
+        region.y + region.height / 2,
+    ));
     let first = capture(region)?;
     let mut stitched = Some(
         ScrollSession::new(view(&first), MAX_SCROLL_HEIGHT, debug).map_err(|e| e.to_string())?,
@@ -623,7 +612,7 @@ fn run_session(desktop: IntRect, region: IntRect, debug: bool) -> Result<Outcome
     };
     let mut last_preview = Instant::now() - WHEEL_INTERVAL;
     let mut epoch = 0;
-    let mut cycle = WheelCycle::new();
+    let mut cycle: Option<WheelCycle> = None;
     let mut auto_pointer = None;
     let mut action = None;
     let mut requested_at = Instant::now();
@@ -653,7 +642,7 @@ fn run_session(desktop: IntRect, region: IntRect, debug: bool) -> Result<Outcome
                 Some(ScrollButton::Toggle) if action.is_none() => {
                     mode.toggle();
                     epoch += 1;
-                    cycle = WheelCycle::new();
+                    cycle = None;
                     auto_pointer = cursor_position();
                 }
                 Some(ScrollButton::Edit | ScrollButton::Save | ScrollButton::Done)
@@ -683,7 +672,10 @@ fn run_session(desktop: IntRect, region: IntRect, debug: bool) -> Result<Outcome
             && let (Some(start), Some(p)) = (auto_pointer, cursor_position())
             && region.contains(p)
             && !layers.layout.contains_card(p)
-            && (p.x.abs_diff(start.x) > 8 || p.y.abs_diff(start.y) > 8)
+            && cycle.as_ref().map_or_else(
+                || p.x.abs_diff(start.x) > 8 || p.y.abs_diff(start.y) > 8,
+                |cycle| cycle.pointer_moved(Instant::now(), start, p),
+            )
         {
             mode = Mode::Paused;
             epoch += 1;
@@ -693,8 +685,11 @@ fn run_session(desktop: IntRect, region: IntRect, debug: bool) -> Result<Outcome
                 let (job, observations) = result?;
                 for (at, sample) in observations {
                     sampled_at = at;
-                    if mode.automatic() && job.epoch == epoch && at >= cycle.next - WHEEL_INTERVAL {
-                        cycle.observe(sample);
+                    if mode.automatic()
+                        && job.epoch == epoch
+                        && let Some(cycle) = &mut cycle
+                    {
+                        cycle.observe(at, sample);
                     }
                     mode.accepted(sample, job.epoch == epoch);
                 }
@@ -745,15 +740,10 @@ fn run_session(desktop: IntRect, region: IntRect, debug: bool) -> Result<Outcome
             && let Some(session) = stitched.take()
         {
             if let Mode::Automatic { gap } = mode {
-                if let Some(delta) = cycle.dispatch(
-                    Instant::now(),
-                    session.total_height(),
-                    region.height as u32,
-                    gap,
-                ) {
-                    wheel(region, &layers, delta)?;
-                } else if cycle.quiet == 4 {
-                    mode = Mode::Bottom;
+                mode = drive_wheel(&mut cycle, auto_pointer, &layers, &session, target, gap);
+                if mode == Mode::Paused {
+                    epoch += 1;
+                    cycle = None;
                 }
             }
             sampling
@@ -770,6 +760,19 @@ fn run_session(desktop: IntRect, region: IntRect, debug: bool) -> Result<Outcome
 #[cfg(test)]
 #[path = "win_scroll_review.rs"]
 mod review;
+
+#[cfg(test)]
+#[test]
+fn changed_scroll_target_pauses_instead_of_trying_another_wheel() {
+    assert_eq!(
+        Mode::after_wheel(Err(ScrollWheelError::TargetChanged), false),
+        Some(Mode::Paused)
+    );
+    assert_eq!(
+        Mode::after_wheel(Err(ScrollWheelError::Unavailable), false),
+        None
+    );
+}
 
 #[cfg(test)]
 #[test]

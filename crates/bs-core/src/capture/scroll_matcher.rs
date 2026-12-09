@@ -1,5 +1,8 @@
 #[path = "scroll_anchors.rs"]
 mod anchors;
+#[path = "scroll_viewport.rs"]
+mod viewport;
+use super::IntRect;
 use serde::Serialize;
 use std::ops::Range;
 
@@ -39,22 +42,33 @@ impl<'a> FrameView<'a> {
             })
     }
     pub(super) fn rows(self) -> impl Iterator<Item = &'a [u8]> {
-        (0..self.height as usize)
-            .map(move |y| &self.pixels[y * self.stride..y * self.stride + self.width as usize * 4])
+        (0..self.height as usize).map(move |y| self.row(y))
+    }
+    fn row(self, y: usize) -> &'a [u8] {
+        &self.pixels[y * self.stride..y * self.stride + self.width as usize * 4]
+    }
+    fn subview(self, rect: IntRect) -> Self {
+        let offset = rect.y as usize * self.stride + rect.x as usize * 4;
+        Self {
+            width: rect.width as u32,
+            height: rect.height as u32,
+            pixels: &self.pixels[offset..],
+            ..self
+        }
+    }
+    fn gray(self, p: &[u8; 4]) -> u8 {
+        let (r, b) = if self.format == PixelFormat::Rgba {
+            (p[0], p[2])
+        } else {
+            (p[2], p[0])
+        };
+        let gray = (77 * u32::from(r) + 150 * u32::from(p[1]) + 29 * u32::from(b) + 128) >> 8;
+        ((gray * u32::from(p[3]) + 127) / 255) as u8
     }
     fn luminance(self) -> Vec<u8> {
         self.rows()
             .flat_map(|row| row.as_chunks::<4>().0)
-            .map(|p| {
-                let (r, b) = if self.format == PixelFormat::Rgba {
-                    (p[0], p[2])
-                } else {
-                    (p[2], p[0])
-                };
-                let gray =
-                    (77 * u32::from(r) + 150 * u32::from(p[1]) + 29 * u32::from(b) + 128) >> 8;
-                ((gray * u32::from(p[3]) + 127) / 255) as u8
-            })
+            .map(|p| self.gray(p))
             .collect()
     }
 }
@@ -152,18 +166,16 @@ impl Pair {
         let mut changed = 0;
         let mut min_x = self.w;
         let mut max_x = 0;
-        let mut min_y = self.h;
         for y in body.clone() {
             let row = y * self.w;
             for x in self.span.clone() {
-                if self.a[row + x].abs_diff(self.b[row + x]) <= 6 {
+                if self.a[row + x].abs_diff(self.b[row + x]) <= 2 {
                     continue;
                 }
                 changed += 1;
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                if changed > tolerance && (max_x - min_x >= 4 || y - min_y >= 40) {
+                if changed > tolerance && max_x - min_x >= 4 {
                     return false;
                 }
             }
@@ -478,8 +490,8 @@ impl ScrollMatcher {
     pub(super) fn match_regions(
         previous: FrameView<'_>,
         next: FrameView<'_>,
-        known: Option<Range<usize>>,
-    ) -> (ScrollMatchOutcome, Option<Range<usize>>) {
+        known: Option<IntRect>,
+    ) -> (ScrollMatchOutcome, Option<IntRect>) {
         use ScrollMatchOutcome::*;
         if previous.width != next.width
             || previous.height != next.height
@@ -492,35 +504,141 @@ impl ScrollMatcher {
             return (Stationary, None);
         }
         let w = previous.width as usize;
+        let h = previous.height as usize;
         let span = if w < 120 {
             0..w
         } else {
             (w / 25).clamp(4, 8)..w - (w / 8).clamp(16, 26)
         };
+        if let Some(r) = known {
+            let result = Self::match_viewport(previous, next, r, true);
+            if result.0 != NoOverlap {
+                return result;
+            }
+            if r.width as usize == w {
+                // Retain the established page gutters for full-width feeds
+                // with independently changing controls in those gutters.
+                let (result, _) = Self::match_band(
+                    previous.subview(r),
+                    next.subview(r),
+                    span,
+                    Some(0..r.height as usize),
+                );
+                return Self::translate(result, r.y as u32, r);
+            }
+            if let Some(evidence) = viewport::detect(previous, next) {
+                // Keep established vertical boundaries and only grow the
+                // horizontal span if the entire wider overlap verifies.
+                let left = r.x.min(evidence.x);
+                let right = r.right().max(evidence.right());
+                if right - left > r.width {
+                    return Self::match_viewport(
+                        previous,
+                        next,
+                        IntRect::new(left, r.y, right - left, r.height),
+                        true,
+                    );
+                }
+            }
+            return result;
+        }
+        if let Some(r) = viewport::detect(previous, next)
+            && (r.x as usize > span.start
+                || (r.right() as usize) < span.end
+                || (r.height as usize) < (h * 3).div_ceil(5))
+        {
+            let result = Self::match_viewport(previous, next, r, false);
+            if matches!(result.0, Matched { .. }) {
+                return result;
+            }
+        }
+        let (result, body) = Self::match_band(previous, next, span, None);
+        (result, body.map(|body| viewport::rect(0..w, body)))
+    }
+
+    fn match_viewport(
+        previous: FrameView<'_>,
+        next: FrameView<'_>,
+        rect: IntRect,
+        locked: bool,
+    ) -> (ScrollMatchOutcome, Option<IntRect>) {
+        use ScrollMatchOutcome::*;
+        let (result, _) = Self::match_band(
+            previous.subview(rect),
+            next.subview(rect),
+            0..rect.width as usize,
+            Some(0..rect.height as usize),
+        );
+        let Matched {
+            shift_px,
+            seam_in_prev,
+            seam_in_next,
+            ..
+        } = result
+        else {
+            return (result, None);
+        };
+        let (above, below) = if seam_in_prev > seam_in_next {
+            (previous, next)
+        } else {
+            (next, previous)
+        };
+        let viewport = if locked {
+            viewport::extend_motion(above, below, rect, shift_px as usize)
+        } else {
+            viewport::extend(above, below, rect, shift_px as usize)
+        };
+        Self::translate(result, rect.y as u32, viewport)
+    }
+
+    fn translate(
+        result: ScrollMatchOutcome,
+        top: u32,
+        rect: IntRect,
+    ) -> (ScrollMatchOutcome, Option<IntRect>) {
+        if let ScrollMatchOutcome::Matched {
+            shift_px,
+            seam_in_prev,
+            seam_in_next,
+            score,
+        } = result
+        {
+            (
+                ScrollMatchOutcome::Matched {
+                    shift_px,
+                    seam_in_prev: seam_in_prev + top,
+                    seam_in_next: seam_in_next + top,
+                    score,
+                },
+                Some(rect),
+            )
+        } else {
+            (result, None)
+        }
+    }
+
+    fn match_band(
+        previous: FrameView<'_>,
+        next: FrameView<'_>,
+        span: Range<usize>,
+        known: Option<Range<usize>>,
+    ) -> (ScrollMatchOutcome, Option<Range<usize>>) {
+        use ScrollMatchOutcome::*;
         if let Some(result) = anchors::exact(previous, next, &span, known.as_ref()) {
             return result;
         }
         let mut pair = Pair {
             a: previous.luminance(),
             b: next.luminance(),
-            w,
+            w: previous.width as usize,
             h: previous.height as usize,
             span,
         };
         if pair.stationary(known.as_ref().unwrap_or(&(0..pair.h))) {
             return (Stationary, None);
         }
-        let detected = pair.body();
-        let mut body = known.clone().unwrap_or_else(|| detected.clone());
-        let search = body.start.max(detected.start)..body.end.min(detected.end);
-        let found = pair.displacement(&search).or_else(|| {
-            if body != search {
-                pair.displacement(&body)
-            } else {
-                None
-            }
-        });
-        let Some((displacement, score)) = found else {
+        let mut body = known.clone().unwrap_or_else(|| pair.body());
+        let Some((displacement, score)) = pair.displacement(&body) else {
             return (NoOverlap, None);
         };
         let dy = displacement.unsigned_abs() as usize;

@@ -28,19 +28,19 @@ impl LabsCatalog {
                 title_en: "Capture & translate",
                 category_zh: "截图",
                 category_en: "Capture",
-                description_zh: "框选截图、7 类标注、长截图、钉图与原位译图",
-                description_en: "Region capture, seven annotation tools, scrolling capture, pinned images, and in-place translation",
+                description_zh: "在侧栏显示截图入口，框选屏幕区域后可进行标注、钉图、长截图或原位翻译",
+                description_en: "Show Capture in the sidebar. Select a screen region to annotate, pin, scroll-capture, or translate in place.",
                 sort_order: 1,
                 default_enabled: true,
             },
             LabsFeature {
                 id: ModuleId::IoTranslate,
-                title_zh: "输入输出翻译",
-                title_en: "Input & output translation",
+                title_zh: "窗口翻译",
+                title_en: "Window Translate",
                 category_zh: "翻译",
                 category_en: "Translation",
-                description_zh: "双栏文字、图片与文档（docx/pdf/pptx/xlsx）翻译及结果保存",
-                description_en: "Side-by-side text translation, image and document translation (DOCX, PDF, PPTX, XLSX), and result saving",
+                description_zh: "在侧栏显示翻译窗口，可直接输入文本，或导入图片与 Office/PDF 文档进行翻译和保存",
+                description_en: "Show Window Translate in the sidebar. Type text or import images, Office files, or PDFs to translate and save.",
                 sort_order: 2,
                 default_enabled: true,
             },
@@ -50,8 +50,8 @@ impl LabsCatalog {
                 title_en: "Selection translation",
                 category_zh: "翻译",
                 category_en: "Translation",
-                description_zh: "按住快捷键或浮标划词即翻，弹出轻量译文窗口",
-                description_en: "Translate selected text with a shortcut or floating button and view it in a popup",
+                description_zh: "在其他应用中选中文字时，通过快捷键或浮标就地显示译文；关闭后同步注销相关热键与监听",
+                description_en: "Show translations next to text selected in other apps via a shortcut or floating button. Turning this off unregisters the shortcut and listeners.",
                 sort_order: 3,
                 default_enabled: true,
             },
@@ -61,8 +61,8 @@ impl LabsCatalog {
                 title_en: "History",
                 category_zh: "记录",
                 category_en: "Records",
-                description_zh: "统一保存并检索截图、输入输出与划词的翻译历史",
-                description_en: "Save and search capture, input and output, and selection translations",
+                description_zh: "在本地记录各模块的翻译结果，可在侧栏按关键词搜索并再次复制",
+                description_en: "Keep translation results locally. Search them by keyword in the sidebar and copy them again.",
                 sort_order: 4,
                 default_enabled: true,
             },
@@ -72,12 +72,29 @@ impl LabsCatalog {
                 title_en: "Developer mode",
                 category_zh: "诊断",
                 category_en: "Diagnostics",
-                description_zh: "记录脱敏诊断日志，排查划词、截图帧率与识别问题（关闭时零开销）",
-                description_en: "Record sanitized diagnostics for selection, capture FPS, and OCR (zero overhead when off)",
+                description_zh: "在侧栏显示运行环境与脱敏诊断日志，用于查看运行状态并导出排障信息；关闭时不记录日志",
+                description_en: "Show the environment and sanitized logs in the sidebar to check status and export troubleshooting details. Turning this off stops logging.",
                 sort_order: 5,
                 default_enabled: false,
             },
+            LabsFeature {
+                id: ModuleId::SilentOcr,
+                title_zh: "静默截图 OCR",
+                title_en: "Silent Screenshot OCR",
+                category_zh: "截图",
+                category_en: "Capture",
+                description_zh: "开启后按快捷键框选屏幕，松手自动识别文字并写入剪贴板，不弹出编辑窗口；关闭时同步注销热键",
+                description_en: "Select any screen region with a hotkey to run OCR in the background and copy plain text to the clipboard without opening a window; unregisters its hotkey when turned off",
+                sort_order: 6,
+                default_enabled: false,
+            },
         ]
+    }
+}
+
+impl LabsFeature {
+    pub fn shows_in_sidebar(&self) -> bool {
+        self.id != ModuleId::SilentOcr
     }
 }
 

@@ -43,9 +43,11 @@ BabelSnap 是一款基于 **Rust + Slint** 开发的 Windows 桌面翻译与截�
 ## 核心特性
 
 - **翻译截图**：智能悬停窗口识别、浅色放大镜取色、7 类标注、无损自动滚轮长截图、置顶钉图、图片原位译图、OCR 逐行对照/全文编辑；OCR 与本地翻译模型均点击按需加载。
-- **输入输出翻译**：双栏文字翻译、图片原位译图、Office（`docx` / `pptx` / `xlsx`）与 PDF 文档翻译及结果导出。
+- 实验室可开启「静默截图 OCR」并直接复制识别文本，截图中可按 `Ctrl+T` 钉图，也可设置全局「快速钉图」快捷键。
+- **窗口翻译**：双栏文字翻译、图片原位译图、Office（`docx` / `pptx` / `xlsx`）与 PDF 文档翻译及结果导出。
 - **划词翻译**：支持修饰键、快捷键、悬浮按钮、双击复制、自动触发与应用黑名单。
 - **共享模型池**：统一管理 20+ 翻译引擎（大陆免密直连、云端 API、Ollama / LM Studio、本地 `llama-server` GGUF）及多档离线 RapidOCR（`PP-OCRv6` / `PP-OCRv6 medium` / `PP-OCRv5 server`）、Windows 系统原生 OCR 与云端坐标 OCR；所有凭据由 Windows DPAPI 加密存储。
+  可在「模型池」设置全局默认翻译模型和 OCR 服务，各模块可以跟随默认或单独指定。升级时会保留已指定的模块模型。
 - **故障排查**：在「实验室 → 开发者模式」中开启脱敏诊断日志，并复制诊断摘要用于反馈。终端排查划词时，设置 `BABELSNAP_SELECTION_LOG=1` 后启动程序，划词事件会同时写入 stderr 和 `<data-root>/logs/diagnostics.log`。
 - **轻量资源策略**：`llama-server` 默认空闲 60s 自动卸载，RapidOCR 默认空闲 120s 自动卸载，并支持手动一键释放。
 
@@ -82,6 +84,14 @@ cargo run --release -p bs-app -- --isolated --data-root .tmp/dev-data
 | `crates/bs-capture` | 截图会话状态机、长图拼接编排、标注命令栈与工具栏渲染 |
 | `crates/bs-platform` | 平台能力 Trait 与 Windows 主实现 |
 | `crates/bs-app` | Windows 桌面主入口与 `ui/*.slint` 声明式原生界面 |
+
+---
+
+## 问题反馈与版本说明
+
+- 项目目前处于持续迭代阶段，欢迎通过 [**GitHub Issues**](https://github.com/moonbrigt/BabelSnap/issues/new/choose) 反馈 Bug 或提出功能建议。
+- 反馈划词、截图或识别相关问题时，可在 **「实验室 → 开发者模式」** 复现后点击 **「复制诊断摘要」** 一并附上（摘要仅含阶段与耗时，不含原文、译文、剪贴板或密钥）。
+- 各版本更新记录与安装包请查看 [**GitHub Releases**](https://github.com/moonbrigt/BabelSnap/releases)。
 
 ---
 

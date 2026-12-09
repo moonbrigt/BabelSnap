@@ -12,7 +12,7 @@ use slint::{
     },
 };
 
-use crate::{MainWindow, OcrResultWindow, OcrRow, UiPage};
+use crate::{MainWindow, OcrResultWindow, OcrRow, SelectionPopup, UiPage};
 
 struct TestClock(Rc<Cell<u64>>);
 
@@ -81,6 +81,111 @@ fn pixels(
         .flat_map(|row| &row[x_range.clone()])
         .filter(|p| [p.r, p.g, p.b] == rgb)
         .count()
+}
+
+#[test]
+fn recorder_clears_only_unmodified_delete_and_backspace() {
+    slint::slint! {
+        #[edition = "1.19"]
+        import { HotkeyRecorder } from "ui/views/hotkey_recorder.slint";
+        export component RecorderTestWindow inherits Window {
+            callback recorded(string);
+            in-out property <bool> recording <=> recorder.recording;
+            recorder := HotkeyRecorder {
+                x: 0px;
+                y: 0px;
+                width: 220px;
+                height: 40px;
+                shortcut: "Ctrl+Alt+P";
+                can-clear: true;
+                recorded(text) => { root.recorded(text); }
+            }
+        }
+    }
+
+    let clock = TestClock::install();
+    let ui = RecorderTestWindow::new().unwrap();
+    show(&ui);
+    clock.advance(150);
+    let received = Rc::new(RefCell::new(Vec::new()));
+    ui.on_recorded({
+        let received = received.clone();
+        move |text| {
+            received
+                .borrow_mut()
+                .push(crate::hotkey_recorder::shortcut(&text).unwrap())
+        }
+    });
+    let window = ui.window();
+    for (pressed, modifier, expected) in [
+        (Key::Delete, None, ""),
+        (Key::Backspace, None, ""),
+        (Key::Delete, Some(Key::Control), "Ctrl+Delete"),
+        (Key::Backspace, Some(Key::Alt), "Alt+Backspace"),
+        (Key::Delete, Some(Key::Shift), "Shift+Delete"),
+        (Key::Backspace, Some(Key::Meta), "Win+Backspace"),
+    ] {
+        click(window, 30., 14.);
+        assert!(ui.get_recording());
+        if let Some(modifier) = modifier {
+            window.dispatch_event(WindowEvent::KeyPressed {
+                text: modifier.into(),
+            });
+        }
+        key(window, pressed);
+        if let Some(modifier) = modifier {
+            window.dispatch_event(WindowEvent::KeyReleased {
+                text: modifier.into(),
+            });
+        }
+        assert!(!ui.get_recording());
+        assert_eq!(received.borrow_mut().pop().as_deref(), Some(expected));
+    }
+    click(window, 30., 14.);
+    key(window, Key::Escape);
+    assert!(!ui.get_recording());
+    assert!(received.borrow().is_empty());
+}
+
+#[test]
+fn reused_selection_popup_resets_copy_feedback_and_starts_a_fresh_timer() {
+    let clock = TestClock::install();
+    let popup = SelectionPopup::new().unwrap();
+    popup.set_translated("First translation".into());
+    popup.on_copy(|| true);
+    popup.show().unwrap();
+    let window = popup.window();
+    window.set_size(LogicalSize::new(480., 410.));
+    window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+    let confirmed = || {
+        let frame = window.take_snapshot().unwrap();
+        pixels(&frame, [232, 245, 236], 355..440, 9..35) > 100
+    };
+    assert!(!confirmed());
+    click(window, 402., 22.);
+    let _ = confirmed();
+    clock.advance(150);
+    assert!(confirmed(), "first copy must show its confirmation");
+
+    popup.hide().unwrap();
+    popup.set_translated("Next translation".into());
+    popup.invoke_reset_session();
+    popup.show().unwrap();
+    let _ = confirmed();
+    clock.advance(150);
+    assert!(
+        !confirmed(),
+        "the reused popup still shows the old confirmation"
+    );
+
+    click(window, 402., 22.);
+    let _ = confirmed();
+    clock.advance(1150);
+    assert!(confirmed(), "the old timeout cleared the new confirmation");
+    clock.advance(400);
+    let _ = confirmed();
+    clock.advance(150);
+    assert!(!confirmed(), "the new confirmation did not expire");
 }
 
 #[test]
@@ -268,7 +373,7 @@ async fn developer_mode_connects_labs_logging_and_sanitized_copy() {
     vision.kind = ModelKind::Ocr;
     fixture.service.save_model(vision).unwrap();
     let mut binding = fixture.service.binding(ModuleId::IoTranslate).unwrap();
-    binding.translation_model_id = "openai-compatible".into();
+    binding.translation_model_id = Some("openai-compatible".into());
     binding.ocr_model_id = Some("cloud-vision-ocr".into());
     fixture
         .service
@@ -283,10 +388,14 @@ async fn developer_mode_connects_labs_logging_and_sanitized_copy() {
     bridge.bind(&ui);
     let copied = Rc::new(RefCell::new(String::new()));
     let clipboard = copied.clone();
-    bridge.bind_developer(&ui, move |_, _, summary| {
-        clipboard.replace(summary.into());
-        true
-    });
+    bridge.bind_developer(
+        &ui,
+        diagnostics::log_path(&fixture.paths.data_root),
+        move |_, _, summary| {
+            clipboard.replace(summary.into());
+            true
+        },
+    );
     show(&ui);
 
     let reflect = |event| on_event(&ui, &mut state.lock().unwrap(), event);
@@ -295,6 +404,9 @@ async fn developer_mode_connects_labs_logging_and_sanitized_copy() {
             .iter()
             .any(|item| item.page == UiPage::Developer)
     };
+    assert_eq!(ui.get_diagnostic_path().as_str(), path.to_str().unwrap());
+    assert!(ui.get_diagnostic_logs().is_empty());
+    assert!(!path.exists());
     reflect(next(&mut events, |event| matches!(event, Event::Snapshot(_))).await);
     assert!(!visible());
     ui.invoke_navigate(UiPage::Developer);
@@ -311,7 +423,7 @@ async fn developer_mode_connects_labs_logging_and_sanitized_copy() {
     assert!(visible() && diagnostics::enabled());
     ui.invoke_navigate(UiPage::Developer);
     assert_eq!(ui.get_active_page(), UiPage::Developer);
-    assert!(ui.get_diagnostic_path().ends_with("diagnostics.log"));
+    assert_eq!(ui.get_diagnostic_path().as_str(), path.to_str().unwrap());
     assert!(
         ui.get_diagnostic_rows()
             .iter()
@@ -452,7 +564,10 @@ async fn developer_mode_connects_labs_logging_and_sanitized_copy() {
     // Disabling diagnostics joins the writer, so the bytes are stable here.
     let disabled_log = fs::read(path).unwrap();
     diagnostics::record(|| panic!("disabled diagnostics evaluated its event"));
-    selection_diag::record("gesture", "no_match", Instant::now());
+    selection_diag::gesture_miss(
+        bs_core::selection::GestureMiss::MissingStart,
+        Instant::now(),
+    );
     assert_eq!(fs::read(path).unwrap(), disabled_log);
     bus.send(Command::Stop).unwrap();
     controller.await.unwrap();

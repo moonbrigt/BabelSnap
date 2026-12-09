@@ -8,6 +8,7 @@ export component CaptureOverlay inherits Window {
     in property <image> marked;
     in property <float> aspect: 1;
     in property <bool> pinned;
+    in property <bool> one-step;
     in property <float> sx; in property <float> sy;
     in property <float> sw; in property <float> sh;
     in property <[string]> tools;
@@ -43,12 +44,13 @@ export component CaptureOverlay inherits Window {
                     pointer-event(e) => {
                         if e.button == PointerEventButton.left && e.kind == PointerEventKind.down { root.pointer(0,self.mouse-x/self.width,self.mouse-y/self.height); }
                         if e.button == PointerEventButton.left && e.kind == PointerEventKind.up { root.pointer(2,self.mouse-x/self.width,self.mouse-y/self.height); }
+                        if root.one-step && e.button == PointerEventButton.right && e.kind == PointerEventKind.down { root.finish(-1); }
                     }
                     moved => { if self.pressed { root.pointer(1,self.mouse-x/self.width,self.mouse-y/self.height); } }
                 }
             }
         }
-        ScrollView {
+        if !root.one-step: ScrollView {
             height: 90px; vertical-stretch: 0;
             VerticalLayout { padding: Metrics.r-sm; spacing: 4px;
                 HorizontalLayout { spacing: 3px; alignment: start;

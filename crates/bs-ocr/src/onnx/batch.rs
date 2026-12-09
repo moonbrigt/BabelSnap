@@ -1,0 +1,364 @@
+use image::{RgbImage, imageops::FilterType};
+use ort::{
+    memory::Allocator,
+    session::{OutputSelector, RunOptions, Session},
+    value::Tensor,
+};
+
+use super::{
+    OcrLine, OcrQuad, ProviderError, ctc_line, inference_error, model_error, sample, tensor,
+};
+
+const MAX_BATCH: usize = 4;
+const MAX_WIDTH: u32 = 2048;
+const BATCH_BUDGET: usize = 12 * 1024 * 1024;
+const CLASSIFIER_WIDTH: u32 = 160;
+const CLASSIFIER_HEIGHT: u32 = 80;
+const RGB_CHANNELS: usize = 3;
+
+pub(super) struct LineModels {
+    classifier: Session,
+    recognizer: Session,
+    classifier_batch: bool,
+    recognizer_batch: bool,
+    recognizer_steps: Option<usize>,
+    observed_steps: Box<[usize]>,
+    dimensions: (i64, i64),
+    vocabulary: Vec<String>,
+    #[cfg(test)]
+    used_recognizer_batch: bool,
+}
+
+impl LineModels {
+    pub(super) fn new(
+        classifier: Session,
+        classifier_dynamic: bool,
+        recognizer: Session,
+        recognizer_dynamic: bool,
+        dimensions: (i64, i64),
+        vocabulary: Vec<String>,
+    ) -> Self {
+        let classifier_batch =
+            classifier_dynamic && output_shape(&classifier).is_some_and(|shape| shape == [-1, 2]);
+        let (recognizer_batch, recognizer_steps) = match output_shape(&recognizer) {
+            Some([-1, steps, classes]) => (
+                recognizer_dynamic && (*classes == -1 || *classes == vocabulary.len() as i64),
+                usize::try_from(*steps).ok().filter(|steps| *steps > 0),
+            ),
+            _ => (false, None),
+        };
+        Self {
+            classifier,
+            recognizer,
+            classifier_batch,
+            recognizer_batch,
+            recognizer_steps,
+            observed_steps: vec![0; MAX_WIDTH as usize + 1].into_boxed_slice(),
+            dimensions,
+            vocabulary,
+            #[cfg(test)]
+            used_recognizer_batch: false,
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    pub(super) fn used_recognizer_batch(&self) -> bool {
+        self.used_recognizer_batch
+    }
+
+    pub(super) fn recognize(
+        &mut self,
+        image: &RgbImage,
+        boxes: Vec<OcrQuad>,
+    ) -> Result<Vec<OcrLine>, ProviderError> {
+        let mut ordered = vec![None; boxes.len()];
+        let mut crops: Vec<_> = boxes
+            .into_iter()
+            .enumerate()
+            .map(|(index, bounds)| Crop::new(index, bounds, self.dimensions))
+            .collect();
+        // A common tensor width must be identical to each crop's singleton
+        // width. Widening a crop can change recognition even with zero padding.
+        crops.sort_unstable_by_key(|crop| (crop.tensor_width, crop.index));
+        for bucket in crops.chunk_by(|a, b| a.tensor_width == b.tensor_width) {
+            self.recognize_bucket(image, bucket, &mut ordered)?;
+        }
+        Ok(ordered.into_iter().flatten().collect())
+    }
+
+    fn orient(&mut self, crops: &mut [RgbImage]) -> Result<(), ProviderError> {
+        let resized: Vec<_> = crops
+            .iter()
+            .map(|crop| {
+                let width = (CLASSIFIER_HEIGHT * crop.width())
+                    .div_ceil(crop.height())
+                    .clamp(1, CLASSIFIER_WIDTH);
+                image::imageops::resize(crop, width, CLASSIFIER_HEIGHT, FilterType::Triangle)
+            })
+            .collect();
+        if self.classifier_batch && crops.len() > 1 {
+            if let Ok(flips) = self.classify(&resized) {
+                for (crop, flip) in crops.iter_mut().zip(flips) {
+                    if flip {
+                        image::imageops::rotate180_in_place(crop);
+                    }
+                }
+                return Ok(());
+            }
+            self.classifier_batch = false;
+        }
+        for (crop, resized) in crops.iter_mut().zip(&resized) {
+            if self.classify(std::slice::from_ref(resized))?[0] {
+                image::imageops::rotate180_in_place(crop);
+            }
+        }
+        Ok(())
+    }
+
+    fn classify(&mut self, crops: &[RgbImage]) -> Result<Vec<bool>, ProviderError> {
+        let input = tensor(crops, CLASSIFIER_WIDTH)?;
+        let outputs = self
+            .classifier
+            .run(ort::inputs![input])
+            .map_err(|_| inference_error())?;
+        let (shape, scores) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|_| inference_error())?;
+        if **shape != [crops.len() as i64, 2] || scores.len() != crops.len() * 2 {
+            return Err(model_error());
+        }
+        Ok(scores
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|s| s[1] > s[0] && s[1] > 0.9)
+            .collect())
+    }
+
+    fn recognize_bucket(
+        &mut self,
+        image: &RgbImage,
+        mut crops: &[Crop],
+        ordered: &mut [Option<OcrLine>],
+    ) -> Result<(), ProviderError> {
+        let width = crops[0].tensor_width as usize;
+        while !crops.is_empty() {
+            let steps = self.recognizer_steps.unwrap_or(self.observed_steps[width]);
+            let n = if self.recognizer_batch {
+                batch_len(crops, steps, self.vocabulary.len())
+            } else {
+                1
+            };
+            let group = &crops[..n];
+            let mut pixels: Vec<_> = group.iter().map(|crop| crop.extract(image)).collect();
+            self.orient(&mut pixels)?;
+            match self.read(&pixels, group, (n > 1).then_some(steps), ordered) {
+                Ok(steps) => {
+                    self.observed_steps[width] = steps;
+                    #[cfg(test)]
+                    {
+                        self.used_recognizer_batch |= n > 1;
+                    }
+                    crops = &crops[n..];
+                }
+                Err(_) if n > 1 => {
+                    // Drop the group's crops before retrying with unbound singleton
+                    // outputs. Some custom graphs only run with a batch size of one.
+                    self.recognizer_batch = false;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn read(
+        &mut self,
+        pixels: &[RgbImage],
+        crops: &[Crop],
+        steps: Option<usize>,
+        ordered: &mut [Option<OcrLine>],
+    ) -> Result<usize, ProviderError> {
+        let input = tensor(pixels, crops[0].tensor_width)?;
+        let classes = self.vocabulary.len();
+        let batch = crops.len();
+        let options;
+        let output = if let Some(steps) = steps {
+            // Bind a fixed-size output so even misleading custom metadata
+            // cannot cause a larger batched logits allocation.
+            let buffer = Tensor::<f32>::new(&Allocator::default(), [batch, steps, classes])
+                .map_err(|_| inference_error())?;
+            let selector =
+                OutputSelector::default().preallocate(self.recognizer.outputs()[0].name(), buffer);
+            options = RunOptions::new()
+                .map_err(|_| inference_error())?
+                .with_outputs(selector);
+            self.recognizer
+                .run_with_options(ort::inputs![input], &options)
+        } else {
+            self.recognizer.run(ort::inputs![input])
+        }
+        .map_err(|_| inference_error())?;
+        let (shape, data) = output[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|_| inference_error())?;
+        let [actual_batch, steps, actual_classes] = **shape else {
+            return Err(inference_error());
+        };
+        let steps = usize::try_from(steps).map_err(|_| inference_error())?;
+        if actual_batch != batch as i64 || actual_classes != classes as i64 {
+            return Err(model_error());
+        }
+        let stride = steps.checked_mul(classes).ok_or_else(inference_error)?;
+        if stride.checked_mul(batch) != Some(data.len()) {
+            return Err(inference_error());
+        }
+        for (index, crop) in crops.iter().enumerate() {
+            ordered[crop.index] = ctc_line(
+                &data[index * stride..(index + 1) * stride],
+                &self.vocabulary,
+                crop.bounds,
+            );
+        }
+        Ok(steps)
+    }
+}
+
+fn output_shape(session: &Session) -> Option<&[i64]> {
+    let [output] = session.outputs() else {
+        return None;
+    };
+    output.dtype().tensor_shape().map(|shape| &**shape)
+}
+
+fn batch_len(crops: &[Crop], steps: usize, classes: usize) -> usize {
+    if steps == 0 {
+        return 1;
+    }
+    let logits_bytes = steps
+        .saturating_mul(classes)
+        .saturating_mul(size_of::<f32>());
+    // Orientation finishes before recognition starts. Its resized crops and
+    // classifier tensors can coexist with the raw crops.
+    let classifier_pixels = CLASSIFIER_WIDTH as usize * CLASSIFIER_HEIGHT as usize * RGB_CHANNELS;
+    let classifier_bytes = classifier_pixels + (classifier_pixels + 2) * size_of::<f32>();
+    let mut remaining = BATCH_BUDGET;
+    crops
+        .iter()
+        .take(MAX_BATCH)
+        .take_while(|crop| {
+            let crop_bytes = crop.rows as usize * crop.width as usize * RGB_CHANNELS;
+            let tensor_bytes =
+                crop.rows as usize * crop.tensor_width as usize * RGB_CHANNELS * size_of::<f32>();
+            let bytes = crop_bytes
+                .saturating_add(classifier_bytes.max(tensor_bytes.saturating_add(logits_bytes)));
+            if let Some(rest) = remaining.checked_sub(bytes) {
+                remaining = rest;
+                true
+            } else {
+                false
+            }
+        })
+        .count()
+        .max(1)
+}
+
+struct Crop {
+    index: usize,
+    bounds: OcrQuad,
+    rotate: bool,
+    rows: u32,
+    width: u32,
+    tensor_width: u32,
+}
+
+impl Crop {
+    fn new(index: usize, bounds: OcrQuad, (height, width): (i64, i64)) -> Self {
+        let [a, b, _, d] = bounds.points;
+        let box_width = (b.x - a.x).hypot(b.y - a.y);
+        let box_height = (d.x - a.x).hypot(d.y - a.y);
+        let rotate = box_height > box_width * 1.5;
+        let (w, h) = if rotate {
+            (box_height, box_width)
+        } else {
+            (box_width, box_height)
+        };
+        let rows = u32::try_from(height).ok().filter(|h| *h != 0).unwrap_or(48);
+        let scaled = (f64::from(rows) * w / h.max(1.0))
+            .ceil()
+            .clamp(1.0, f64::from(MAX_WIDTH)) as u32;
+        let tensor_width = u32::try_from(width)
+            .ok()
+            .filter(|w| *w != 0)
+            .unwrap_or(scaled.max(320));
+        Self {
+            index,
+            bounds,
+            rotate,
+            rows,
+            width: scaled.min(tensor_width),
+            tensor_width,
+        }
+    }
+
+    fn extract(&self, image: &RgbImage) -> RgbImage {
+        let [a, b, c, d] = self.bounds.points;
+        RgbImage::from_fn(self.width, self.rows, |x, y| {
+            let (u, v) = (
+                (f64::from(x) + 0.5) / f64::from(self.width),
+                (f64::from(y) + 0.5) / f64::from(self.rows),
+            );
+            let (u, v) = if self.rotate { (1.0 - v, u) } else { (u, v) };
+            let interp =
+                |a, b, c, d| (a * (1.0 - u) + b * u) * (1.0 - v) + (d * (1.0 - u) + c * u) * v;
+            sample(
+                image,
+                interp(a.x, b.x, c.x, d.x),
+                interp(a.y, b.y, c.y, d.y),
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_budget_counts_crops_inputs_and_outputs_before_extraction() {
+        let bounds = OcrQuad::from_rect(0., 0., 320., 48.);
+        let standard = std::array::from_fn::<_, MAX_BATCH, _>(|i| Crop::new(i, bounds, (48, 320)));
+        assert_eq!(batch_len(&standard, 0, 18_710), 1);
+        assert_eq!(batch_len(&standard, 40, 18_710), 3);
+        assert_eq!(batch_len(&standard, 80, 18_710), 2);
+        assert_eq!(batch_len(&standard, usize::MAX, 18_710), 1);
+
+        let wide = OcrQuad::from_rect(0., 0., 1024., 416.);
+        let large = std::array::from_fn::<_, MAX_BATCH, _>(|i| Crop::new(i, wide, (416, 1024)));
+        // Two input tensors and logits fit. The crop buffers push them past 12 MiB.
+        assert_eq!(batch_len(&large, 16, 100), 1);
+
+        let padded = std::array::from_fn::<_, MAX_BATCH, _>(|i| Crop::new(i, bounds, (1024, 2048)));
+        // A single input tensor exceeds the budget. Keep the singleton path usable.
+        assert_eq!(batch_len(&padded, 16, 100), 1);
+    }
+
+    #[test]
+    fn crop_keeps_its_singleton_shape_and_rotates_tall_boxes() {
+        let narrow = Crop::new(2, OcrQuad::from_rect(2., 4., 40., 20.), (-1, -1));
+        let tall = Crop::new(1, OcrQuad::from_rect(4., 2., 10., 100.), (48, -1));
+        let fixed = Crop::new(0, tall.bounds, (48, 320));
+        assert_eq!(
+            (narrow.width, narrow.tensor_width, narrow.rotate),
+            (96, 320, false)
+        );
+        assert_eq!(
+            (tall.width, tall.tensor_width, tall.rotate),
+            (480, 480, true)
+        );
+        assert_eq!(
+            (fixed.width, fixed.tensor_width, fixed.rotate),
+            (320, 320, true)
+        );
+    }
+}

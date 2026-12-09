@@ -22,6 +22,8 @@ use crate::{
     models::ModelDraft,
 };
 
+#[cfg(windows)]
+mod desktop_review;
 mod feedback_ui;
 mod io;
 pub(crate) mod mock;
@@ -79,6 +81,77 @@ pub(crate) fn open(paths: &AppDataPaths) -> AppService {
 }
 
 #[tokio::test]
+async fn prewarmed_client_remains_idle_and_reuses_a_keep_alive_connection() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let fixture = Fixture::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    configure_mock(&fixture, &listener);
+    let service = fixture.service.clone();
+    let warmed = tokio::task::spawn_blocking(move || service.translation_http().unwrap())
+        .await
+        .unwrap();
+    assert!(fixture.service.current_network().is_none());
+    assert!(
+        timeout(Duration::from_millis(30), listener.accept())
+            .await
+            .is_err()
+    );
+
+    let server = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        for _ in 0..2 {
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            stream.read_exact(&mut vec![0; length]).await.unwrap();
+            let body = r#"{"choices":[{"message":{"content":"fixture result"}}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+    };
+    let requests = async {
+        for _ in 0..2 {
+            let network = fixture.service.network().unwrap();
+            assert!(Arc::ptr_eq(&warmed, &network.http));
+            let result = network
+                .router
+                .translate(&TranslationRequest {
+                    text: "fixture source".into(),
+                    source_language: "auto".into(),
+                    target_language: "zh".into(),
+                    model_id: None,
+                    module_id: Some(MODULE),
+                })
+                .await
+                .unwrap();
+            assert_eq!(result.translated_text, "fixture result");
+        }
+    };
+    timeout(Duration::from_secs(3), async {
+        tokio::join!(server, requests)
+    })
+    .await
+    .expect("both requests should use the same TCP connection");
+}
+
+#[tokio::test]
 async fn streamlined_general_settings_keep_defaults_and_manual_unload() {
     let view = include_str!("../ui/views/general.slint");
     for removed in [
@@ -110,7 +183,16 @@ async fn streamlined_general_settings_keep_defaults_and_manual_unload() {
 async fn corrupt_capture_pool_blocks_before_ocr_until_capture_binding_confirmed() {
     let fixture = Fixture::new(true);
     let service = &fixture.service;
-    let result = service.translate_capture(Vec::new()).await;
+    let result = service
+        .translate_capture(
+            bs_platform::CapturedFrame {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            }
+            .into(),
+        )
+        .await;
     assert!(matches!(
         result,
         Err(AppError::Storage(
@@ -128,18 +210,28 @@ async fn corrupt_capture_pool_blocks_before_ocr_until_capture_binding_confirmed(
             .contains(&ModuleId::Capture)
     );
 }
-#[test]
-fn capture_settings_clear_and_reopen() {
+#[tokio::test]
+async fn capture_settings_clear_and_reopen() {
     use crate::capture::CaptureChange;
+    use crate::shortcuts::Shortcut;
     let f = Fixture::new(false);
-    f.service
-        .update_capture(CaptureChange::Hotkey(String::new()))
-        .unwrap();
+    let (bus, mut events, task) = f.start();
+    for key in ["Ctrl+Alt+F11", ""] {
+        bus.send(Command::SetShortcut(Shortcut::QuickPin, key.into()))
+            .unwrap();
+        next(&mut events, |event| {
+            matches!(event, Event::Snapshot(s)
+            if s.capture.quick_pin_hotkey.as_deref() == (!key.is_empty()).then_some(key))
+        })
+        .await;
+    }
+    bus.send(Command::Stop).unwrap();
+    task.await.unwrap();
     f.service
         .update_capture(CaptureChange::HideOnCapture(false))
         .unwrap();
     let s = open(&f.paths).snapshot().unwrap();
-    assert!(s.capture.hotkey.is_empty());
+    assert!(s.capture.quick_pin_hotkey.is_none());
     assert!(!s.general.hide_main_window_on_capture);
 }
 
@@ -269,7 +361,7 @@ pub(crate) async fn next(
 
 #[cfg(windows)]
 #[test]
-fn ready_rapid_only_switches_native_bindings_and_persists() {
+fn ready_rapid_selects_an_unset_global_ocr_default_and_preserves_overrides() {
     use bs_core::catalog::{RAPID_BASE_FILES, RAPID_DEFAULT, RAPID_DIRECTORY, WINDOWS_NATIVE_OCR};
     for cloud in [false, true] {
         let f = Fixture::new(false);
@@ -300,20 +392,26 @@ fn ready_rapid_only_switches_native_bindings_and_persists() {
         assert!(!service.activate_installed_rapid(RAPID_DEFAULT).unwrap());
         let reopened = open(&f.paths);
         assert_eq!(
-            reopened
-                .binding(ModuleId::Capture)
+            &reopened
+                .snapshot()
                 .unwrap()
-                .ocr_model_id
-                .as_deref(),
-            Some(RAPID_DEFAULT)
+                .pool
+                .resolve_module_ocr(ModuleId::Capture)
+                .unwrap()
+                .asset
+                .id,
+            RAPID_DEFAULT
         );
         assert_eq!(
-            reopened
-                .binding(ModuleId::IoTranslate)
+            &reopened
+                .snapshot()
                 .unwrap()
-                .ocr_model_id
-                .as_deref(),
-            Some(if cloud { "baidu-ocr" } else { RAPID_DEFAULT })
+                .pool
+                .resolve_module_ocr(ModuleId::IoTranslate)
+                .unwrap()
+                .asset
+                .id,
+            if cloud { "baidu-ocr" } else { RAPID_DEFAULT }
         );
         let mut manual = reopened.binding(ModuleId::Capture).unwrap();
         manual.ocr_model_id = Some(WINDOWS_NATIVE_OCR.into());
@@ -353,24 +451,32 @@ async fn windows_ocr_pool_tracks_install_selection_and_external_deletion() {
     let check = |snapshot: &crate::controller::AppSnapshot, module, active, rapid_ready| {
         let rows = rows(snapshot, module);
         let current: Vec<_> = rows.iter().filter(|row| row.current).collect();
-        assert_eq!(current.len(), 1);
-        assert_eq!(current[0].id, active);
-        assert_eq!(current[0].status, "就绪");
+        let resolved = snapshot.pool.resolve_module_ocr(module).unwrap();
+        assert_eq!(
+            current.len(),
+            usize::from(!resolved.follows_default && snapshot.model_ready(resolved.asset))
+        );
+        if let Some(current) = current.first() {
+            assert_eq!(current.id, active);
+            assert_eq!(current.status, "就绪");
+        }
         let rapid = rows.iter().find(|row| row.id == RAPID_DEFAULT).unwrap();
         assert_eq!(rapid.status, if rapid_ready { "就绪" } else { "未安装" });
         assert_eq!(rapid.selectable, rapid_ready);
         assert!(rapid.downloadable);
         let binding = crate::view_model::binding(snapshot, Some(module), false);
-        assert_eq!(
-            binding.ocr,
-            snapshot.pool.asset(active).unwrap().name.as_str()
-        );
+        let name = &snapshot.pool.asset(active).unwrap().name;
+        if resolved.follows_default {
+            assert_eq!(binding.ocr, format!("跟随默认 · {name}"));
+        } else {
+            assert_eq!(binding.ocr, name.as_str());
+        }
     };
 
     let fresh = service.snapshot().unwrap();
     for module in modules {
         let mut binding = service.binding(module).unwrap();
-        assert_eq!(binding.ocr_model_id.as_deref(), Some(WINDOWS_NATIVE_OCR));
+        assert_eq!(binding.ocr_model_id, None);
         check(&fresh, module, WINDOWS_NATIVE_OCR, false);
         binding.ocr_model_id = Some(RAPID_DEFAULT.into());
         assert!(matches!(
@@ -474,7 +580,7 @@ fn model_pool_never_marks_unready_rows_in_use() {
     {
         let mut binding = snapshot.pool.bindings()[&MODULE].clone();
         match asset.kind {
-            ModelKind::Translation => binding.translation_model_id.clone_from(&asset.id),
+            ModelKind::Translation => binding.translation_model_id = Some(asset.id.clone()),
             ModelKind::Ocr => binding.ocr_model_id = Some(asset.id.clone()),
         }
         snapshot.pool = snapshot.pool.bind_module(binding).unwrap();
@@ -517,9 +623,19 @@ async fn labs_filter_by_function_in_both_languages() {
                     UiPage::Selection,
                     UiPage::History,
                     UiPage::Developer,
+                    UiPage::SilentOcr,
                 ][..],
             ),
-            (1, "", &[UiPage::Capture, UiPage::Io, UiPage::Selection][..]),
+            (
+                1,
+                "",
+                &[
+                    UiPage::Capture,
+                    UiPage::Io,
+                    UiPage::Selection,
+                    UiPage::SilentOcr,
+                ][..],
+            ),
             (2, "", &[UiPage::History][..]),
             (3, "", &[UiPage::Developer][..]),
             (3, "diagnostics", &[UiPage::Developer][..]),
@@ -527,7 +643,12 @@ async fn labs_filter_by_function_in_both_languages() {
             (
                 1,
                 " TRANSLATION ",
-                &[UiPage::Capture, UiPage::Io, UiPage::Selection][..],
+                &[
+                    UiPage::Capture,
+                    UiPage::Io,
+                    UiPage::Selection,
+                    UiPage::SilentOcr,
+                ][..],
             ),
             (2, "历史记录", &[UiPage::History][..]),
             (1, "工具", &[][..]),
@@ -611,6 +732,286 @@ async fn labs_toggle_persists_and_updates_sidebar_and_cards() {
 }
 
 #[tokio::test]
+async fn removing_local_silent_ocr_profile_requires_confirmation_before_cloud_requests() {
+    use bs_core::{
+        CoreError,
+        catalog::{RAPID_BASE_FILES, RAPID_DIRECTORY},
+    };
+    use bs_providers::ProviderError;
+    use bs_storage::StorageError;
+    use slint::Model;
+
+    let fixture = Fixture::new(false);
+    let service = &fixture.service;
+    let module = ModuleId::SilentOcr;
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cloud = "cloud-vision-ocr";
+    let endpoint = format!("http://{}", server.local_addr().unwrap());
+    let mut draft = draft(cloud, cloud, &endpoint, KEY);
+    draft.kind = ModelKind::Ocr;
+    service.save_model(draft).unwrap();
+    service.set_global_default(ModelKind::Ocr, cloud).unwrap();
+
+    let base = fixture.paths.models_dir.join(RAPID_DIRECTORY);
+    fs::create_dir_all(&base).unwrap();
+    for model_file in RAPID_BASE_FILES {
+        fs::File::create(base.join(model_file.file_name))
+            .unwrap()
+            .set_len(model_file.size)
+            .unwrap();
+    }
+    let file = fixture.paths.data_root.join("extension.onnx");
+    fs::write(&file, b"test OCR model").unwrap();
+    let local = service.downloads.import_local_ocr(&file).unwrap();
+    let mut binding = service.binding(module).unwrap();
+    binding.ocr_model_id = Some(local.id.clone());
+    service.select_module_binding(binding, false).unwrap();
+    let before = service.snapshot().unwrap();
+    let row = crate::view_model::pool_groups(&before, ModelKind::Ocr, None, false)
+        .iter()
+        .find_map(|group| group.rows.iter().find(|row| row.id == local.id))
+        .unwrap();
+    assert_eq!(row.removal_modules, "静默截图 OCR");
+    let cloud_asset = before.pool.asset(cloud).unwrap();
+    assert_eq!(
+        before
+            .pool
+            .modules_using_asset(cloud_asset)
+            .collect::<Vec<_>>(),
+        [ModuleId::Capture, ModuleId::IoTranslate]
+    );
+
+    let (bus, mut events, task) = fixture.start();
+    bus.send(Command::RemoveModel(local.id)).unwrap();
+    next(&mut events, |event| {
+        matches!(event, Event::Notice("model-removed"))
+    })
+    .await;
+
+    let reopened = open(&fixture.paths);
+    let after = reopened.snapshot().unwrap();
+    assert_eq!(
+        crate::view_model::ocr_binding_label(&after, module, false),
+        "待确认"
+    );
+    assert_eq!(after.pool.defaults().binding(ModelKind::Ocr), cloud);
+    let network = reopened.network().unwrap();
+    let attempt = timeout(
+        Duration::from_secs(2),
+        network.ocr.recognize(module, bs_ocr::probe_png()),
+    )
+    .await;
+    assert!(matches!(
+        attempt,
+        Ok(Err(ProviderError::Storage(StorageError::Domain(
+            CoreError::InvalidBinding
+        ))))
+    ));
+    assert!(
+        timeout(Duration::from_millis(100), server.accept())
+            .await
+            .is_err()
+    );
+
+    bus.send(Command::Bind(
+        module,
+        BindingChange::Model(ModelKind::Ocr, None),
+    ))
+    .unwrap();
+    next(
+        &mut events,
+        |event| matches!(event, Event::Snapshot(s) if s.pool.resolve_module_ocr(module).is_some()),
+    )
+    .await;
+    let reopened = open(&fixture.paths);
+    let network = reopened.network().unwrap();
+    let (recognized, ()) =
+        tokio::join!(network.ocr.recognize(module, bs_ocr::probe_png()), async {
+            let mut stream = accept_request(&server, "data:image/png;base64,").await;
+            reply(&mut stream, "confirmed OCR").await;
+        });
+    assert_eq!(recognized.unwrap().full_text, "confirmed OCR");
+    bus.send(Command::Stop).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn silent_ocr_launches_independently_and_uses_only_an_inline_labs_card() {
+    use crate::{UiPage, capture::Mode, developer::environment_rows, view_model};
+    use slint::Model;
+
+    let fixture = Fixture::new(false);
+    let (bus, mut events, task) = fixture.start();
+    bus.send(Command::Lab(ModuleId::Capture, false)).unwrap();
+    for enabled in [true, false] {
+        bus.send(Command::Lab(ModuleId::SilentOcr, enabled))
+            .unwrap();
+        let Event::Snapshot(snapshot) = next(&mut events, |event| {
+            matches!(event,
+            Event::Snapshot(s) if !s.labs.is_enabled(ModuleId::Capture)
+                && s.labs.is_enabled(ModuleId::SilentOcr) == enabled)
+        })
+        .await
+        else {
+            unreachable!();
+        };
+        let (nav, cards) = view_model::labs(&snapshot, false, "静默", 0);
+        assert!(!nav.iter().any(|entry| entry.page == UiPage::SilentOcr));
+        let card = cards.row_data(0).unwrap().first;
+        assert_eq!(card.page, UiPage::SilentOcr);
+        assert_eq!(card.enabled, enabled);
+        let engine = snapshot
+            .ocr_engine(ModuleId::SilentOcr)
+            .unwrap()
+            .binding
+            .asset;
+        let row = environment_rows(&snapshot, false).find(|row| row.label == "静默截图 OCR");
+        assert_eq!(row.is_some(), enabled);
+        if let Some(row) = row {
+            assert_eq!(row.value.as_str(), format!("OCR {}", engine.id));
+        }
+        bus.send(Command::LaunchCapture(Mode::SilentOcr)).unwrap();
+        if enabled {
+            next(&mut events, |event| {
+                matches!(event, Event::TriggerCapture(Mode::SilentOcr))
+            })
+            .await;
+        }
+    }
+    // A subsequent snapshot is the barrier for the disabled trigger.
+    bus.send(Command::Lab(ModuleId::Capture, true)).unwrap();
+    next(&mut events, |event| {
+        assert!(!matches!(event, Event::TriggerCapture(Mode::SilentOcr)));
+        matches!(event, Event::Snapshot(s) if s.labs.is_enabled(ModuleId::Capture))
+    })
+    .await;
+    bus.send(Command::Stop).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn global_defaults_publish_resolved_diagnostics_and_route_translation() {
+    use crate::developer::environment_rows;
+
+    let fixture = Fixture::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let mut custom = draft("", "openai-compatible", &endpoint, KEY);
+    custom.name = "private-display-name".into();
+    custom.model_or_region = "private-upstream-model".into();
+    fixture.service.save_model(custom).unwrap();
+    let id = fixture
+        .service
+        .settings
+        .pool()
+        .unwrap()
+        .assets()
+        .iter()
+        .find(|asset| asset.name == "private-display-name")
+        .unwrap()
+        .id
+        .clone();
+    let mut vision = draft("cloud-vision-ocr", "cloud-vision-ocr", &endpoint, KEY);
+    vision.kind = ModelKind::Ocr;
+    fixture.service.save_model(vision).unwrap();
+    fixture.service.set_lab(ModuleId::SilentOcr, true).unwrap();
+    let (bus, mut events, task) = fixture.start();
+    next(&mut events, |event| matches!(event, Event::Snapshot(_))).await;
+
+    bus.send(Command::GlobalDefault(ModelKind::Translation, id.clone()))
+        .unwrap();
+    let Event::Snapshot(snapshot) = next(&mut events, |event| {
+        matches!(event,
+        Event::Snapshot(s) if s.pool.defaults().binding(ModelKind::Translation) == id)
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    let summary = environment_rows(&snapshot, true)
+        .map(|row| row.value.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        summary
+            .iter()
+            .filter(|row| row.starts_with("openai-compatible"))
+            .count(),
+        3
+    );
+    let summary = summary.join("\n");
+    for private in [
+        &endpoint,
+        KEY,
+        "private-display-name",
+        "private-upstream-model",
+        &id,
+    ] {
+        assert!(!summary.contains(private));
+    }
+    bus.send(Command::Translate(1, request("Uses the global model")))
+        .unwrap();
+    reply(
+        &mut accept_request(&listener, "Uses the global model").await,
+        "Resolved",
+    )
+    .await;
+    assert!(
+        matches!(next(&mut events, |event| matches!(event, Event::Translation(1, _))).await,
+        Event::Translation(1, Ok(outcome)) if outcome.entry.translated_text == "Resolved")
+    );
+
+    bus.send(Command::GlobalDefault(
+        ModelKind::Ocr,
+        "cloud-vision-ocr".into(),
+    ))
+    .unwrap();
+    let Event::Snapshot(snapshot) = next(&mut events, |event| {
+        matches!(event, Event::Snapshot(s)
+        if s.pool.defaults().binding(ModelKind::Ocr) == "cloud-vision-ocr")
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        environment_rows(&snapshot, true)
+            .filter(|row| row.value.ends_with("OCR cloud-vision-ocr"))
+            .count(),
+        3
+    );
+
+    bus.send(Command::Bind(
+        ModuleId::SelectionTranslate,
+        BindingChange::Model(ModelKind::Translation, Some("volcengine-free".into())),
+    ))
+    .unwrap();
+    next(&mut events, |event| matches!(event, Event::Snapshot(_))).await;
+    bus.send(Command::GlobalDefault(
+        ModelKind::Translation,
+        "bing-free".into(),
+    ))
+    .unwrap();
+    let Event::Snapshot(snapshot) = next(&mut events, |event| {
+        matches!(event, Event::Snapshot(s)
+        if s.pool.defaults().binding(ModelKind::Translation) == "bing-free")
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    let rows: Vec<_> = environment_rows(&snapshot, true).collect();
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.value.starts_with("bing-free"))
+            .count(),
+        2
+    );
+    assert!(rows.iter().any(|row| row.value == "volcengine-free"));
+    bus.send(Command::Stop).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn corrupt_pool_blocks_text_until_the_user_confirms_the_binding() {
     let fixture = Fixture::new(true);
     let (bus, mut events, task) = fixture.start();
@@ -618,6 +1019,17 @@ async fn corrupt_pool_blocks_text_until_the_user_confirms_the_binding() {
         &mut events,
         |event| matches!(event, Event::Snapshot(s) if s.unconfirmed_translation_modules.len() == 3),
     )
+    .await;
+    bus.send(Command::GlobalDefault(
+        ModelKind::Translation,
+        "bing-free".into(),
+    ))
+    .unwrap();
+    next(&mut events, |event| {
+        matches!(event, Event::Snapshot(s)
+        if s.pool.defaults().binding(ModelKind::Translation) == "bing-free"
+            && s.unconfirmed_translation_modules.len() == 3)
+    })
     .await;
     bus.send(Command::Translate(1, request("Private text")))
         .unwrap();
@@ -643,7 +1055,7 @@ async fn corrupt_pool_blocks_text_until_the_user_confirms_the_binding() {
     next(&mut events, |event| matches!(event, Event::Snapshot(s) if s.unconfirmed_translation_modules.contains(&MODULE))).await;
     bus.send(Command::Bind(
         MODULE,
-        BindingChange::Model(ModelKind::Translation, "volcengine-free".into()),
+        BindingChange::Model(ModelKind::Translation, Some("volcengine-free".into())),
     ))
     .unwrap();
     next(&mut events, |event| matches!(event, Event::Snapshot(s) if s.unconfirmed_translation_modules.len() == 2 && !s.unconfirmed_translation_modules.contains(&MODULE))).await;
@@ -880,7 +1292,7 @@ pub(crate) fn configure_mock(fixture: &Fixture, server: &TcpListener) {
         ))
         .unwrap();
     let mut binding = fixture.service.binding(MODULE).unwrap();
-    binding.translation_model_id = "openai-compatible".into();
+    binding.translation_model_id = Some("openai-compatible".into());
     fixture
         .service
         .select_module_binding(binding, true)

@@ -4,19 +4,28 @@ use bs_core::{OcrLine, OcrQuad, validate_image_payload};
 use windows::{
     Globalization::Language,
     Graphics::Imaging::{
-        BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat,
-        BitmapTransform, ColorManagementMode, ExifOrientationMode,
+        BitmapAlphaMode, BitmapBufferAccessMode, BitmapDecoder, BitmapInterpolationMode,
+        BitmapPixelFormat, BitmapTransform, ColorManagementMode, ExifOrientationMode,
+        SoftwareBitmap,
     },
     Media::Ocr::OcrEngine,
     Storage::Streams::{DataWriter, InMemoryRandomAccessStream},
-    Win32::System::{
-        Com::CoIncrementMTAUsage,
-        WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+    Win32::{
+        Foundation::{E_INVALIDARG, RPC_E_CHANGED_MODE},
+        Graphics::Imaging::{
+            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA,
+            IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeCubic,
+            WICBitmapPaletteTypeCustom,
+        },
+        System::{
+            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage},
+            WinRT::{IMemoryBufferByteAccess, RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+        },
     },
-    core::{HRESULT, HSTRING},
+    core::{HRESULT, HSTRING, Interface},
 };
 
-use crate::{NativeOcr, PlatformError};
+use crate::{CapturedFrame, NativeOcr, PlatformError};
 
 #[derive(Debug, Default)]
 pub struct WindowsNativeOcr;
@@ -37,86 +46,219 @@ impl NativeOcr for WindowsNativeOcr {
     fn recognize_image(&self, image: &[u8], language: &str) -> Result<Vec<OcrLine>, PlatformError> {
         let meta = validate_image_payload(image)
             .map_err(|_| PlatformError::Unavailable("图片格式或尺寸不适合 Windows OCR"))?;
-        on_mta(
-            || {
-                let limit = OcrEngine::MaxImageDimension()?;
-                if meta.width > limit || meta.height > limit {
-                    return Ok(Err(PlatformError::Unavailable(
-                        "图片超过 Windows OCR 尺寸限制，请裁剪后重试",
-                    )));
-                }
-                let engine = if language.eq_ignore_ascii_case("auto") || language.trim().is_empty()
-                {
-                    OcrEngine::TryCreateFromUserProfileLanguages().or_else(|_| {
-                        let languages = OcrEngine::AvailableRecognizerLanguages()?;
-                        OcrEngine::TryCreateFromLanguage(&languages.GetAt(0)?)
-                    })
-                } else {
-                    OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from(
-                        language,
-                    ))?)
-                };
-                let Ok(engine) = engine else {
-                    return Ok(Err(PlatformError::Unavailable(
-                        "Windows OCR 缺少所选语言，请安装系统 OCR 语言包",
-                    )));
-                };
-                let stream = InMemoryRandomAccessStream::new()?;
-                let writer = DataWriter::CreateDataWriter(&stream)?;
-                writer.WriteBytes(image)?;
-                writer.StoreAsync()?.join()?;
-                writer.DetachStream()?;
-                stream.Seek(0)?;
-                let decoder = BitmapDecoder::CreateAsync(&stream)?.join()?;
-                let scale = ocr_scale(meta.width, meta.height, limit);
-                let format = BitmapPixelFormat::Bgra8;
-                let alpha = BitmapAlphaMode::Premultiplied;
-                let bitmap = if scale == 2 {
-                    let transform = BitmapTransform::new()?;
-                    transform.SetScaledWidth(meta.width * scale)?;
-                    transform.SetScaledHeight(meta.height * scale)?;
-                    transform.SetInterpolationMode(BitmapInterpolationMode::Cubic)?;
-                    decoder
-                        .GetSoftwareBitmapTransformedAsync(
-                            format,
-                            alpha,
-                            &transform,
-                            ExifOrientationMode::IgnoreExifOrientation,
-                            ColorManagementMode::DoNotColorManage,
-                        )?
-                        .join()?
-                } else {
-                    decoder
-                        .GetSoftwareBitmapConvertedAsync(format, alpha)?
-                        .join()?
-                };
-                let result = engine.RecognizeAsync(&bitmap)?.join()?;
-                let mut output = Vec::new();
-                for line in result.Lines()? {
-                    let mut bounds = Vec::new();
-                    for word in line.Words()? {
-                        let rect = word.BoundingRect()?;
-                        bounds.push(original_quad(
-                            [rect.X, rect.Y, rect.Width, rect.Height],
-                            scale,
-                        ));
-                    }
-                    if let Some(bounds) = OcrQuad::enclosing(&bounds) {
-                        output.push(OcrLine {
-                            text: clean_spacing(&line.Text()?.to_string_lossy()),
-                            bounds,
-                            confidence: None,
-                        });
-                    }
-                }
-                Ok(Ok(output))
-            },
-            "Windows OCR 无法识别图片，请检查图片格式和系统 OCR 语言包",
-        )?
+        recognize(meta.width, meta.height, language, |scale| {
+            decode_bitmap(image, meta.width, meta.height, scale)
+        })
+    }
+
+    fn recognize_frame(
+        &self,
+        frame: &CapturedFrame,
+        language: &str,
+    ) -> Result<Vec<OcrLine>, PlatformError> {
+        frame
+            .validate_ocr_pixels()
+            .map_err(|_| PlatformError::Unavailable("图片格式或尺寸不适合 Windows OCR"))?;
+        recognize(frame.width, frame.height, language, |scale| {
+            rgba_bitmap(frame, scale)
+        })
     }
 }
 
+fn recognize(
+    width: u32,
+    height: u32,
+    language: &str,
+    prepare: impl FnOnce(u32) -> windows::core::Result<SoftwareBitmap> + Send,
+) -> Result<Vec<OcrLine>, PlatformError> {
+    on_mta(
+        || {
+            let limit = OcrEngine::MaxImageDimension()?;
+            if width > limit || height > limit {
+                return Ok(Err(PlatformError::Unavailable(
+                    "图片超过 Windows OCR 尺寸限制，请裁剪后重试",
+                )));
+            }
+            let engine = if language.eq_ignore_ascii_case("auto") || language.trim().is_empty() {
+                OcrEngine::TryCreateFromUserProfileLanguages().or_else(|_| {
+                    let languages = OcrEngine::AvailableRecognizerLanguages()?;
+                    OcrEngine::TryCreateFromLanguage(&languages.GetAt(0)?)
+                })
+            } else {
+                OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from(
+                    language,
+                ))?)
+            };
+            let Ok(engine) = engine else {
+                return Ok(Err(PlatformError::Unavailable(
+                    "Windows OCR 缺少所选语言，请安装系统 OCR 语言包",
+                )));
+            };
+            let scale = ocr_scale(width, height, limit);
+            let bitmap = prepare(scale)?;
+            let result = engine.RecognizeAsync(&bitmap)?.join()?;
+            let mut output = Vec::new();
+            for line in result.Lines()? {
+                let mut bounds = Vec::new();
+                for word in line.Words()? {
+                    let rect = word.BoundingRect()?;
+                    bounds.push(original_quad(
+                        [rect.X, rect.Y, rect.Width, rect.Height],
+                        scale,
+                    ));
+                }
+                if let Some(bounds) = OcrQuad::enclosing(&bounds) {
+                    output.push(OcrLine {
+                        text: clean_spacing(&line.Text()?.to_string_lossy()),
+                        bounds,
+                        confidence: None,
+                    });
+                }
+            }
+            Ok(Ok(output))
+        },
+        "Windows OCR 无法识别图片，请检查图片格式和系统 OCR 语言包",
+    )?
+}
+
+fn decode_bitmap(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    scale: u32,
+) -> windows::core::Result<SoftwareBitmap> {
+    let stream = InMemoryRandomAccessStream::new()?;
+    let writer = DataWriter::CreateDataWriter(&stream)?;
+    writer.WriteBytes(bytes)?;
+    writer.StoreAsync()?.join()?;
+    writer.DetachStream()?;
+    stream.Seek(0)?;
+    let decoder = BitmapDecoder::CreateAsync(&stream)?.join()?;
+    let format = BitmapPixelFormat::Bgra8;
+    let alpha = BitmapAlphaMode::Premultiplied;
+    if scale == 2 {
+        let transform = BitmapTransform::new()?;
+        transform.SetScaledWidth(width * scale)?;
+        transform.SetScaledHeight(height * scale)?;
+        transform.SetInterpolationMode(BitmapInterpolationMode::Cubic)?;
+        decoder
+            .GetSoftwareBitmapTransformedAsync(
+                format,
+                alpha,
+                &transform,
+                ExifOrientationMode::IgnoreExifOrientation,
+                ColorManagementMode::DoNotColorManage,
+            )?
+            .join()
+    } else {
+        decoder
+            .GetSoftwareBitmapConvertedAsync(format, alpha)?
+            .join()
+    }
+}
+
+fn rgba_bitmap(frame: &CapturedFrame, scale: u32) -> windows::core::Result<SoftwareBitmap> {
+    let (width, height) = (frame.width * scale, frame.height * scale);
+    with_bitmap_pixels(width, height, |stride, output| {
+        if scale == 1 {
+            let row_bytes = width as usize * 4;
+            for (src, dst) in frame
+                .rgba
+                .chunks_exact(row_bytes)
+                .zip(output.chunks_mut(stride as usize))
+            {
+                for (rgba, bgra) in src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0)
+                {
+                    let alpha = u16::from(rgba[3]);
+                    let premultiply = |c: u8| ((u16::from(c) * alpha + 127) / 255) as u8;
+                    *bgra = [
+                        premultiply(rgba[2]),
+                        premultiply(rgba[1]),
+                        premultiply(rgba[0]),
+                        rgba[3],
+                    ];
+                }
+            }
+            return Ok(());
+        }
+
+        // Use the same cubic WIC scaling and premultiplied destination as the PNG path.
+        let mut bgra = frame.rgba.clone();
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        // SAFETY: The bitmap dimensions and source stride match the validated frame.
+        unsafe {
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let source = factory.CreateBitmapFromMemory(
+                frame.width,
+                frame.height,
+                &GUID_WICPixelFormat32bppBGRA,
+                frame.width * 4,
+                &bgra,
+            )?;
+            let scaler = factory.CreateBitmapScaler()?;
+            scaler.Initialize(&source, width, height, WICBitmapInterpolationModeCubic)?;
+            let converter = factory.CreateFormatConverter()?;
+            converter.Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )?;
+            converter.CopyPixels(std::ptr::null(), stride, output)
+        }
+    })
+}
+
+fn with_bitmap_pixels(
+    width: u32,
+    height: u32,
+    fill: impl FnOnce(u32, &mut [u8]) -> windows::core::Result<()>,
+) -> windows::core::Result<SoftwareBitmap> {
+    let bitmap = SoftwareBitmap::CreateWithAlpha(
+        BitmapPixelFormat::Bgra8,
+        width as i32,
+        height as i32,
+        BitmapAlphaMode::Premultiplied,
+    )?;
+    {
+        let lock = bitmap.LockBuffer(BitmapBufferAccessMode::Write)?;
+        let plane = lock.GetPlaneDescription(0)?;
+        let reference = lock.CreateReference()?;
+        let access = reference.cast::<IMemoryBufferByteAccess>()?;
+        let (mut ptr, mut capacity) = (std::ptr::null_mut(), 0);
+        // SAFETY: Both output pointers are writable and the lock keeps the buffer alive.
+        unsafe { access.GetBuffer(&mut ptr, &mut capacity)? };
+        let invalid = || windows::core::Error::from_hresult(E_INVALIDARG);
+        let start = u32::try_from(plane.StartIndex).map_err(|_| invalid())?;
+        let stride = u32::try_from(plane.Stride).map_err(|_| invalid())?;
+        let end =
+            u64::from(start) + u64::from(stride) * u64::from(height - 1) + u64::from(width * 4);
+        if ptr.is_null() || stride < width * 4 || end > u64::from(capacity) {
+            return Err(invalid());
+        }
+        // SAFETY: The write lock is exclusive and the requested range lies inside the live buffer.
+        let output = unsafe {
+            let ptr = ptr.add(start as usize);
+            let len = end as usize - start as usize;
+            ptr.write_bytes(0, len);
+            std::slice::from_raw_parts_mut(ptr, len)
+        };
+        fill(stride, output)?;
+    }
+    Ok(bitmap)
+}
+
 fn ocr_scale(width: u32, height: u32, limit: u32) -> u32 {
+    // Preserve the recognition scale shared by encoded inputs and screenshots.
     if width.min(height) <= 1800 && width.max(height) <= limit / 2 {
         2
     } else {
@@ -171,7 +313,7 @@ impl Apartment {
                 .map_err(|error| error.code())
         })
         .map_err(windows::core::Error::from_hresult)?;
-        // The dedicated worker has no preexisting COM apartment.
+        // Each successful initialization is balanced by the guard on this thread.
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
         Ok(Self)
     }
@@ -188,6 +330,11 @@ fn on_mta<T: Send>(
     action: impl FnOnce() -> windows::core::Result<T> + Send,
     error: &'static str,
 ) -> Result<T, PlatformError> {
+    match Apartment::enter() {
+        Ok(_apartment) => return action().map_err(|_| PlatformError::Unavailable(error)),
+        Err(failure) if failure.code() == RPC_E_CHANGED_MODE => {}
+        Err(_) => return Err(PlatformError::Unavailable(error)),
+    }
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .name("babelsnap-winrt-ocr".into())

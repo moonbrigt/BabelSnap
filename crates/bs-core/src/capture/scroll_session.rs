@@ -1,4 +1,4 @@
-use super::{FrameView, PixelFormat, ScrollMatchOutcome, ScrollMatcher};
+use super::{FrameView, IntRect, PixelFormat, ScrollMatchOutcome, ScrollMatcher};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -41,6 +41,30 @@ impl ScrollStrip {
             height: frame.height - start,
         }
     }
+
+    fn side_template(&self, viewport: IntRect) -> Vec<u8> {
+        const SAMPLES: usize = 31;
+        let end = viewport.bottom() as usize;
+        let start = (viewport.y as usize).max(end.saturating_sub(SAMPLES * 3));
+        let rows: Vec<_> = self
+            .view()
+            .rows()
+            .skip(start)
+            .take(end - start)
+            .step_by(3)
+            .map(|row| row.as_chunks::<4>().0)
+            .collect();
+        let mut template = Vec::with_capacity(self.width as usize * 4);
+        let mut pixels = [[0u8; 4]; SAMPLES];
+        for x in 0..self.width as usize {
+            for (pixel, row) in pixels.iter_mut().zip(&rows) {
+                *pixel = row[x];
+            }
+            let (_, median, _) = pixels[..rows.len()].select_nth_unstable(rows.len() / 2);
+            template.extend_from_slice(median);
+        }
+        template
+    }
 }
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct ScrollDebugEntry {
@@ -58,7 +82,8 @@ pub struct ScrollSession {
     height: u32,
     limit: u32,
     position: i64,
-    body: Option<std::ops::Range<usize>>,
+    viewport: Option<IntRect>,
+    side_row: Option<Vec<u8>>,
     stationary: u32,
     content_revision: u64,
     frame_count: u32,
@@ -83,7 +108,8 @@ impl ScrollSession {
             height: first.height,
             limit,
             position: 0,
-            body: None,
+            viewport: None,
+            side_row: None,
             stationary: 0,
             content_revision: 0,
             frame_count: 1,
@@ -99,21 +125,22 @@ impl ScrollSession {
             return Err(ScrollError::InvalidFrame);
         }
         let mut reference = self.position;
-        let (mut outcome, mut body) =
-            ScrollMatcher::match_regions(self.last.view(), frame, self.body.clone());
+        let (mut outcome, mut viewport) =
+            ScrollMatcher::match_regions(self.last.view(), frame, self.viewport);
         if outcome == ScrollMatchOutcome::NoOverlap {
             let tail = i64::from(self.height - frame.height);
+            let moving_height = self.viewport.map_or(frame.height, |r| r.height as u32);
             // Reconstruct two overlapping views from committed strips on demand.
             // A rejected frame never becomes a reference or changes output pixels.
-            for origin in [tail, (tail - i64::from(frame.height * 3 / 4)).max(0)] {
+            for origin in [tail, (tail - i64::from(moving_height * 3 / 4)).max(0)] {
                 if origin == self.position {
                     continue;
                 }
                 let anchor = self.retained_view(origin as u32);
-                let matched = ScrollMatcher::match_regions(anchor.view(), frame, self.body.clone());
+                let matched = ScrollMatcher::match_regions(anchor.view(), frame, self.viewport);
                 if matched.0 != ScrollMatchOutcome::NoOverlap {
                     reference = origin;
-                    (outcome, body) = matched;
+                    (outcome, viewport) = matched;
                     if outcome == ScrollMatchOutcome::Stationary {
                         self.position = origin;
                         self.last = ScrollStrip::copy(frame, 0);
@@ -133,44 +160,36 @@ impl ScrollSession {
                 if end > i64::from(self.limit) {
                     return Err(ScrollError::Limit);
                 }
-                let footer = frame.height
-                    - body
-                        .as_ref()
-                        .expect("a match identifies the moving region")
-                        .end as u32;
-                let last = ScrollStrip::copy(frame, 0);
-                let (remove, source) = if end <= i64::from(self.height) {
-                    (0, frame.height)
+                let viewport = viewport.expect("a match identifies the moving viewport");
+                let bottom = viewport.bottom() as u32;
+                let footer = frame.height - bottom;
+                if viewport.width as u32 != frame.width && self.side_row.is_none() {
+                    let initial = self.strips.first().expect("first capture retained");
+                    self.side_row = Some(initial.side_template(viewport));
+                }
+                if end <= i64::from(self.height) {
+                    self.refresh_footer(frame, bottom);
+                } else if viewport.width as u32 != frame.width {
+                    let source = (i64::from(self.height - footer) - position) as u32;
+                    self.replace_tail(footer, frame, source, Some(viewport));
                 } else if reference + i64::from(frame.height) == i64::from(self.height) {
-                    (frame.height - seam_in_prev, seam_in_next)
+                    self.replace_tail(frame.height - seam_in_prev, frame, seam_in_next, None);
                 } else {
                     // The seam is against a rolled-back viewport. Keep already collected rows.
-                    (footer, (i64::from(self.height - footer) - position) as u32)
-                };
-                self.replace_tail(remove, frame, source);
-                self.body = body;
+                    let source = (i64::from(self.height - footer) - position) as u32;
+                    self.replace_tail(footer, frame, source, None);
+                }
+                self.viewport = Some(viewport);
                 self.position = position;
                 self.height = i64::from(self.height).max(end) as u32;
-                self.last = last;
+                self.last = ScrollStrip::copy(frame, 0);
                 self.stationary = 0;
             }
             ScrollMatchOutcome::Stationary => {
                 if self.position + i64::from(frame.height) == i64::from(self.height)
-                    && let Some(body) = &self.body
+                    && let Some(viewport) = self.viewport
                 {
-                    let start = body.end as u32;
-                    let footer = frame.height - start;
-                    if footer > 0
-                        && !self
-                            .last
-                            .view()
-                            .rows()
-                            .skip(start as usize)
-                            .eq(frame.rows().skip(start as usize))
-                    {
-                        self.replace_tail(footer, frame, start);
-                        self.last = ScrollStrip::copy(frame, 0);
-                    }
+                    self.refresh_footer(frame, viewport.bottom() as u32);
                 }
                 self.stationary = self.stationary.saturating_add(1);
             }
@@ -189,13 +208,15 @@ impl ScrollSession {
     }
     fn retained_view(&self, origin: u32) -> ScrollStrip {
         let h = self.last.height;
-        let body = self.body.clone().unwrap_or(0..h as usize);
+        let (top, bottom) = self
+            .viewport
+            .map_or((0, h), |r| (r.y as u32, r.bottom() as u32));
         let stride = self.width() as usize * 4;
         let mut pixels = Vec::with_capacity(h as usize * stride);
         for wanted in [
-            0..body.start as u32,
-            origin + body.start as u32..origin + body.end as u32,
-            self.height - (h - body.end as u32)..self.height,
+            0..top,
+            origin + top..origin + bottom,
+            self.height - (h - bottom)..self.height,
         ] {
             let mut y = 0;
             for strip in &self.strips {
@@ -220,7 +241,28 @@ impl ScrollSession {
         }
     }
 
-    fn replace_tail(&mut self, mut remove: u32, frame: FrameView<'_>, source: u32) {
+    fn refresh_footer(&mut self, frame: FrameView<'_>, bottom: u32) {
+        let footer = frame.height - bottom;
+        if footer > 0 {
+            let tail = self.strips.last().expect("footer retained");
+            let same = tail
+                .view()
+                .rows()
+                .skip((tail.height - footer) as usize)
+                .eq(frame.rows().skip(bottom as usize));
+            if frame.format != PixelFormat::Rgba || !same {
+                self.replace_tail(footer, frame, bottom, None);
+            }
+        }
+    }
+
+    fn replace_tail(
+        &mut self,
+        mut remove: u32,
+        frame: FrameView<'_>,
+        source: u32,
+        inset: Option<IntRect>,
+    ) {
         if remove != 0 || source < frame.height {
             self.content_revision += 1;
         }
@@ -242,7 +284,24 @@ impl ScrollSession {
             }
         }
         if source < frame.height {
-            self.strips.push(ScrollStrip::copy(frame, source));
+            let mut strip = ScrollStrip::copy(frame, source);
+            if let (Some(r), Some(side)) = (inset, &self.side_row) {
+                let stride = frame.width as usize * 4;
+                let left = r.x as usize * 4;
+                let right = r.right() as usize * 4;
+                // Use the usual side colors near the join so a row crossing
+                // sidebar lettering does not stretch its strokes down the image.
+                // The next frame contributes only new middle pixels and its footer.
+                for row in strip
+                    .pixels_rgba
+                    .chunks_exact_mut(stride)
+                    .take((r.bottom() as u32 - source) as usize)
+                {
+                    row[..left].copy_from_slice(&side[..left]);
+                    row[right..].copy_from_slice(&side[right..]);
+                }
+            }
+            self.strips.push(strip);
         }
     }
     pub fn width(&self) -> u32 {
@@ -250,6 +309,10 @@ impl ScrollSession {
     }
     pub fn total_height(&self) -> u32 {
         self.height
+    }
+    /// Verified scrollable rectangle in coordinates local to the capture.
+    pub fn active_viewport(&self) -> Option<IntRect> {
+        self.viewport
     }
     pub fn frame_count(&self) -> u32 {
         self.frame_count

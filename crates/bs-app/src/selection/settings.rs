@@ -81,27 +81,14 @@ impl Bridge {
                 b.selection_change(u, Change::Remove(v.to_string()))
             }),
         );
-        ui.on_selection_recording_changed(
-            self.listen(|b, u, v| b.send(u, Command::Selection(Operation::Recording(v)))),
-        );
         ui.on_selection_record(self.listen(|b, u, v: SharedString| {
-            match crate::hotkey_recorder::shortcut(v.as_str()) {
-                Ok(k) if !k.is_empty() => b.selection_change(u, Change::Hotkey(k)),
-                _ => u.set_selection_status("快捷键无效".into()),
-            }
+            crate::shortcuts::Shortcut::Selection.record(b, u, v.as_str());
         }));
         ui.on_selection_refresh(
             self.listen0(|b, u| b.send(u, Command::Selection(Operation::RefreshApps))),
         );
         ui.on_selection_pick(self.listen(|b, u, i: i32| {
-            let name = b
-                .state
-                .lock()
-                .expect("UI state poisoned")
-                .floating
-                .as_ref()
-                .and_then(|f| f.apps.get(i as usize))
-                .cloned();
+            let name = super::Floating::with(|f| f.apps.get(i as usize).cloned()).flatten();
             if let Some(name) = name {
                 b.selection_change(u, Change::Add(name));
             }

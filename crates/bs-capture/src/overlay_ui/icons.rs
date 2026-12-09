@@ -87,7 +87,7 @@ pub(super) fn path(button: Button) -> Option<Path> {
             p.move_to(13.0, 7.0);
             p.line_to(19.0, 7.0);
         }
-        Action(A::Ocr) => {
+        Action(A::Ocr | A::SilentOcr) => {
             p.move_to(3.0, 9.0);
             p.line_to(3.0, 3.0);
             p.line_to(9.0, 3.0);

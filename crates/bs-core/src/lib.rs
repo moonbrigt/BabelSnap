@@ -52,6 +52,7 @@ pub enum ModelSource {
 #[serde(rename_all = "kebab-case")]
 pub enum ModuleId {
     Capture,
+    SilentOcr,
     IoTranslate,
     SelectionTranslate,
     History,

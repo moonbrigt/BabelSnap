@@ -45,7 +45,7 @@ async fn router_blocks_recovered_modules_even_with_explicit_model_but_allows_pro
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 
     let mut binding = ModuleBinding::default_for(ModuleId::IoTranslate).unwrap();
-    binding.translation_model_id = "volcengine-free".into();
+    binding.translation_model_id = Some("volcengine-free".into());
     env.store.bind_module(binding, true).unwrap();
     let mut request = translation("ignored", "Hello", "auto", "zh-Hans");
     request.model_id = None;

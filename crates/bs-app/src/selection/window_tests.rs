@@ -27,7 +27,7 @@ fn hover_mouseactivate_delivers_the_click_without_activation() {
         )
     };
     assert!(!hwnd.is_null());
-    let configured = configure_hover_hwnd(hwnd);
+    let configured = configure_noactivate_hwnd(hwnd);
     let (style, result) = unsafe {
         SetWindowLongW(hwnd, GWL_EXSTYLE, 0);
         (
@@ -37,15 +37,15 @@ fn hover_mouseactivate_delivers_the_click_without_activation() {
     };
     unsafe { DestroyWindow(hwnd) };
     assert!(configured);
-    assert_eq!(style & HOVER_EX_STYLE, HOVER_EX_STYLE);
+    assert_eq!(style & NONACTIVATING_EX_STYLE, NONACTIVATING_EX_STYLE);
     assert_eq!(result, MA_NOACTIVATE as isize);
 }
 
 #[test]
-#[ignore = "opens native Slint windows; run on an isolated Windows desktop"]
-fn native_floating_windows_recover_and_respect_pin() {
-    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+#[ignore = "opens native Slint windows on the existing Windows desktop"]
+fn native_popup_dismisses_without_a_drag_listener_and_unhooks_when_pinned_or_hidden() {
+    use crate::selection::popup_dismiss::test_events;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
     let mut builder = EventLoop::with_user_event();
     builder.with_any_thread(true);
@@ -68,29 +68,14 @@ fn native_floating_windows_recover_and_respect_pin() {
             let Some(hover) = windows
                 .hover
                 .as_ref()
-                .and_then(|w| w.component.upgrade())
+                .map(|w| &w.component)
                 .filter(|w| w.window().is_visible())
             else {
                 eprintln!("hover was not visible after native window setup");
                 let _ = slint::quit_event_loop();
                 return;
             };
-            let noactivate = hover
-                .window()
-                .with_winit_window(|native| {
-                    let Ok(handle) = native.window_handle() else {
-                        return false;
-                    };
-                    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-                        return false;
-                    };
-                    let hwnd = handle.hwnd.get() as _;
-                    unsafe {
-                        GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & HOVER_EX_STYLE == HOVER_EX_STYLE
-                            && SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0) == MA_NOACTIVATE as isize
-                    }
-                })
-                .unwrap_or(false);
+            let hover_hwnd = noactivate_hwnd(hover.window());
             let foreground_kept = foreground == unsafe { GetForegroundWindow() };
             let hover_window = hover.window();
             let pos = hover_window.position();
@@ -102,48 +87,124 @@ fn native_floating_windows_recover_and_respect_pin() {
                 );
             hover.invoke_translate();
             let clicked = matches!(rx.try_recv(), Ok(Command::Selection(Operation::Hover(1))));
+            windows.display(&ui, Display::Hover(3, anchor));
+            let hover_reused = hover_hwnd.is_some()
+                && windows
+                    .hover
+                    .as_ref()
+                    .and_then(|w| noactivate_hwnd(w.component.window()))
+                    == hover_hwnd;
             windows.display(&ui, Display::Busy(2, anchor, "fixture".into(), "en".into()));
-            let Some(popup) = windows.popup.as_ref().and_then(Weak::upgrade) else {
-                let _ = slint::quit_event_loop();
-                return;
-            };
-            popup.set_pinned(true);
-            let outside = IntPoint::new(32000, 32000);
-            windows.display(&ui, Display::Outside(outside));
-            let pinned = popup.window().is_visible();
-            popup
-                .window()
-                .set_position(PhysicalPosition::new(outside.x, outside.y));
-            Timer::single_shot(Duration::from_millis(1500), move || {
-                let w = popup.window();
-                let p = w.position();
-                let size = w.size();
-                let work = bs_platform::popup_work_area(IntPoint::new(p.x, p.y));
-                let recovered = work.is_some_and(|area| {
-                    area.contains(IntPoint::new(p.x, p.y))
-                        && i64::from(p.x) + i64::from(size.width) <= i64::from(area.right())
-                        && i64::from(p.y) + i64::from(size.height) <= i64::from(area.bottom())
+            Timer::single_shot(Duration::from_millis(150), move || {
+                let popup = windows.popup.as_ref().unwrap().component.clone_strong();
+                let popup_hwnd = noactivate_hwnd(popup.window());
+                let busy_without_activation = popup.get_busy()
+                    && popup.window().is_visible()
+                    && popup_hwnd.is_some()
+                    && test_events::active()
+                    && foreground == unsafe { GetForegroundWindow() };
+                popup.set_pinned(true);
+                popup.invoke_pin_changed();
+                let outside = IntPoint::new(32000, 32000);
+                test_events::click(outside.x, outside.y);
+                test_events::switch_to(hover_hwnd.unwrap() as _);
+                let pinned = popup.window().is_visible() && !test_events::active();
+                popup
+                    .window()
+                    .set_position(PhysicalPosition::new(outside.x, outside.y));
+                Timer::single_shot(Duration::from_millis(1500), move || {
+                    let w = popup.window();
+                    let p = w.position();
+                    let size = w.size();
+                    let work = bs_platform::popup_work_area(IntPoint::new(p.x, p.y));
+                    let recovered = work.is_some_and(|area| {
+                        area.contains(IntPoint::new(p.x, p.y))
+                            && i64::from(p.x) + i64::from(size.width) <= i64::from(area.right())
+                            && i64::from(p.y) + i64::from(size.height) <= i64::from(area.bottom())
+                    });
+                    popup.set_pinned(false);
+                    popup.invoke_pin_changed();
+                    test_events::click(p.x + 10, p.y + 10);
+                    Timer::single_shot(Duration::from_millis(30), move || {
+                        let inside_kept = popup.window().is_visible() && test_events::active();
+                        test_events::click(outside.x, outside.y);
+                        Timer::single_shot(Duration::from_millis(30), move || {
+                            let clicked_outside = !popup.window().is_visible()
+                                && !test_events::active()
+                                && matches!(
+                                    rx.try_recv(),
+                                    Ok(Command::Selection(Operation::Dismiss(2)))
+                                );
+                            windows.display(&ui, Display::Close);
+                            windows.display(
+                                &ui,
+                                Display::Busy(4, anchor, "another fixture".into(), "en".into()),
+                            );
+                            let popup_reused = noactivate_hwnd(popup.window()) == popup_hwnd
+                                && popup.window().is_visible()
+                                && popup.get_source() == "another fixture"
+                                && test_events::active();
+                            test_events::switch_to(hover_hwnd.unwrap() as _);
+                            Timer::single_shot(Duration::from_millis(30), move || {
+                                let switched = !popup.window().is_visible()
+                                    && !test_events::active()
+                                    && matches!(
+                                        rx.try_recv(),
+                                        Ok(Command::Selection(Operation::Dismiss(4)))
+                                    );
+                                windows.display(
+                                    &ui,
+                                    Display::Busy(5, anchor, "last fixture".into(), "en".into()),
+                                );
+                                let armed = test_events::active();
+                                // The selection Labs switch uses this same close event.
+                                windows.display(&ui, Display::Close);
+                                let closed = !popup.window().is_visible() && !test_events::active();
+                                check.set(
+                                    hover_reused
+                                        && foreground_kept
+                                        && click_inside
+                                        && clicked
+                                        && busy_without_activation
+                                        && pinned
+                                        && recovered
+                                        && inside_kept
+                                        && clicked_outside
+                                        && popup_reused
+                                        && switched
+                                        && armed
+                                        && closed,
+                                );
+                                let _ = slint::quit_event_loop();
+                            });
+                        });
+                    });
                 });
-                popup.set_pinned(false);
-                windows.display(&ui, Display::Outside(outside));
-                let dismissed = !popup.window().is_visible()
-                    && matches!(rx.try_recv(), Ok(Command::Selection(Operation::Dismiss(2))));
-                check.set(
-                    noactivate
-                        && foreground_kept
-                        && click_inside
-                        && clicked
-                        && pinned
-                        && recovered
-                        && dismissed,
-                );
-                let _ = slint::quit_event_loop();
             });
         });
     });
     slint::run_event_loop_until_quit().unwrap();
     assert!(
         passed.get(),
-        "hover action, pin, work-area recovery or outside dismissal failed"
+        "hover, no-activation, pin, work-area recovery, dismissal or hook teardown failed"
     );
+}
+
+fn noactivate_hwnd(window: &slint::Window) -> Option<usize> {
+    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    window
+        .with_winit_window(|native| {
+            let RawWindowHandle::Win32(handle) = native.window_handle().ok()?.as_raw() else {
+                return None;
+            };
+            let hwnd = handle.hwnd.get() as _;
+            unsafe {
+                (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & NONACTIVATING_EX_STYLE
+                    == NONACTIVATING_EX_STYLE
+                    && SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0) == MA_NOACTIVATE as isize)
+                    .then_some(handle.hwnd.get() as usize)
+            }
+        })
+        .flatten()
 }

@@ -158,10 +158,10 @@ impl TranslationRouter {
                     Some(id) => id,
                     None => {
                         &pool
-                            .bindings()
-                            .get(&module)
+                            .resolve_module_translation(module)
                             .ok_or(CoreError::InvalidBinding)?
-                            .translation_model_id
+                            .asset
+                            .id
                     }
                 };
                 Ok(pool.asset(id)?.clone())

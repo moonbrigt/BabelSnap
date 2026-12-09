@@ -21,15 +21,24 @@ use crate::{
 };
 
 use crate::selection::{Coordinator, Display, MODULE as SELECTION, Operation, Status};
+use crate::{
+    capture::Mode as CaptureMode,
+    shortcuts::{Config as ShortcutConfig, Registrations, Shortcut, Warning},
+};
 
 pub enum Command {
     Selection(Operation),
     Stop,
     Capture(crate::capture::CaptureChange),
     CaptureWork(crate::capture::CaptureWork),
+    LaunchCapture(CaptureMode),
+    SetShortcut(Shortcut, String),
+    InvalidShortcut(Shortcut),
+    RecordShortcut(bool),
     Lab(ModuleId, bool),
     General(GeneralChange),
     Bind(ModuleId, BindingChange),
+    GlobalDefault(ModelKind, String),
     Translate(i32, TranslationRequest),
     CancelTranslation,
     Io(IoCommand),
@@ -57,7 +66,7 @@ pub enum Command {
 
 pub enum BindingChange {
     Languages(String, String),
-    Model(ModelKind, String),
+    Model(ModelKind, Option<String>),
 }
 
 #[derive(Clone)]
@@ -68,7 +77,8 @@ pub struct TranslationOutcome {
 
 pub enum Event {
     Selection(Display),
-    TriggerCapture,
+    TriggerCapture(CaptureMode),
+    ShortcutStatus(Shortcut, Option<bool>, Option<Warning>),
     Snapshot(Box<AppSnapshot>),
     Translation(i32, AppResult<TranslationOutcome>),
     Io(IoEvent),
@@ -102,6 +112,9 @@ pub struct AppController<F> {
     io_completed: UnboundedSender<IoUpdate>,
     io: IoWork,
     selection: Coordinator,
+    shortcuts: Registrations,
+    shortcut_sender: UnboundedSender<Command>,
+    rejected_shortcut: Option<(Shortcut, Warning)>,
     translation: LatestJob,
     test: LatestJob,
     lookup: LatestJob,
@@ -149,9 +162,13 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
         let (completed, mut completions) = mpsc::unbounded_channel();
         let (io_completed, mut io_updates) = mpsc::unbounded_channel();
         let (selection_tx, mut selection_rx) = mpsc::unbounded_channel();
+        let (shortcut_sender, mut shortcut_rx) = mpsc::unbounded_channel();
         let (update_tx, mut update_rx) = mpsc::unbounded_channel();
         let mut controller = Self {
             selection: Coordinator::new(selection_tx, listen),
+            shortcuts: Registrations::new(listen),
+            shortcut_sender,
+            rejected_shortcut: None,
             service,
             publish,
             completed,
@@ -181,7 +198,16 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             (controller.publish)(Event::Error(error));
         }
         controller.refresh();
+        if let Err(error) = controller.sync_shortcuts() {
+            (controller.publish)(Event::Error(error));
+        }
         if listen {
+            let service = controller.service.clone();
+            // Construct the shared clients off the controller and UI threads.
+            // Client construction does not connect to any provider.
+            tokio::task::spawn_blocking(move || {
+                let _ = service.translation_http();
+            });
             controller
                 .updates
                 .recover(&controller.service, &controller.publish);
@@ -197,6 +223,11 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                 command = receiver.recv() => {
                     let Some(command) = command else { break; };
                     if matches!(command, Command::Stop) { break; }
+                    if let Err(error) = controller.handle(command).await {
+                        (controller.publish)(Event::Error(error));
+                    }
+                }
+                Some(command) = shortcut_rx.recv() => {
                     if let Err(error) = controller.handle(command).await {
                         (controller.publish)(Event::Error(error));
                     }
@@ -260,6 +291,91 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             .unwrap_or(Status::Notice("selection-service-failed"));
         (self.publish)(Event::Selection(Display::Status(status)));
     }
+    fn sync_shortcuts(&mut self) -> AppResult<()> {
+        let config = ShortcutConfig::load(&self.service.settings)?;
+        self.shortcuts.sync(
+            &config,
+            &self.shortcut_sender,
+            |shortcut, registered, warning| {
+                (self.publish)(Event::ShortcutStatus(shortcut, Some(registered), warning));
+            },
+        );
+        Ok(())
+    }
+
+    fn record_shortcut(&mut self, recording: bool) -> AppResult<()> {
+        if recording == self.shortcuts.recording {
+            return Ok(());
+        }
+        let config = ShortcutConfig::load(&self.service.settings)?;
+        self.shortcuts.set_recording(recording);
+        if recording {
+            self.sync_shortcuts()?;
+        } else {
+            self.shortcuts
+                .restore_registered(&config, &self.shortcut_sender);
+        }
+        let selection =
+            if (recording && config.selection_active()) || self.shortcuts.selection_suspended {
+                self.shortcuts.selection_suspended = recording;
+                self.selection
+                    .operation(Operation::Recording(recording), &self.service, &|d| {
+                        (self.publish)(Event::Selection(d))
+                    })
+                    .map(|_| ())
+            } else {
+                Ok(())
+            };
+        if !recording {
+            self.sync_shortcuts()?;
+        }
+        selection?;
+        if !recording && let Some((shortcut, warning)) = self.rejected_shortcut.take() {
+            (self.publish)(Event::ShortcutStatus(shortcut, None, Some(warning)));
+        }
+        Ok(())
+    }
+
+    fn set_shortcut(&mut self, shortcut: Shortcut, key: String) -> AppResult<()> {
+        let mut config = ShortcutConfig::load(&self.service.settings)?;
+        if let Err(warning) = self.shortcuts.probe(&config, shortcut, &key) {
+            self.reject_shortcut(shortcut, warning);
+            return Ok(());
+        }
+        let store = &self.service.settings;
+        match shortcut {
+            Shortcut::Capture => {
+                config.capture.hotkey = key;
+                store.save_capture(&config.capture)?;
+            }
+            Shortcut::QuickPin => {
+                config.capture.quick_pin_hotkey = (!key.is_empty()).then_some(key);
+                store.save_capture(&config.capture)?;
+            }
+            Shortcut::SilentOcr => {
+                config.general.silent_ocr_hotkey = (!key.is_empty()).then_some(key);
+                store.save_general(&config.general)?;
+            }
+            Shortcut::Selection => {
+                self.selection.operation(
+                    Operation::Change(crate::selection::Change::Hotkey(key)),
+                    &self.service,
+                    &|d| (self.publish)(Event::Selection(d)),
+                )?;
+            }
+        }
+        self.sync_shortcuts()?;
+        self.refresh();
+        Ok(())
+    }
+
+    fn reject_shortcut(&mut self, shortcut: Shortcut, warning: Warning) {
+        if self.shortcuts.recording {
+            self.rejected_shortcut = Some((shortcut, warning));
+        } else {
+            (self.publish)(Event::ShortcutStatus(shortcut, None, Some(warning)));
+        }
+    }
     async fn handle(&mut self, command: Command) -> AppResult<()> {
         let service = &self.service;
         match command {
@@ -274,9 +390,17 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             }
             Command::Capture(crate::capture::CaptureChange::TriggerNow) => {
                 if service.settings.labs()?.is_enabled(ModuleId::Capture) {
-                    (self.publish)(Event::TriggerCapture);
+                    (self.publish)(Event::TriggerCapture(CaptureMode::Normal));
                 }
             }
+            Command::LaunchCapture(mode) => {
+                if !self.shortcuts.recording && service.settings.labs()?.is_enabled(mode.module()) {
+                    (self.publish)(Event::TriggerCapture(mode));
+                }
+            }
+            Command::SetShortcut(shortcut, key) => self.set_shortcut(shortcut, key)?,
+            Command::InvalidShortcut(shortcut) => self.reject_shortcut(shortcut, Warning::Invalid),
+            Command::RecordShortcut(recording) => self.record_shortcut(recording)?,
             Command::Capture(change) => {
                 service.update_capture(change)?;
                 self.refresh();
@@ -284,6 +408,9 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             Command::CaptureWork(work) => work.start(service.clone()),
             Command::Lab(module, enabled) => {
                 let result = service.set_lab(module, enabled);
+                if matches!(module, ModuleId::Capture | ModuleId::SilentOcr) && result.is_ok() {
+                    self.sync_shortcuts()?;
+                }
                 if module == SELECTION && result.is_ok() {
                     self.sync_selection();
                 }
@@ -305,18 +432,26 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             }
             Command::Bind(module, change) => {
                 let mut binding = service.binding(module)?;
-                let confirm = matches!(change, BindingChange::Model(ModelKind::Translation, _));
-                match change {
+                let confirm = match change {
                     BindingChange::Languages(source, target) => {
                         binding.source_language = source;
                         binding.target_language = target;
+                        None
                     }
                     BindingChange::Model(ModelKind::Translation, id) => {
-                        binding.translation_model_id = id
+                        binding.translation_model_id = id;
+                        Some(ModelKind::Translation)
                     }
-                    BindingChange::Model(ModelKind::Ocr, id) => binding.ocr_model_id = Some(id),
-                }
-                service.select_module_binding(binding, confirm)?;
+                    BindingChange::Model(ModelKind::Ocr, id) => {
+                        binding.ocr_model_id = id;
+                        Some(ModelKind::Ocr)
+                    }
+                };
+                service.select_module_binding_confirming(binding, confirm)?;
+                self.refresh();
+            }
+            Command::GlobalDefault(kind, id) => {
+                service.set_global_default(kind, &id)?;
                 self.refresh();
             }
             Command::Translate(ticket, request) => self.translate(ticket, request),

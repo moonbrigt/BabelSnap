@@ -131,10 +131,10 @@ impl DocumentJobQueue {
         };
         let pool = queue.settings.pool_for_translation(ModuleId::IoTranslate)?;
         let model_id = request.model_id.get_or_insert(
-            pool.bindings()
-                .get(&ModuleId::IoTranslate)
+            pool.resolve_module_translation(ModuleId::IoTranslate)
                 .ok_or(CoreError::InvalidBinding)?
-                .translation_model_id
+                .asset
+                .id
                 .clone(),
         );
         let model_name = pool.asset(model_id)?.name.clone();

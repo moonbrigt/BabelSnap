@@ -1,4 +1,4 @@
-use super::{CaptureWork, Result, coordinator::receive, image, work::RecognizedText};
+use super::{CaptureWork, Result, coordinator::receive, work::RecognizedText};
 use crate::commands::Command;
 use bs_platform::{
     CapturedFrame,
@@ -64,16 +64,17 @@ impl Jobs {
             .name("capture-action".into())
             .spawn(move || {
                 let work = async {
-                    let mut png = Vec::new();
-                    image::encode(&mut png, &frame)?;
                     if translate {
+                        let dimensions = (frame.width, frame.height);
                         let (reply, rx) = oneshot::channel();
                         service
-                            .send(Command::CaptureWork(CaptureWork::Translate(png, reply)))
+                            .send(Command::CaptureWork(CaptureWork::Translate(
+                                frame.into(),
+                                reply,
+                            )))
                             .map_err(|_| "翻译服务已关闭")?;
                         let r = receive(rx).await?;
-                        if (r.translated_width, r.translated_height) != (frame.width, frame.height)
-                        {
+                        if (r.translated_width, r.translated_height) != dimensions {
                             return Err("译图尺寸与选区不符".into());
                         }
                         Ok(Outcome::Image(CapturedFrame {
@@ -84,7 +85,10 @@ impl Jobs {
                     } else {
                         let (reply, rx) = oneshot::channel();
                         service
-                            .send(Command::CaptureWork(CaptureWork::Recognize(png, reply)))
+                            .send(Command::CaptureWork(CaptureWork::Recognize(
+                                frame.into(),
+                                reply,
+                            )))
                             .map_err(|_| "识别服务已关闭")?;
                         receive(rx).await.map(Outcome::Text)
                     }

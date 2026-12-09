@@ -58,6 +58,7 @@ pub fn parse_hotkey(text: &str) -> Result<HotkeySpec, PlatformError> {
                         "SPACE" => ("Space", 0x20),
                         "INSERT" => ("Insert", 0x2d),
                         "DELETE" => ("Delete", 0x2e),
+                        "BACKSPACE" => ("Backspace", 0x08),
                         "HOME" => ("Home", 0x24),
                         "END" => ("End", 0x23),
                         "PAGEUP" => ("PageUp", 0x21),

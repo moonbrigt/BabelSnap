@@ -244,7 +244,7 @@ impl LocalLlamaRuntime {
                 let pid = child.id().ok_or_else(runtime_error)?;
                 let health = join_url(&endpoint, "health")?;
                 loop {
-                    sleep(Duration::from_millis(150)).await;
+                    sleep(Duration::from_millis(30)).await;
                     if child.try_wait().map_err(|_| runtime_error())?.is_some() {
                         break;
                     }

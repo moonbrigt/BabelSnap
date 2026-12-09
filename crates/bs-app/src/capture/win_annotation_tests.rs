@@ -50,7 +50,8 @@ fn annotation_hit_priority_and_dpi_slop() {
         ),
     ];
     let target = |selected, p, scale| {
-        annotation_target(&items, selected, p, region, scale)
+        selected_annotation_handle(&items, selected, p, scale)
+            .or_else(|| annotation_target(&items, p, region, scale))
             .map(|(item, handle)| (item.id, handle))
     };
     let moved = |id| Some((id, EditHandle::Box(ResizeHandle::Move)));
@@ -585,7 +586,7 @@ fn empty_shape_click_creates_no_item_or_undo_and_dots_still_draw() {
             }
             .item(1);
             assert!(!invisible.hits(start));
-            assert!(annotation_target(&[invisible], Some(1), start, e.image.rect, 1.).is_none());
+            assert!(selected_annotation_handle(&[invisible], Some(1), start, 1.).is_none());
             e.press(window.0).unwrap();
             assert!(e.item_drag.is_none());
             e.pointer = point(220, 230);

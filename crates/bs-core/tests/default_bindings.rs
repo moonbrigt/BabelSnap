@@ -1,0 +1,102 @@
+use bs_core::{
+    ModelKind, ModelPoolState, ModuleBinding, ModuleId,
+    catalog::{RAPID_DEFAULT, WINDOWS_NATIVE_OCR},
+};
+
+const OCR_MODULES: [ModuleId; 3] = [
+    ModuleId::Capture,
+    ModuleId::IoTranslate,
+    ModuleId::SilentOcr,
+];
+
+#[test]
+fn fresh_modules_follow_changes_to_both_global_defaults() {
+    let pool = ModelPoolState::default();
+    let initial_ocr = if cfg!(windows) {
+        WINDOWS_NATIVE_OCR
+    } else {
+        RAPID_DEFAULT
+    };
+    for (pool, translation, ocr) in [
+        (pool.clone(), "volcengine-free", initial_ocr),
+        (
+            pool.with_default(ModelKind::Translation, "bing-free")
+                .unwrap()
+                .with_default(ModelKind::Ocr, "baidu-ocr")
+                .unwrap(),
+            "bing-free",
+            "baidu-ocr",
+        ),
+    ] {
+        for module in ModuleBinding::MODULES {
+            let resolved = pool.resolve_module_translation(module).unwrap();
+            assert_eq!(resolved.asset.id, translation);
+            assert!(resolved.follows_default);
+        }
+        for module in OCR_MODULES {
+            let resolved = pool.resolve_module_ocr(module).unwrap();
+            assert_eq!(resolved.asset.id, ocr);
+            assert!(resolved.follows_default);
+        }
+        assert!(
+            pool.resolve_module_translation(ModuleId::SilentOcr)
+                .is_none()
+        );
+        assert!(
+            pool.resolve_module_ocr(ModuleId::SelectionTranslate)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn overrides_are_independent_and_can_resume_inheritance() {
+    let selection = ModuleId::SelectionTranslate;
+    let silent = ModuleId::SilentOcr;
+    let mut selection_binding = ModuleBinding::default_for(selection).unwrap();
+    selection_binding.translation_model_id = Some("bing-free".into());
+    selection_binding.target_language = "en".into();
+    let mut silent_binding = ModuleBinding::default_for(silent).unwrap();
+    silent_binding.ocr_model_id = Some(RAPID_DEFAULT.into());
+    let pool = ModelPoolState::default()
+        .bind_module(selection_binding.clone())
+        .unwrap()
+        .bind_module(silent_binding.clone())
+        .unwrap()
+        .with_default(ModelKind::Translation, "deepl")
+        .unwrap()
+        .with_default(ModelKind::Ocr, "baidu-ocr")
+        .unwrap();
+
+    let translation = pool.resolve_module_translation(selection).unwrap();
+    assert_eq!(translation.asset.id, "bing-free");
+    assert!(!translation.follows_default);
+    let ocr = pool.resolve_module_ocr(silent).unwrap();
+    assert_eq!(ocr.asset.id, RAPID_DEFAULT);
+    assert!(!ocr.follows_default);
+    for module in [ModuleId::Capture, ModuleId::IoTranslate] {
+        assert_eq!(
+            pool.resolve_module_translation(module).unwrap().asset.id,
+            "deepl"
+        );
+        assert_eq!(
+            pool.resolve_module_ocr(module).unwrap().asset.id,
+            "baidu-ocr"
+        );
+    }
+
+    selection_binding.translation_model_id = None;
+    silent_binding.ocr_model_id = None;
+    let pool = pool
+        .bind_module(selection_binding)
+        .unwrap()
+        .bind_module(silent_binding)
+        .unwrap();
+    let translation = pool.resolve_module_translation(selection).unwrap();
+    assert_eq!(translation.asset.id, "deepl");
+    assert!(translation.follows_default);
+    assert_eq!(pool.bindings()[&selection].target_language, "en");
+    let ocr = pool.resolve_module_ocr(silent).unwrap();
+    assert_eq!(ocr.asset.id, "baidu-ocr");
+    assert!(ocr.follows_default);
+}

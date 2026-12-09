@@ -31,6 +31,7 @@ pub(crate) fn tr<'a>(english: bool, zh: &'a str, en: &'a str) -> &'a str {
 pub(crate) fn page(module: ModuleId) -> UiPage {
     match module {
         ModuleId::Capture => UiPage::Capture,
+        ModuleId::SilentOcr => UiPage::SilentOcr,
         ModuleId::IoTranslate => UiPage::Io,
         ModuleId::SelectionTranslate => UiPage::Selection,
         ModuleId::History => UiPage::History,
@@ -41,6 +42,7 @@ pub(crate) fn page(module: ModuleId) -> UiPage {
 pub(crate) fn module(page: UiPage) -> Option<ModuleId> {
     match page {
         UiPage::Capture => Some(ModuleId::Capture),
+        UiPage::SilentOcr => Some(ModuleId::SilentOcr),
         UiPage::Io => Some(ModuleId::IoTranslate),
         UiPage::Selection => Some(ModuleId::SelectionTranslate),
         UiPage::History => Some(ModuleId::History),
@@ -118,9 +120,10 @@ pub(crate) fn labs(
     let search = search.trim().to_lowercase();
     for feature in LabsCatalog::all() {
         let (group, category_zh, category_en) = match feature.id {
-            ModuleId::Capture | ModuleId::IoTranslate | ModuleId::SelectionTranslate => {
-                (1, "翻译", "Translation")
-            }
+            ModuleId::Capture
+            | ModuleId::SilentOcr
+            | ModuleId::IoTranslate
+            | ModuleId::SelectionTranslate => (1, "翻译", "Translation"),
             ModuleId::History => (2, "历史记录", "History"),
             ModuleId::Developer => (3, feature.category_zh, feature.category_en),
         };
@@ -131,7 +134,7 @@ pub(crate) fn labs(
             category: tr(english, category_zh, category_en).into(),
             enabled: snapshot.labs.is_enabled(feature.id),
         };
-        if item.enabled {
+        if item.enabled && feature.shows_in_sidebar() {
             navigation.push(item.clone());
         }
         if (category == 0 || category == group)
@@ -171,22 +174,64 @@ pub(crate) fn binding(
     let Some(binding) = snapshot.pool.bindings().get(&module) else {
         return ActiveBindingInfo::default();
     };
-    let name = |id: &str, fallback: &str| -> SharedString {
-        snapshot
-            .pool
-            .asset(id)
-            .map_or(fallback, |asset| labels::model_name(asset, english))
-            .into()
-    };
     ActiveBindingInfo {
-        translation: name(&binding.translation_model_id, ""),
-        ocr: snapshot
-            .ocr_engine(binding)
-            .map_or_else(SharedString::default, |(id, fallback)| name(id, fallback)),
+        translation: snapshot
+            .pool
+            .resolve_module_translation(module)
+            .map_or_else(SharedString::default, |resolved| {
+                binding_label(
+                    labels::model_name(resolved.asset, english),
+                    resolved.follows_default,
+                    english,
+                )
+            }),
+        ocr: ocr_binding_label(snapshot, module, english),
         source_index: source_index(&binding.source_language),
         target_index: target_index(&binding.target_language),
         unconfirmed: snapshot.unconfirmed_translation_modules.contains(&module),
     }
+}
+
+pub(crate) fn ocr_binding_label(
+    snapshot: &AppSnapshot,
+    module: ModuleId,
+    english: bool,
+) -> SharedString {
+    if snapshot.pool.unconfirmed_ocr_modules().contains(&module) {
+        return tr(english, "待确认", "Needs confirmation").into();
+    }
+    snapshot
+        .ocr_engine(module)
+        .map_or_else(SharedString::default, |ocr| {
+            let name = ocr.fallback.map_or_else(
+                || labels::model_name(ocr.binding.asset, english),
+                |(id, fallback)| {
+                    snapshot
+                        .pool
+                        .asset(id)
+                        .map_or(fallback, |asset| labels::model_name(asset, english))
+                },
+            );
+            binding_label(name, ocr.binding.follows_default, english)
+        })
+}
+
+fn binding_label(name: &str, follows: bool, english: bool) -> SharedString {
+    if follows {
+        format!("{} · {name}", tr(english, "跟随默认", "Follows default")).into()
+    } else {
+        name.into()
+    }
+}
+
+pub(crate) fn default_name(snapshot: &AppSnapshot, kind: ModelKind, english: bool) -> SharedString {
+    snapshot
+        .pool
+        .asset(snapshot.pool.defaults().binding(kind))
+        .map_or_else(
+            |_| SharedString::default(),
+            |asset| labels::model_name(asset, english).into(),
+        )
 }
 
 pub(crate) fn pool_groups(
@@ -196,10 +241,13 @@ pub(crate) fn pool_groups(
     english: bool,
 ) -> ModelRc<ModelGroup> {
     let binding = module.and_then(|id| snapshot.pool.bindings().get(&id));
-    let active_id = binding.and_then(|binding| match selected_kind {
-        ModelKind::Translation => Some(binding.translation_model_id.as_str()),
-        ModelKind::Ocr => snapshot.ocr_engine(binding).map(|(id, _)| id),
-    });
+    let active_id = binding.map_or_else(
+        || Some(snapshot.pool.defaults().binding(selected_kind)),
+        |binding| match selected_kind {
+            ModelKind::Translation => binding.translation_model_id.as_deref(),
+            ModelKind::Ocr => binding.ocr_model_id.as_deref(),
+        },
+    );
     let categories: &[(&str, &str)] = match selected_kind {
         ModelKind::Translation => &[
             ("免费引擎", "Free engines"),
@@ -208,8 +256,10 @@ pub(crate) fn pool_groups(
         ],
         ModelKind::Ocr => &[("本地离线", "Local OCR"), ("云端 OCR", "Cloud OCR")],
     };
-    let needs_confirmation = selected_kind == ModelKind::Translation
-        && module.is_some_and(|id| snapshot.unconfirmed_translation_modules.contains(&id));
+    let needs_confirmation = module.is_some_and(|id| match selected_kind {
+        ModelKind::Translation => snapshot.unconfirmed_translation_modules.contains(&id),
+        ModelKind::Ocr => snapshot.pool.unconfirmed_ocr_modules().contains(&id),
+    });
     list(
         categories
             .iter()
@@ -221,7 +271,14 @@ pub(crate) fn pool_groups(
                     .iter()
                     .filter(|asset| asset.kind == selected_kind && category(asset) == group)
                     .filter(|asset| cfg!(windows) || asset.provider_key != "windows-native-ocr")
-                    .map(|asset| model_row(snapshot, asset, active_id, needs_confirmation, english))
+                    .map(|asset| {
+                        let mut row =
+                            model_row(snapshot, asset, active_id, needs_confirmation, english);
+                        if module.is_none() && Some(asset.id.as_str()) == active_id {
+                            row.current = true;
+                        }
+                        row
+                    })
                     .collect::<Vec<_>>();
                 (!rows.is_empty()).then(|| ModelGroup {
                     title: tr(english, zh, en).into(),
@@ -295,6 +352,13 @@ fn model_row(
         configurable: descriptor.is_some_and(|_| ProviderRegistry::is_configurable(asset)),
         testable: descriptor.is_some(),
         removable: !asset.is_built_in && !asset.is_mandatory,
+        removal_modules: snapshot
+            .pool
+            .modules_using_asset(asset)
+            .map(|module| module_title(module, english))
+            .collect::<Vec<_>>()
+            .join(tr(english, "、", ", "))
+            .into(),
         downloadable: asset.is_downloadable(),
     }
 }
@@ -313,9 +377,11 @@ pub(crate) fn history_kind(index: i32) -> Option<HistorySourceKind> {
 fn history_source(kind: HistorySourceKind, english: bool) -> &'static str {
     match kind {
         HistorySourceKind::Capture => tr(english, "截图", "Capture"),
-        HistorySourceKind::IoText => tr(english, "文字", "Text"),
-        HistorySourceKind::IoImage => tr(english, "图片", "Image"),
-        HistorySourceKind::IoDocument => tr(english, "文档", "Document"),
+        HistorySourceKind::IoText => tr(english, "窗口翻译 · 文字", "Window Translate · Text"),
+        HistorySourceKind::IoImage => tr(english, "窗口翻译 · 图片", "Window Translate · Image"),
+        HistorySourceKind::IoDocument => {
+            tr(english, "窗口翻译 · 文档", "Window Translate · Document")
+        }
         HistorySourceKind::Selection => tr(english, "划词", "Selection"),
     }
 }

@@ -1,6 +1,23 @@
 mod settings;
 mod translate;
-pub(crate) use settings::{CaptureChange, CaptureRegistration, paint_settings};
+pub(crate) use settings::{CaptureChange, paint_settings};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Mode {
+    #[default]
+    Normal,
+    QuickPin,
+    SilentOcr,
+}
+
+impl Mode {
+    pub(crate) fn module(self) -> bs_core::ModuleId {
+        match self {
+            Self::Normal | Self::QuickPin => bs_core::ModuleId::Capture,
+            Self::SilentOcr => bs_core::ModuleId::SilentOcr,
+        }
+    }
+}
 mod annotations;
 mod coordinator;
 mod image;
@@ -18,6 +35,9 @@ mod overlay_jobs;
 #[cfg(target_os = "windows")]
 mod painting;
 mod pin_window;
+mod silent_ocr;
+#[cfg(windows)]
+mod win_toast;
 pub(crate) use pin_window::open_frames as open_pin_frames;
 #[cfg(target_os = "windows")]
 mod win_overlay;

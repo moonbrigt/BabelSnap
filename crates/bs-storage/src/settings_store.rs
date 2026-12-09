@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bs_core::{
     CaptureSettings, CoreError, GeneralSettings, HistoryRetention, LabsState, ModelAsset,
-    ModelInstallState, ModelPoolCatalog, ModelPoolState, ModelSource, ModuleBinding, ModuleId,
-    SelectionSettings, validate_endpoint_url,
+    ModelDefaults, ModelInstallState, ModelKind, ModelPoolCatalog, ModelPoolState, ModelSource,
+    ModuleBinding, ModuleId, SelectionSettings, validate_endpoint_url,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
@@ -132,16 +132,41 @@ fn load_settings<T: DeserializeOwned>(
 #[derive(Deserialize)]
 struct PoolFile {
     assets: Vec<ModelAsset>,
-    bindings: BTreeMap<ModuleId, ModuleBinding>,
+    bindings: BTreeMap<ModuleId, StoredBinding>,
+    #[serde(flatten)]
+    defaults: ModelDefaults,
     #[serde(default)]
     unconfirmed_translation_modules: BTreeSet<ModuleId>,
+    #[serde(default)]
+    unconfirmed_ocr_modules: BTreeSet<ModuleId>,
+}
+
+#[derive(Deserialize)]
+struct StoredBinding {
+    module_id: ModuleId,
+    #[serde(default, deserialize_with = "present_model_id")]
+    translation_model_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present_model_id")]
+    ocr_model_id: Option<Option<String>>,
+    source_language: String,
+    target_language: String,
+}
+
+fn present_model_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Serialize)]
 struct PoolFileRef<'a> {
     assets: &'a [ModelAsset],
     bindings: &'a BTreeMap<ModuleId, ModuleBinding>,
+    #[serde(flatten)]
+    defaults: &'a ModelDefaults,
     unconfirmed_translation_modules: &'a BTreeSet<ModuleId>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    unconfirmed_ocr_modules: &'a BTreeSet<ModuleId>,
 }
 
 struct Settings {
@@ -150,7 +175,6 @@ struct Settings {
     selection: SelectionSettings,
     labs: LabsState,
     pool: ModelPoolState,
-    unconfirmed: BTreeSet<ModuleId>,
 }
 
 pub struct JsonSettingsStore {
@@ -199,7 +223,10 @@ impl JsonSettingsStore {
         capture.hide_main_window_on_capture = flag;
         restore_after_corruption(&capture_path, &capture)?;
         restore_after_corruption(&selection_path, &selection)?;
-        let (pool, unconfirmed) = load_pool(&directory.join(MODEL_POOL))?;
+        let pool = load_pool(
+            &directory.join(MODEL_POOL),
+            general.silent_ocr_engine_id.as_deref(),
+        )?;
         Ok(Self {
             directory,
             state: Mutex::new(Settings {
@@ -208,7 +235,6 @@ impl JsonSettingsStore {
                 selection,
                 labs,
                 pool,
-                unconfirmed,
             }),
         })
     }
@@ -294,7 +320,7 @@ impl JsonSettingsStore {
     }
 
     pub fn unconfirmed_translation_modules(&self) -> Result<BTreeSet<ModuleId>, StorageError> {
-        Ok(self.state()?.unconfirmed.clone())
+        Ok(self.state()?.pool.unconfirmed_translation_modules().clone())
     }
 
     pub fn pool_for_translation(
@@ -305,7 +331,11 @@ impl JsonSettingsStore {
         if !ModuleBinding::MODULES.contains(&module_id) {
             return Err(CoreError::InvalidBinding.into());
         }
-        if state.unconfirmed.contains(&module_id) {
+        if state
+            .pool
+            .unconfirmed_translation_modules()
+            .contains(&module_id)
+        {
             return Err(StorageError::TranslationModelUnconfirmed(module_id));
         }
         Ok(state.pool.clone())
@@ -319,10 +349,16 @@ impl JsonSettingsStore {
         let mut state = self.state()?;
         let _file_lock = lock_settings(&self.directory)?;
         let path = self.directory.join(MODEL_POOL);
-        (state.pool, state.unconfirmed) = load_pool(&path)?;
+        state.pool = load_pool(&path, state.general.silent_ocr_engine_id.as_deref())?;
         let pool = update(&state.pool)?;
+        let translation_guard =
+            pool.unconfirmed_translation_modules() | state.pool.unconfirmed_translation_modules();
+        let ocr_guard = pool.unconfirmed_ocr_modules() | state.pool.unconfirmed_ocr_modules();
+        let pool = pool
+            .with_unconfirmed(translation_guard)?
+            .with_unconfirmed_ocr(ocr_guard)?;
         validate_pool_endpoints(&pool)?;
-        save_pool(&path, &pool, &state.unconfirmed)?;
+        save_pool(&path, &pool)?;
         state.pool = pool;
         Ok(())
     }
@@ -332,19 +368,38 @@ impl JsonSettingsStore {
         binding: ModuleBinding,
         confirm_translation: bool,
     ) -> Result<(), StorageError> {
+        self.bind_module_confirming(
+            binding,
+            confirm_translation.then_some(ModelKind::Translation),
+        )
+    }
+
+    pub fn bind_module_confirming(
+        &self,
+        binding: ModuleBinding,
+        confirm: Option<ModelKind>,
+    ) -> Result<(), StorageError> {
         let mut state = self.state()?;
         let _file_lock = lock_settings(&self.directory)?;
         let path = self.directory.join(MODEL_POOL);
-        (state.pool, state.unconfirmed) = load_pool(&path)?;
+        state.pool = load_pool(&path, state.general.silent_ocr_engine_id.as_deref())?;
         let module = binding.module_id;
         let pool = state.pool.bind_module(binding)?;
-        let mut unconfirmed = state.unconfirmed.clone();
-        if confirm_translation {
-            unconfirmed.remove(&module);
-        }
-        save_pool(&path, &pool, &unconfirmed)?;
+        let pool = match confirm {
+            Some(ModelKind::Translation) => {
+                let mut guard = pool.unconfirmed_translation_modules().clone();
+                guard.remove(&module);
+                pool.with_unconfirmed(guard)?
+            }
+            Some(ModelKind::Ocr) => {
+                let mut guard = pool.unconfirmed_ocr_modules().clone();
+                guard.remove(&module);
+                pool.with_unconfirmed_ocr(guard)?
+            }
+            None => pool,
+        };
+        save_pool(&path, &pool)?;
         state.pool = pool;
-        state.unconfirmed = unconfirmed;
         Ok(())
     }
 }
@@ -440,50 +495,60 @@ fn salvage_retention(bytes: &[u8]) -> HistoryRetention {
         .map_or(HistoryRetention::Off, |value| value.history_retention)
 }
 
-fn load_pool(path: &Path) -> Result<(ModelPoolState, BTreeSet<ModuleId>), StorageError> {
+fn load_pool(path: &Path, legacy_silent_ocr: Option<&str>) -> Result<ModelPoolState, StorageError> {
     if let Some(bytes) = read_optional(path)? {
-        if let Ok(saved) = serde_json::from_slice::<PoolFile>(&bytes)
-            && saved
-                .unconfirmed_translation_modules
-                .iter()
-                .all(|module| ModuleBinding::MODULES.contains(module))
-            && let Ok(pool) = merge_pool(saved.assets, saved.bindings)
-        {
-            return Ok((pool, saved.unconfirmed_translation_modules));
+        if let Some((pool, repaired)) = decode_pool(&bytes, legacy_silent_ocr) {
+            if repaired {
+                backup_corrupt_file(path)?;
+                save_pool(path, &pool)?;
+            }
+            return Ok(pool);
         }
         backup_corrupt_file(path)?;
-    } else if newest_backup(path)?.is_none() {
-        return Ok((ModelPoolState::default(), BTreeSet::new()));
+    } else if let Some(backup) = newest_backup(path)? {
+        // Resume a field repair if interrupted between archiving and saving the replacement.
+        if let Some((pool, true)) = decode_pool(&fs::read(backup)?, legacy_silent_ocr) {
+            save_pool(path, &pool)?;
+            return Ok(pool);
+        }
+    } else {
+        return Ok(migrate_silent_ocr(
+            ModelPoolState::default(),
+            legacy_silent_ocr,
+        )?);
     }
     // The backup also carries the guard across a crash before the replacement is written.
-    let pool = ModelPoolState::default();
-    let unconfirmed = ModuleBinding::MODULES.into_iter().collect();
-    save_pool(path, &pool, &unconfirmed)?;
-    Ok((pool, unconfirmed))
+    let pool = migrate_silent_ocr(ModelPoolState::default(), legacy_silent_ocr)?
+        .with_unconfirmed(ModuleBinding::MODULES.into_iter().collect())?;
+    save_pool(path, &pool)?;
+    Ok(pool)
 }
 
-fn save_pool(
-    path: &Path,
-    pool: &ModelPoolState,
-    unconfirmed: &BTreeSet<ModuleId>,
-) -> Result<(), StorageError> {
+fn save_pool(path: &Path, pool: &ModelPoolState) -> Result<(), StorageError> {
     save_json(
         path,
         &PoolFileRef {
             assets: pool.assets(),
             bindings: pool.bindings(),
-            unconfirmed_translation_modules: unconfirmed,
+            defaults: pool.defaults(),
+            unconfirmed_translation_modules: pool.unconfirmed_translation_modules(),
+            unconfirmed_ocr_modules: pool.unconfirmed_ocr_modules(),
         },
     )
 }
 
+fn decode_pool(bytes: &[u8], legacy_silent_ocr: Option<&str>) -> Option<(ModelPoolState, bool)> {
+    let saved = serde_json::from_slice(bytes).ok()?;
+    merge_pool(saved, legacy_silent_ocr).ok()
+}
+
 fn merge_pool(
-    saved_assets: Vec<ModelAsset>,
-    bindings: BTreeMap<ModuleId, ModuleBinding>,
-) -> Result<ModelPoolState, CoreError> {
+    mut saved: PoolFile,
+    legacy_silent_ocr: Option<&str>,
+) -> Result<(ModelPoolState, bool), CoreError> {
     let mut previous = BTreeMap::new();
     let mut custom_order = Vec::new();
-    for asset in saved_assets {
+    for asset in saved.assets {
         let id = asset.id.clone();
         if !asset.is_built_in {
             custom_order.push(id.clone());
@@ -512,9 +577,60 @@ fn merge_pool(
             .into_iter()
             .filter_map(|id| previous.remove(&id)),
     );
-    let pool = ModelPoolState::new(assets, bindings)?;
+    let migrate = !saved.bindings.contains_key(&ModuleId::SilentOcr);
+    let mut repaired = false;
+    let bindings = saved
+        .bindings
+        .into_iter()
+        .map(|(module, binding)| {
+            if binding.translation_model_id.is_none()
+                && ModuleBinding::supports(module, ModelKind::Translation)
+            {
+                saved.unconfirmed_translation_modules.insert(module);
+                repaired = true;
+            }
+            if binding.ocr_model_id.is_none() && ModuleBinding::supports(module, ModelKind::Ocr) {
+                saved.unconfirmed_ocr_modules.insert(module);
+                repaired = true;
+            }
+            (
+                module,
+                ModuleBinding {
+                    module_id: binding.module_id,
+                    translation_model_id: binding.translation_model_id.flatten(),
+                    ocr_model_id: binding.ocr_model_id.flatten(),
+                    source_language: binding.source_language,
+                    target_language: binding.target_language,
+                },
+            )
+        })
+        .collect();
+    let mut pool = ModelPoolState::from_settings(
+        assets,
+        bindings,
+        saved.defaults,
+        saved.unconfirmed_translation_modules,
+    )?
+    .with_unconfirmed_ocr(saved.unconfirmed_ocr_modules)?;
+    if migrate {
+        pool = migrate_silent_ocr(pool, legacy_silent_ocr)?;
+    }
     validate_pool_endpoints(&pool)?;
-    Ok(pool)
+    Ok((pool, repaired))
+}
+
+fn migrate_silent_ocr(pool: ModelPoolState, id: Option<&str>) -> Result<ModelPoolState, CoreError> {
+    if let Some(id) = id
+        && pool
+            .asset(id)
+            .is_ok_and(|asset| asset.kind == ModelKind::Ocr)
+    {
+        let mut binding = ModuleBinding::default_for(ModuleId::SilentOcr)?;
+        binding.ocr_model_id = Some(id.into());
+        pool.bind_module(binding)
+    } else {
+        Ok(pool)
+    }
 }
 
 fn validate_pool_endpoints(pool: &ModelPoolState) -> Result<(), CoreError> {

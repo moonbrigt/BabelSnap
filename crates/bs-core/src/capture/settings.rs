@@ -5,12 +5,15 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureSettings {
     pub hotkey: String,
+    #[serde(default)]
+    pub quick_pin_hotkey: Option<String>,
     pub hide_main_window_on_capture: bool,
 }
 impl Default for CaptureSettings {
     fn default() -> Self {
         Self {
-            hotkey: "Alt+A".into(),
+            hotkey: "Ctrl+Alt+A".into(),
+            quick_pin_hotkey: None,
             hide_main_window_on_capture: true,
         }
     }
@@ -20,6 +23,7 @@ impl CaptureSettings {
         if !self.hotkey.is_empty() {
             self.hotkey = hotkey(&self.hotkey)?;
         }
+        self.quick_pin_hotkey = self.quick_pin_hotkey.as_deref().map(hotkey).transpose()?;
         Ok(self)
     }
 }

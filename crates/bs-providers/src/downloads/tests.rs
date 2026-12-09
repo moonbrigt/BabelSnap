@@ -376,7 +376,7 @@ async fn imports_are_idempotent_and_repeated_removal_preserves_original_files() 
         if model.kind == ModelKind::Ocr {
             binding.ocr_model_id = Some(model.id.clone());
         } else {
-            binding.translation_model_id = model.id.clone();
+            binding.translation_model_id = Some(model.id.clone());
         }
         fixture.settings.bind_module(binding, true).unwrap();
         for _ in 0..2 {

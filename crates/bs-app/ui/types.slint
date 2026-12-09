@@ -1,4 +1,5 @@
-export enum UiPage { labs, general, capture, io, selection, history, developer }
+export enum UiPage { labs, general, capture, io, selection, history, developer, silent-ocr }
+export enum CaptureMode { normal, quick-pin, silent-ocr }
 export enum PoolKind { translation, ocr }
 export enum EditorMode { list, configure, create, discover, file }
 export enum UpdateState { idle, current, no-release, unavailable }
@@ -42,6 +43,7 @@ export struct ModelRowItem {
     configurable: bool,
     testable: bool,
     removable: bool,
+    removal-modules: string,
     downloadable: bool,
 }
 export struct ModelGroup { title: string, rows: [ModelRowItem] }

@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use bs_core::{
-    CoreError, ModelInstallState, ModelKind, ModelSource, ModuleId,
-    catalog::{RAPID_DEFAULT, RAPID_V5_SERVER, RAPID_V6_MEDIUM, WINDOWS_NATIVE_OCR, rapid_package},
+    CoreError, ModelInstallState, ModelKind, ModelSource,
+    catalog::{RAPID_DEFAULT, RAPID_V5_SERVER, RAPID_V6_MEDIUM, rapid_package},
 };
 
 use crate::controller::{AppError, AppResult, AppService};
@@ -50,14 +50,9 @@ impl AppService {
             }
             asset.install_state = ModelInstallState::Ready;
             let mut next = pool.upsert_asset(asset)?;
-            for module in [ModuleId::Capture, ModuleId::IoTranslate] {
-                let binding = &pool.bindings()[&module];
-                if binding.ocr_model_id.as_deref() == Some(WINDOWS_NATIVE_OCR) {
-                    let mut binding = binding.clone();
-                    binding.ocr_model_id = Some(RAPID_DEFAULT.into());
-                    next = next.bind_module(binding)?;
-                    switched = true;
-                }
+            if pool.defaults().default_ocr_binding.is_none() {
+                next = next.with_default(ModelKind::Ocr, RAPID_DEFAULT)?;
+                switched = true;
             }
             Ok(next)
         })?;

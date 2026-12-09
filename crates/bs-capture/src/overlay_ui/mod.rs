@@ -62,6 +62,7 @@ pub enum Action {
     Copy,
     Save,
     Pin,
+    SilentOcr,
     Ocr,
     Translate,
 }
@@ -214,7 +215,7 @@ impl Layout {
         } else {
             main.extend([
                 (Action(A::Save), "保存", true, 2),
-                (Action(A::Pin), "钉图", true, 2),
+                (Action(A::Pin), "钉图 (Ctrl+T)", true, 2),
             ]);
         }
         main.extend([

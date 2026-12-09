@@ -24,6 +24,9 @@ impl Bridge {
             b.open_pool(ui, kind, module);
         });
         ui.on_open_pool(move |kind, contextual| open((kind, contextual)));
+        ui.on_open_silent_ocr_pool(self.listen0(|bridge, ui| {
+            bridge.open_pool(ui, PoolKind::Ocr, Some(ModuleId::SilentOcr));
+        }));
         ui.on_recover(self.listen0(|b, ui| {
             let module = b
                 .state
@@ -135,17 +138,33 @@ impl Bridge {
             );
         }));
         ui.on_choose_model(self.listen(|b, ui, id: SharedString| {
-            let module = b.state.lock().expect("UI state poisoned").pool_module;
+            let state = b.state.lock().expect("UI state poisoned");
+            let module = state.pool_module;
+            let io_follows = state.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot
+                    .pool
+                    .resolve_module_translation(ModuleId::IoTranslate)
+                    .is_some_and(|binding| binding.follows_default)
+            });
+            drop(state);
+            let kind = vm::kind(ui.get_pool_kind());
             if let Some(module) = module {
-                let kind = vm::kind(ui.get_pool_kind());
                 if module == ModuleId::IoTranslate && kind == ModelKind::Translation {
                     b.invalidate_translation(ui);
                 }
                 b.send(
                     ui,
-                    Command::Bind(module, BindingChange::Model(kind, id.to_string())),
+                    Command::Bind(
+                        module,
+                        BindingChange::Model(kind, (!id.is_empty()).then(|| id.to_string())),
+                    ),
                 );
                 b.close_pool(ui);
+            } else if !id.is_empty() {
+                if kind == ModelKind::Translation && io_follows {
+                    b.invalidate_translation(ui);
+                }
+                b.send(ui, Command::GlobalDefault(kind, id.to_string()));
             }
         }));
         ui.on_remove_model(
@@ -181,7 +200,7 @@ impl Bridge {
             return;
         }
         self.state.lock().expect("UI state poisoned").pool_module =
-            module.filter(|m| ModuleBinding::MODULES.contains(m));
+            module.filter(|m| ModuleBinding::MODULES.contains(m) || *m == ModuleId::SilentOcr);
         ui.set_pool_kind(kind);
         ui.set_pool_open(true);
         self.set_mode(ui, EditorMode::List, EditorState::default());
@@ -265,11 +284,26 @@ pub(crate) fn paint_pool(ui: &MainWindow, state: &UiState) {
     };
     let english = english(ui);
     let kind = vm::kind(ui.get_pool_kind());
-    let module = state
-        .pool_module
-        .filter(|module| kind != ModelKind::Ocr || *module != ModuleId::SelectionTranslate);
+    let module = state.pool_module;
     ui.set_pool_module(module.map_or("", |id| vm::module_title(id, english)).into());
     ui.set_pool_can_bind(module.is_some());
+    ui.set_pool_show_translation(module != Some(ModuleId::SilentOcr));
+    ui.set_pool_show_ocr(module != Some(ModuleId::SelectionTranslate));
+    ui.set_global_translation_name(vm::default_name(snapshot, ModelKind::Translation, english));
+    ui.set_global_ocr_name(vm::default_name(snapshot, ModelKind::Ocr, english));
+    ui.set_pool_follows_default(module.is_some_and(|module| {
+        let binding = &snapshot.pool.bindings()[&module];
+        match kind {
+            ModelKind::Translation => {
+                binding.translation_model_id.is_none()
+                    && !snapshot.unconfirmed_translation_modules.contains(&module)
+            }
+            ModelKind::Ocr => {
+                binding.ocr_model_id.is_none()
+                    && !snapshot.pool.unconfirmed_ocr_modules().contains(&module)
+            }
+        }
+    }));
 
     let mode = ui.get_editor_mode();
     if mode == EditorMode::List {

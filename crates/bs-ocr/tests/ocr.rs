@@ -331,8 +331,28 @@ async fn real_rapidocr_probe_and_reload() {
         .iter()
         .find(|asset| asset.id == "rapidocr-default")
         .unwrap();
-    for _ in 0..2 {
-        let lines = slot.recognize(model, probe_png().to_vec()).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let app_paths = paths(tmp.path());
+    bind_rapid_ocr(&app_paths, ModuleId::Capture);
+    let router = router(&app_paths, slot.clone());
+    let rgba = image::load_from_memory(probe_png()).unwrap().into_rgba8();
+    let frame = Arc::new(bs_ocr::CapturedFrame {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw(),
+    });
+    let mut encoded_lines = None;
+    for raw in [false, true] {
+        let result = if raw {
+            router
+                .recognize_frame(ModuleId::Capture, frame.clone())
+                .await
+        } else {
+            router.recognize(ModuleId::Capture, probe_png()).await
+        }
+        .unwrap();
+        assert_eq!(result.engine_id, model.id);
+        let lines = result.lines;
         assert!(
             lines
                 .iter()
@@ -343,10 +363,15 @@ async fn real_rapidocr_probe_and_reload() {
             let (x, y, w, h) = line.bounds.bounding_rect();
             x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0 && x + w <= 220.0001 && y + h <= 64.0001
         }));
+        if let Some(encoded) = &encoded_lines {
+            assert_eq!(&lines, encoded);
+        } else {
+            encoded_lines = Some(lines);
+        }
         slot.unload().await;
         assert!(!slot.status().loaded);
     }
-    eprintln!("PP-OCRv6 small recognized Hello before and after unload");
+    eprintln!("PP-OCRv6 small recognized Hello via both router input paths after reload");
 
     let extension = Path::new(&models).join("PP-OCRv6_rec_medium.onnx");
     if extension.is_file() {

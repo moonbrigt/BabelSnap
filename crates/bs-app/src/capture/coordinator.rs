@@ -1,6 +1,6 @@
 #[cfg(not(windows))]
 use super::CaptureWork;
-use super::{Result, image::Source, ocr_window, pin_window};
+use super::{Mode, Result, image::Source, ocr_window, pin_window};
 #[cfg(windows)]
 use super::{
     image,
@@ -13,7 +13,6 @@ use crate::{
     commands::Command,
     ui_bridge::{Bridge, toast},
 };
-use bs_core::ModuleId;
 use bs_platform::{CapturedFrame, PlatformBundle, ScreenCapturer};
 use slint::ComponentHandle;
 #[cfg(windows)]
@@ -21,43 +20,50 @@ use slint::winit_030::{
     WinitWindowAccessor,
     winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
 };
-use std::{cell::Cell, path::PathBuf, rc::Rc};
+use std::{cell::Cell, future::Future, path::PathBuf, rc::Rc};
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 pub(super) enum Output {
     Cancelled,
     Notice(String),
     Pin(CapturedFrame, bs_core::IntPoint),
+    SilentOcr(CapturedFrame, bs_core::IntRect),
     #[cfg(windows)]
     Recognized(CapturedFrame, RecognizedText),
     #[cfg(not(windows))]
-    Ocr(CapturedFrame, Vec<u8>),
+    Ocr(CapturedFrame),
     #[cfg(not(windows))]
-    Translate(Vec<u8>),
+    Translate(CapturedFrame),
 }
 #[cfg(windows)]
-fn capture(directory: PathBuf, sender: UnboundedSender<Command>) -> Result<Output> {
+fn capture(
+    directory: PathBuf,
+    sender: UnboundedSender<Command>,
+    mode: Mode,
+    english: bool,
+) -> Result<Output> {
     let desktop = PlatformBundle
         .capture_virtual_desktop_rgba()
         .map_err(|e| e.to_string())?;
     let bounds = desktop.bounds;
     let mut notice = String::new();
     let mut recognized = None;
-    let Some((action, selected)) = win_overlay::run(desktop, sender, |action, image, text| {
-        recognized = text;
-        notice = match action {
-            Action::Save => format!(
-                "已保存到 {}",
-                image::save(&directory, |out| image.write(out))?.display()
-            ),
-            Action::Copy => {
-                image::copy(&image.materialize()?)?;
-                "已复制截图".into()
-            }
-            _ => return Ok(()),
-        };
-        Ok(())
-    })?
+    let Some((action, selected)) =
+        win_overlay::run(desktop, mode, english, sender, |action, image, text| {
+            recognized = text;
+            notice = match action {
+                Action::Save => format!(
+                    "已保存到 {}",
+                    image::save(&directory, |out| image.write(out))?.display()
+                ),
+                Action::Copy => {
+                    image::copy(&image.materialize()?)?;
+                    "已复制截图".into()
+                }
+                _ => return Ok(()),
+            };
+            Ok(())
+        })?
     else {
         return Ok(Output::Cancelled);
     };
@@ -75,6 +81,15 @@ fn capture(directory: PathBuf, sender: UnboundedSender<Command>) -> Result<Outpu
         }
         Action::Save | Action::Copy => Ok(Output::Notice(notice)),
         Action::Pin => Ok(Output::Pin(selected.materialize()?, origin)),
+        Action::SilentOcr => Ok(Output::SilentOcr(
+            selected.materialize()?,
+            bs_core::IntRect::new(
+                origin.x,
+                origin.y,
+                selected.rect.width,
+                selected.rect.height,
+            ),
+        )),
         Action::Ocr => Ok(Output::Recognized(
             selected.materialize()?,
             recognized.ok_or("识别结果已失效")?,
@@ -129,26 +144,37 @@ async fn present(
             Ok(())
         }
         Output::Pin(frame, origin) => pin_window::open(frame, origin, directory, sender).map(drop),
+        Output::SilentOcr(frame, region) => {
+            super::silent_ocr::present(ui, sender, frame, region).await;
+            Ok(())
+        }
         #[cfg(windows)]
         Output::Recognized(frame, text) => ocr_window::open(frame, text, sender).map(drop),
         #[cfg(not(windows))]
-        Output::Ocr(frame, png) => {
+        Output::Ocr(frame) => {
+            let frame = std::sync::Arc::new(frame);
             toast(ui, "正在识别截图…".into(), false);
             let (tx, rx) = oneshot::channel();
             sender
-                .send(Command::CaptureWork(CaptureWork::Recognize(png, tx)))
+                .send(Command::CaptureWork(CaptureWork::Recognize(
+                    frame.clone(),
+                    tx,
+                )))
                 .map_err(|_| "截图服务已关闭")?;
             let text = receive(rx).await?;
-            ocr_window::open(frame, text, sender)?;
+            ocr_window::open(std::sync::Arc::unwrap_or_clone(frame), text, sender)?;
             toast(ui, "截图识别完成".into(), false);
             Ok(())
         }
         #[cfg(not(windows))]
-        Output::Translate(png) => {
+        Output::Translate(frame) => {
             toast(ui, "正在翻译截图…".into(), false);
             let (tx, rx) = oneshot::channel();
             sender
-                .send(Command::CaptureWork(CaptureWork::Translate(png, tx)))
+                .send(Command::CaptureWork(CaptureWork::Translate(
+                    frame.into(),
+                    tx,
+                )))
                 .map_err(|_| "截图服务已关闭")?;
             ocr_window::translated(receive(rx).await?)?;
             toast(ui, "截图翻译完成".into(), false);
@@ -167,6 +193,12 @@ impl SessionLease {
             Some(Self)
         }
     }
+
+    async fn run_overlay<T>(self, overlay: impl Future<Output = T>) -> T {
+        let output = overlay.await;
+        drop(self);
+        output
+    }
 }
 impl Drop for SessionLease {
     fn drop(&mut self) {
@@ -174,18 +206,23 @@ impl Drop for SessionLease {
     }
 }
 pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
-    ui.on_launch_capture(bridge.listen0(move |b, ui| {
+    ui.on_launch_capture(bridge.listen(move |b, ui, mode: crate::CaptureMode| {
+        let mode = match mode {
+            crate::CaptureMode::Normal => Mode::Normal,
+            crate::CaptureMode::QuickPin => Mode::QuickPin,
+            crate::CaptureMode::SilentOcr => Mode::SilentOcr,
+        };
         let Some(lease) = SessionLease::acquire() else {
             return;
         };
         let (hide, directory) = {
             let state = b.state.lock().expect("UI state poisoned");
             let Some(s) = &state.snapshot else { return };
-            if !s.labs.is_enabled(ModuleId::Capture) {
+            if !s.labs.is_enabled(mode.module()) {
                 return;
             }
             (
-                s.capture.hide_main_window_on_capture,
+                s.capture.hide_main_window_on_capture && mode != Mode::SilentOcr,
                 s.general.results_directory.clone(),
             )
         };
@@ -221,11 +258,13 @@ pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
         let dest = directory.clone();
         #[cfg(windows)]
         let capture_sender = b.sender.clone();
+        #[cfg(windows)]
+        let english = crate::ui_bridge::english(ui);
         if std::thread::Builder::new()
             .name("capture-overlay".into())
             .spawn(move || {
                 #[cfg(windows)]
-                let _ = tx.send(capture(dest, capture_sender));
+                let _ = tx.send(capture(dest, capture_sender, mode, english));
                 #[cfg(not(windows))]
                 let _ = tx.send(
                     PlatformBundle
@@ -246,16 +285,28 @@ pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
         let weak = ui.as_weak();
         let sender = b.sender.clone();
         let _ = slint::spawn_local(async move {
-            let output = rx.await.unwrap_or_else(|_| Err("截图线程已停止".into()));
-            #[cfg(windows)]
-            drop(guard);
-            #[cfg(not(windows))]
-            let output = match output {
-                Ok(snapshot) => {
-                    super::slint_overlay::capture(Source::Desktop(snapshot), &directory).await
-                }
-                Err(e) => Err(e),
-            };
+            let output = lease
+                .run_overlay(async {
+                    let output = rx.await.unwrap_or_else(|_| Err("截图线程已停止".into()));
+                    #[cfg(windows)]
+                    {
+                        drop(guard);
+                        output
+                    }
+                    #[cfg(not(windows))]
+                    match output {
+                        Ok(snapshot) => {
+                            super::slint_overlay::capture(
+                                Source::Desktop(snapshot),
+                                &directory,
+                                mode,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    }
+                })
+                .await;
             if let Some(ui) = weak.upgrade() {
                 #[cfg(not(windows))]
                 if restore {
@@ -269,9 +320,38 @@ pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
                     toast(&ui, error, true);
                 }
             }
-            drop(lease);
         });
     }));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn silent_ocr_background_work_does_not_hold_the_overlay_lease() {
+    use std::task::{Context, Poll, Waker};
+
+    let (overlay_closed, overlay) = oneshot::channel();
+    let (ocr_finished, ocr) = oneshot::channel();
+    let lease = SessionLease::acquire().unwrap();
+    let mut session = std::pin::pin!(async {
+        lease.run_overlay(overlay).await.unwrap();
+        ocr.await.unwrap();
+    });
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(session.as_mut().poll(&mut context).is_pending());
+    assert!(SessionLease::acquire().is_none(), "overlay is still open");
+
+    overlay_closed.send(()).unwrap();
+    assert!(session.as_mut().poll(&mut context).is_pending());
+    // Normal Capture, Quick Pin and Silent OCR all enter through this same lease.
+    let next_overlay = SessionLease::acquire().expect("OCR is pending but the overlay is closed");
+    ocr_finished.send(()).unwrap();
+    assert_eq!(session.as_mut().poll(&mut context), Poll::Ready(()));
+    assert!(
+        SessionLease::acquire().is_none(),
+        "the next overlay still owns the lease"
+    );
+    drop(next_overlay);
+    assert!(SessionLease::acquire().is_some());
 }
 
 #[cfg(all(windows, test))]

@@ -215,7 +215,7 @@ fn wait_change(
                 return Ok((seq, open));
             }
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(2));
     }
     Err("timeout")
 }

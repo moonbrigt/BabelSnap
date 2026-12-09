@@ -134,6 +134,54 @@ fn dirty_frames_match_the_full_win32_repaint() {
         motion(&mut e, button.x + 2, button.y + 2);
         check(&e, "style bar and tooltip open");
 
+        let window = NativeWindow::popup(desktop, WS_EX_NOACTIVATE).unwrap();
+        let selection = e.image.rect;
+        let start = IntPoint::new(selection.x + 70, selection.y + 65);
+        let end = IntPoint::new(start.x + 100, start.y + 80);
+        let draw = |e: &mut Editor| {
+            motion(e, start.x, start.y);
+            e.press(window.0).unwrap();
+            motion(e, end.x, end.y);
+            e.up(window.0).unwrap();
+        };
+        draw(&mut e);
+        assert_eq!(e.image.document.items().len(), 1);
+        motion(&mut e, start.x, start.y + 25);
+        e.press(window.0).unwrap();
+        e.up(window.0).unwrap();
+        e.delete_selected();
+        assert!(e.image.document.items().is_empty());
+        assert_eq!(e.tool, Some(Tool::Rectangle));
+        check(&e, "rectangle deleted with its tool still active");
+
+        for annotated in [false, true] {
+            let selection = e.image.rect;
+            let before = e.image.document.items().first().map(AnnotationItem::bounds);
+            let anchor = IntPoint::new(selection.x + selection.width / 4, selection.y);
+            motion(&mut e, anchor.x, anchor.y);
+            assert_eq!(e.cursor(), IDC_SIZEALL);
+            e.press(window.0).unwrap();
+            for (dx, dy) in [(18, 13), (63, 47), (32, 20)] {
+                motion(&mut e, anchor.x + dx, anchor.y + dy);
+                check(&e, "active tool moves by the blue border");
+            }
+            e.up(window.0).unwrap();
+            assert_eq!(e.tool, Some(Tool::Rectangle));
+            assert_eq!(e.image.rect.x, selection.x + 32);
+            assert_eq!(e.image.rect.y, selection.y + 20);
+            if let Some(before) = before {
+                let after = e.image.document.items()[0].bounds();
+                assert_eq!(
+                    IntRect::new(before.x + 32, before.y + 20, before.width, before.height),
+                    after
+                );
+            }
+            check(&e, "drag finished without trails");
+            if !annotated {
+                draw(&mut e);
+                check(&e, "new rectangle can be drawn after moving");
+            }
+        }
         e.tool = None;
         let selection = e.image.rect;
         e.drag = Some(Drag::Resize(
@@ -249,6 +297,88 @@ fn capture_desktop_review() {
 }
 
 #[test]
+#[ignore = "captures the visible overlay on the existing Windows desktop"]
+fn desktop_border_move_after_delete() {
+    bs_platform::enable_per_monitor_dpi_awareness();
+    let monitor = monitor_bounds(IntRect::new(0, 0, 1, 1), IntRect::default());
+    let desktop = IntRect::new(
+        monitor.x + 32,
+        monitor.y + 32,
+        1320.min(monitor.width - 64),
+        740.min(monitor.height - 64),
+    );
+    let mut e = fixture(desktop);
+    let window = NativeWindow::popup(desktop, WS_EX_NOACTIVATE).unwrap();
+    let mut canvas = Canvas::new(e.screen).unwrap();
+    window.show(false);
+
+    motion(&mut e, 160, 110);
+    e.press(window.0).unwrap();
+    let corner = IntPoint::new(e.screen.width - 190, e.screen.height - 215);
+    motion(&mut e, corner.x, corner.y);
+    e.up(window.0).unwrap();
+    let tool = e
+        .toolbar()
+        .cells
+        .into_iter()
+        .find(|cell| cell.button == Button::Tool(Tool::Rectangle))
+        .unwrap();
+    motion(&mut e, tool.area.x + 4, tool.area.y + 4);
+    e.press(window.0).unwrap();
+    e.up(window.0).unwrap();
+    assert_eq!(e.tool, Some(Tool::Rectangle));
+    motion(&mut e, 240, 180);
+    e.press(window.0).unwrap();
+    motion(&mut e, 355, 267);
+    e.up(window.0).unwrap();
+    assert_eq!(e.image.document.items().len(), 1);
+    motion(&mut e, 240, 215);
+    e.press(window.0).unwrap();
+    e.up(window.0).unwrap();
+    e.delete_selected();
+    assert!(e.image.document.items().is_empty());
+    canvas.paint(window.0, &e).unwrap();
+
+    let before = e.image.rect;
+    motion(&mut e, before.x + before.width / 4, before.y);
+    assert_eq!(e.cursor(), IDC_SIZEALL);
+    let anchor = e.pointer;
+    e.press(window.0).unwrap();
+    for (dx, dy) in [(20, 15), (65, 45), (108, 70)] {
+        motion(&mut e, anchor.x + dx, anchor.y + dy);
+        canvas.paint(window.0, &e).unwrap();
+    }
+    e.up(window.0).unwrap();
+    assert_eq!(
+        e.image.rect,
+        IntRect::new(before.x + 108, before.y + 70, before.width, before.height)
+    );
+    assert_eq!(e.tool, Some(Tool::Rectangle));
+    canvas.paint(window.0, &e).unwrap();
+
+    assert_eq!(unsafe { DwmFlush() }, 0);
+    let captured = PlatformBundle.capture_region_rgba(desktop).unwrap();
+    let expected = canvas.review_frame();
+    assert!(
+        captured
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.rgba.as_chunks::<4>().0)
+            .all(|(a, b)| a[..3] == b[..3]),
+        "overlay was occluded or the screen differed from the renderer"
+    );
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/verify-087");
+    fs::create_dir_all(&dir).unwrap();
+    super::super::image::encode(
+        fs::File::create(dir.join("03-capture-border-move-after-delete.png")).unwrap(),
+        &captured,
+    )
+    .unwrap();
+}
+
+#[test]
 fn small_4k_annotation_drag_is_pixel_exact_and_recomposes_local_samples() {
     let bounds = IntRect::new(0, 0, 3840, 2160);
     let mut e = fixture(bounds);
@@ -333,5 +463,99 @@ fn small_4k_annotation_drag_is_pixel_exact_and_recomposes_local_samples() {
     assert!(p95 < full_mean / 2.);
     if !cfg!(debug_assertions) {
         assert!(p95 < 16.7, "4K partial frame p95 is {p95:.3} ms");
+    }
+}
+
+#[test]
+fn annotated_4k_selection_border_move_is_pixel_exact_with_local_damage() {
+    let bounds = IntRect::new(0, 0, 3840, 2160);
+    let mut editor = fixture(bounds);
+    let selection = IntRect::new(13, 19, 3800, 2100);
+    editor.image.rect = selection;
+    for (id, kind) in [
+        (
+            1,
+            AnnotationKind::Ellipse {
+                rect: IntRect::new(1049, 691, 39, 31),
+            },
+        ),
+        (
+            2,
+            AnnotationKind::Mosaic {
+                points: vec![IntPoint::new(1064, 706), IntPoint::new(1087, 733)],
+                block_size: 17,
+                stroke_width: 18.,
+            },
+        ),
+    ] {
+        assert!(editor.image.document.push_gesture(AnnotationItem {
+            id,
+            style: AnnotationStyle {
+                filled: true,
+                ..Default::default()
+            },
+            kind,
+        }));
+    }
+    let mut partial = Canvas::new(bounds).unwrap();
+    let mut full = Canvas::new(bounds).unwrap();
+    let mut actual = Surface::new(bounds.width, bounds.height).unwrap();
+    let mut expected = Surface::new(bounds.width, bounds.height).unwrap();
+    let start = IntPoint::new(selection.x, selection.y + 650);
+    editor.pointer = start;
+    partial.paint_test_frame(actual.dc, &editor, true);
+    assert!(matches!(editor.hit(), Hit::Selection(ResizeHandle::Move)));
+    editor.press(std::ptr::null_mut()).unwrap();
+
+    let mut times = Vec::new();
+    let mut full_times = Vec::new();
+    let mut max_pixels = 0;
+    for step in 1..=24 {
+        let begin = Instant::now();
+        motion(&mut editor, start.x + step, start.y + step / 2);
+        assert_eq!(editor.image.rect.x, selection.x + step);
+        partial.paint_test_frame(actual.dc, &editor, true);
+        times.push(begin.elapsed().as_secs_f64() * 1000.);
+        max_pixels = max_pixels.max(partial.composited_pixels());
+        if matches!(step, 1 | 12 | 24) {
+            let begin = Instant::now();
+            full.paint_test_frame(expected.dc, &editor, false);
+            full_times.push(begin.elapsed().as_secs_f64() * 1000.);
+            let mismatch = actual
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(expected.pixels().as_chunks::<4>().0)
+                .position(|(a, b)| a[..3] != b[..3]);
+            if let Some(i) = mismatch {
+                panic!(
+                    "frame {step}, pixel ({}, {}): full={:?}, dirty={:?}",
+                    i % 3840,
+                    i / 3840,
+                    &expected.pixels()[i * 4..i * 4 + 4],
+                    &actual.pixels()[i * 4..i * 4 + 4],
+                );
+            }
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    let p95 = times[(times.len() * 95).div_ceil(100) - 1];
+    let full_mean = full_times.iter().sum::<f64>() / full_times.len() as f64;
+    let area = (selection.width * selection.height) as usize;
+    eprintln!(
+        "4K selection move: partial p95={p95:.3} ms, full mean={full_mean:.3} ms, max sampled={max_pixels}/{area} px ({:.3}%)",
+        100. * max_pixels as f64 / area as f64,
+    );
+    assert!(
+        max_pixels < area / 50,
+        "sample budget exceeded: {max_pixels}"
+    );
+    assert!(
+        p95 < full_mean / 2.,
+        "partial frames did not meet the speed budget"
+    );
+    if !cfg!(debug_assertions) {
+        assert!(p95 < 16.7, "4K selection move p95 is {p95:.3} ms");
     }
 }
