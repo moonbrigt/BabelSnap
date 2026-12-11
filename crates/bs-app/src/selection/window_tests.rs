@@ -29,7 +29,7 @@ fn hover_mouseactivate_delivers_the_click_without_activation() {
     assert!(!hwnd.is_null());
     let configured = configure_noactivate_hwnd(hwnd);
     let (style, result) = unsafe {
-        SetWindowLongW(hwnd, GWL_EXSTYLE, 0);
+        SetWindowLongW(hwnd, GWL_EXSTYLE, WS_EX_APPWINDOW as i32);
         (
             GetWindowLongW(hwnd, GWL_EXSTYLE) as u32,
             SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0),
@@ -38,6 +38,7 @@ fn hover_mouseactivate_delivers_the_click_without_activation() {
     unsafe { DestroyWindow(hwnd) };
     assert!(configured);
     assert_eq!(style & NONACTIVATING_EX_STYLE, NONACTIVATING_EX_STYLE);
+    assert_eq!(style & WS_EX_APPWINDOW, 0);
     assert_eq!(result, MA_NOACTIVATE as isize);
 }
 
@@ -200,7 +201,8 @@ fn noactivate_hwnd(window: &slint::Window) -> Option<usize> {
             };
             let hwnd = handle.hwnd.get() as _;
             unsafe {
-                (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & NONACTIVATING_EX_STYLE
+                (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32
+                    & (NONACTIVATING_EX_STYLE | WS_EX_APPWINDOW)
                     == NONACTIVATING_EX_STYLE
                     && SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0) == MA_NOACTIVATE as isize)
                     .then_some(handle.hwnd.get() as usize)

@@ -101,8 +101,8 @@ export component MainWindow inherits Window {
     in-out property <int> io-tab;
     in-out property <string> source-text;
     in property <string> translated-text;
-    in property <int> source-index;
-    in property <int> target-index;
+    in-out property <int> source-index;
+    in-out property <int> target-index;
     in property <int> char-count;
     in property <string> result-summary;
     in property <bool> translation-busy;
@@ -510,8 +510,8 @@ export component MainWindow inherits Window {
                             active-tab <=> root.io-tab;
                             source <=> root.source-text;
                             translated: root.translated-text;
-                            source-index: root.source-index;
-                            target-index: root.target-index;
+                            source-index <=> root.source-index;
+                            target-index <=> root.target-index;
                             count: root.char-count;
                             result-summary: root.result-summary;
                             busy: root.translation-busy;

@@ -221,7 +221,7 @@ pub(crate) fn open_frames(
     directory: PathBuf,
     sender: UnboundedSender<Command>,
 ) -> Result<PinWindow> {
-    let ui = PinWindow::new().map_err(|e| e.to_string())?;
+    let ui = crate::desktop::auxiliary_window(PinWindow::new).map_err(|e| e.to_string())?;
     let (width, height) = (original.width, original.height);
     let original = Arc::new(original);
     let (translated, show_translated) = translated

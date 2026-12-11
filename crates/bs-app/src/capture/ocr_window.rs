@@ -20,7 +20,7 @@ pub(crate) fn open_for(
     module: bs_core::ModuleId,
     sender: UnboundedSender<Command>,
 ) -> Result<OcrResultWindow> {
-    let ui = OcrResultWindow::new().map_err(|e| e.to_string())?;
+    let ui = crate::desktop::auxiliary_window(OcrResultWindow::new).map_err(|e| e.to_string())?;
     ui.set_original(image::display(&frame));
     let rows: Vec<_> = result
         .lines
@@ -220,7 +220,7 @@ pub(super) fn bind_copy(ui: &OcrResultWindow, write: impl Fn(&str) -> bool + Clo
 
 #[cfg(not(windows))]
 pub fn translated(r: ImageTranslationResult) -> Result<()> {
-    let ui = OcrResultWindow::new().map_err(|e| e.to_string())?;
+    let ui = crate::desktop::auxiliary_window(OcrResultWindow::new).map_err(|e| e.to_string())?;
     ui.set_has_translation(true);
     ui.set_original(image::display(&CapturedFrame {
         width: r.original_width,

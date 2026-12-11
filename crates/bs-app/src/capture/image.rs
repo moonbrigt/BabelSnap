@@ -2,10 +2,9 @@ use super::Result;
 use bs_capture::{CaptureRenderer, Fonts, TallPngEncoder};
 use bs_core::{AnnotationDocument, IntRect};
 use bs_platform::{CapturedFrame, DesktopSnapshot};
-use std::{
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::io::Write;
+#[cfg(not(windows))]
+use std::path::{Path, PathBuf};
 
 pub enum Source {
     Desktop(DesktopSnapshot),
@@ -155,6 +154,7 @@ pub fn encode(out: impl Write, frame: &CapturedFrame) -> Result<()> {
     })
     .map_err(|e| e.to_string())
 }
+#[cfg(not(windows))]
 pub fn save(directory: &Path, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<PathBuf> {
     bs_storage::ResultExportService::save_png(directory, "截图", |w| {
         write(w).map_err(std::io::Error::other)

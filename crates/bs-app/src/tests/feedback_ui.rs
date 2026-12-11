@@ -148,6 +148,31 @@ fn recorder_clears_only_unmodified_delete_and_backspace() {
 }
 
 #[test]
+fn reused_selection_popup_moves_from_the_new_sessions_target() {
+    let clock = TestClock::install();
+    let popup = SelectionPopup::new().unwrap();
+    let selected = Rc::new(Cell::new(-1));
+    let value = selected.clone();
+    popup.on_target(move |index| value.set(index));
+    popup.set_target_index(2);
+    show(&popup);
+    let window = popup.window();
+    clock.advance(10);
+    key(window, Key::Tab);
+    key(window, Key::DownArrow);
+    assert_eq!(selected.get(), 3, "English to Japanese");
+    popup.set_target_index(0);
+    popup.invoke_reset_session();
+    clock.advance(10);
+    key(window, Key::DownArrow);
+    assert_eq!(
+        selected.get(),
+        1,
+        "new session starts at Simplified Chinese"
+    );
+}
+
+#[test]
 fn reused_selection_popup_resets_copy_feedback_and_starts_a_fresh_timer() {
     let clock = TestClock::install();
     let popup = SelectionPopup::new().unwrap();
@@ -331,6 +356,76 @@ fn ocr_row_confirms_success_restarts_on_repeat_and_reverts() {
     clock.advance(150);
     assert_eq!(received.borrow().len(), 3);
     assert_eq!(green(), 0);
+}
+
+#[tokio::test]
+async fn target_language_reaches_the_request_and_stays_independent_per_module() {
+    use super::{
+        Fixture, configure_mock,
+        mock::{accept_request_body, reply},
+        next,
+    };
+    use crate::{
+        commands::{Command, Event},
+        ui_bridge::{Bridge, UiState},
+        ui_events::on_event,
+    };
+    use bs_core::ModuleId;
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+
+    let _clock = TestClock::install();
+    let fixture = Fixture::new(false);
+    let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    configure_mock(&fixture, &server);
+    let ui = MainWindow::new().unwrap();
+    let state = Arc::new(Mutex::new(UiState::default()));
+    let (bus, mut events, controller) = fixture.start();
+    let bridge = Bridge::new(&ui, bus.clone(), state.clone());
+    bridge.bind(&ui);
+    bridge.bind_translation_history(&ui);
+    let reflect = |event| on_event(&ui, &mut state.lock().unwrap(), event);
+    reflect(next(&mut events, |e| matches!(e, Event::Snapshot(_))).await);
+    for (page, module, index, language) in [
+        (UiPage::Capture, ModuleId::Capture, 3, "ja"),
+        (UiPage::Selection, ModuleId::SelectionTranslate, 4, "ko"),
+        (UiPage::Io, ModuleId::IoTranslate, 5, "fr"),
+    ] {
+        ui.invoke_navigate(page);
+        if page == UiPage::Io {
+            ui.invoke_io_target(index);
+        } else {
+            ui.invoke_module_target(index);
+        }
+        reflect(
+            next(&mut events, |e| {
+                matches!(e, Event::Snapshot(s)
+            if s.pool.bindings()[&module].target_language == language)
+            })
+            .await,
+        );
+        assert_eq!(ui.get_binding().target_index, index);
+    }
+    ui.set_source_text("hello".into());
+    ui.invoke_io_translate();
+    let (mut stream, body) = accept_request_body(&server).await;
+    assert!(body.contains("to fr."));
+    reply(&mut stream, "bonjour").await;
+    reflect(next(&mut events, |e| matches!(e, Event::Translation(_, _))).await);
+    assert_eq!(ui.get_translated_text().as_str(), "bonjour");
+    ui.invoke_io_source(4);
+    ui.invoke_io_swap();
+    assert_eq!((ui.get_source_index(), ui.get_target_index()), (6, 3));
+    reflect(next(&mut events, |e| {
+        matches!(e, Event::Snapshot(s) if s.pool.bindings()[&ModuleId::IoTranslate].target_language == "ja")
+    }).await);
+    assert_eq!((ui.get_source_index(), ui.get_target_index()), (6, 3));
+    ui.invoke_navigate(UiPage::Selection);
+    assert_eq!(ui.get_binding().target_index, 4);
+    ui.invoke_navigate(UiPage::Capture);
+    assert_eq!(ui.get_binding().target_index, 3);
+    bus.send(Command::Stop).unwrap();
+    controller.await.unwrap();
 }
 
 #[tokio::test]

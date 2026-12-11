@@ -7,8 +7,8 @@ export component IoTranslateView inherits VerticalLayout {
     in-out property <int> active-tab;
     in-out property <string> source;
     in property <string> translated;
-    in property <int> source-index;
-    in property <int> target-index;
+    in-out property <int> source-index;
+    in-out property <int> target-index;
     in property <int> count;
     in property <string> result-summary;
     in property <bool> busy;
@@ -44,13 +44,13 @@ export component IoTranslateView inherits VerticalLayout {
             width: self.preferred-width; height: Metrics.h-md; spacing: 6px;
             SettingPicker {
                 width: 124px; field-label: I18n.t("源语言", "Source language");
-                model: I18n.source-languages; current-index: root.source-index;
+                model: I18n.source-languages; current-index <=> root.source-index;
                 selected => { root.set-source(self.current-index); }
             }
             ActionButton { label: I18n.t("互换", "Swap"); activated => { root.swap(); } }
             SettingPicker {
                 width: 116px; field-label: I18n.t("目标语言", "Target language");
-                model: I18n.target-languages; current-index: root.target-index;
+                model: I18n.target-languages; current-index <=> root.target-index;
                 selected => { root.set-target(self.current-index); }
             }
         }

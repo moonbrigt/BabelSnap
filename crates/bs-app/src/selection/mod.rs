@@ -417,6 +417,25 @@ impl Coordinator {
                         )) => "selection-confirm",
                         _ => "selection-translation-failed",
                     };
+                    #[cfg(windows)]
+                    if let Some(req) = self.queue.request.as_ref()
+                        && req.text.is_none()
+                        && matches!(req.sample.input, SelectionInput::Up { .. })
+                        && self
+                            .settings
+                            .as_ref()
+                            .is_some_and(|s| s.mode == SelectionTriggerMode::HoldModifierDrag)
+                        && matches!(
+                            code,
+                            "selection-empty"
+                                | "selection-clipboard"
+                                | "selection-release"
+                                | "selection-clipboard-too-large"
+                        )
+                    {
+                        emit(Display::DragMiss(req.sample.point, code));
+                        return Ok(false);
+                    }
                     let notify = self.queue.request.as_ref().is_some_and(|req| {
                         req.text.is_none()
                             && self.settings.as_ref().is_some_and(|settings| {

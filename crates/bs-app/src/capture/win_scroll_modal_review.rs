@@ -409,6 +409,7 @@ fn drive(region: IntRect, screen: IntRect, automatic: bool, fixture: &Fixture) -
     let result = run_session(
         PlatformBundle.virtual_desktop_bounds().unwrap(),
         region,
+        &std::env::temp_dir(),
         true,
     );
     input.join().unwrap();
@@ -427,11 +428,9 @@ fn drive(region: IntRect, screen: IntRect, automatic: bool, fixture: &Fixture) -
 #[test]
 #[ignore = "opens a test-owned modal and drives its scroll wheel on the interactive desktop"]
 fn native_modal_manual_and_auto_scroll() {
-    let directory = Path::new(".tmp/verify-100");
-    // Cargo runs package tests from the package directory.
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(directory);
+    let directory = std::env::var_os("BABELSNAP_SCROLL_REVIEW_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/verify-100"));
     fs::create_dir_all(&directory).unwrap();
     bs_platform::enable_per_monitor_dpi_awareness();
     let desktop = PlatformBundle.virtual_desktop_bounds().unwrap();

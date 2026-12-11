@@ -231,6 +231,7 @@ fn export_review_wechat_pngs() {
     builder.with_any_thread(true);
     BackendSelector::new()
         .with_winit_event_loop_builder(builder)
+        .with_winit_window_attributes_hook(crate::selection::window_attributes)
         .renderer_name("software".into())
         .select()
         .unwrap();
@@ -291,6 +292,7 @@ fn export_polish_windows() {
     builder.with_any_thread(true);
     BackendSelector::new()
         .with_winit_event_loop_builder(builder)
+        .with_winit_window_attributes_hook(crate::selection::window_attributes)
         .renderer_name("software".into())
         .select()
         .unwrap();

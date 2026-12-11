@@ -365,32 +365,48 @@ pub fn acquire_selected_text(
     if let Some(text) = selected? {
         return Ok(focus.safe(cancelled)?.then_some(text));
     }
+    let modifier_drag = mode == SelectionTriggerMode::HoldModifierDrag
+        && matches!(sample.input, SelectionInput::Up { .. });
     let start = Instant::now();
+    let release_timeout = if modifier_drag {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_millis(1200)
+    };
     while conflicting_keys() {
-        let skip = if start.elapsed() >= Duration::from_millis(1200) {
-            Some("timeout")
-        } else if cancelled() {
+        let skip = if cancelled() {
             Some("cancelled")
         } else if !still_foreground(sample.target) {
             Some("target_changed")
+        } else if start.elapsed() >= release_timeout {
+            Some("timeout")
         } else {
             None
         };
         if let Some(skip) = skip {
             selection_diag::record("conflicting_keys", skip, start);
+            if modifier_drag && skip == "timeout" {
+                return Err(PlatformError::SelectionKeysHeld);
+            }
             return Ok(None);
         }
         thread::sleep(Duration::from_millis(2));
     }
     selection_diag::record("conflicting_keys", "released", start);
-    let safe = if mode == SelectionTriggerMode::HoldModifierDrag
-        && matches!(sample.input, SelectionInput::Up { .. })
-    {
-        focus.refresh_after_release(cancelled)?
-    } else {
-        focus.safe(cancelled)?
-    };
-    if !safe {
+    if modifier_drag {
+        if !focus.refresh_after_release(cancelled)? {
+            return Ok(None);
+        }
+        // The low-level mouse hook runs before the app commits the selection.
+        // Some controls only expose the selected ranges once Ctrl is released.
+        let timer = selection_diag::Timer::start();
+        let selected = focus.selection();
+        timer.finish("uia_selection_after_release", outcome(&selected));
+        if let Some(text) = selected? {
+            return Ok(focus.safe(cancelled)?.then_some(text));
+        }
+    }
+    if !focus.safe(cancelled)? {
         return Ok(None);
     }
     let timer = selection_diag::Timer::start();

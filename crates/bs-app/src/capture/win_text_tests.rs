@@ -195,6 +195,75 @@ fn native_multiline_annotation() {
     }
 }
 
+#[test]
+#[ignore = "opens two Windows Save As dialogs owned by the test"]
+fn native_png_dialog_cancels_and_accepts_a_custom_name() {
+    use std::time::{Duration, Instant};
+    unsafe extern "system" fn find_name(child: HWND, data: LPARAM) -> i32 {
+        let mut class = [0u16; 32];
+        let mut value = [0u16; 64];
+        unsafe {
+            let count = GetClassNameW(child, class.as_mut_ptr(), class.len() as i32);
+            if String::from_utf16_lossy(&class[..count as usize]).eq_ignore_ascii_case("edit") {
+                let len = GetWindowTextW(child, value.as_mut_ptr(), value.len() as i32);
+                if String::from_utf16_lossy(&value[..len as usize]) == "截图.png" {
+                    *(data as *mut HWND) = child;
+                    return 0;
+                }
+            }
+        }
+        1
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let window = NativeWindow::editor(IntRect::new(50, 50, 680, 360)).unwrap();
+    window.show(true);
+    let owner = window.0 as usize;
+    for accept in [false, true] {
+        let path = dir.path().join("截图测试.png");
+        let name = wide(&path.to_string_lossy());
+        let driver = std::thread::spawn(move || unsafe {
+            let owner = owner as HWND;
+            let until = Instant::now() + Duration::from_secs(6);
+            let mut sent = false;
+            while Instant::now() < until {
+                let dialog = GetLastActivePopup(owner);
+                if dialog != owner
+                    && GetWindow(dialog, GW_OWNER) == owner
+                    && IsWindowVisible(dialog) != 0
+                {
+                    if !accept {
+                        PostMessageW(dialog, WM_CLOSE, 0, 0);
+                        return;
+                    }
+                    if !sent {
+                        let mut field: HWND = null_mut();
+                        EnumChildWindows(
+                            dialog,
+                            Some(find_name),
+                            (&mut field as *mut HWND) as isize,
+                        );
+                        if !field.is_null() && SetWindowTextW(field, name.as_ptr()) != 0 {
+                            PostMessageW(dialog, WM_COMMAND, IDOK as usize, 0);
+                            sent = true;
+                        }
+                    }
+                } else if sent {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            let dialog = GetLastActivePopup(owner);
+            if dialog != owner && GetWindow(dialog, GW_OWNER) == owner {
+                PostMessageW(dialog, WM_CLOSE, 0, 0);
+            }
+            panic!("test-owned dialog did not respond");
+        });
+        let selected = choose_png_path(window.0, dir.path()).unwrap();
+        driver.join().unwrap();
+        assert_eq!(selected, accept.then_some(path));
+    }
+}
+
 /// Run explicitly: these two real editor sessions briefly show native windows.
 #[test]
 #[ignore = "opens the pin and scroll image editors on Windows"]
@@ -279,7 +348,7 @@ fn original_resolution_editor_exports() {
         });
         let directory = tempfile::tempdir().unwrap();
         let result = if scroll {
-            edit_scroll(frame, area)
+            edit_scroll(frame, area, directory.path())
         } else {
             edit_pinned(Source::Pinned(Arc::new(frame)), area, directory.path())
         };

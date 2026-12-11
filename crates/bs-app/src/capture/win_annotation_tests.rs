@@ -469,7 +469,7 @@ fn annotation_desktop_review() {
         }
         result
     });
-    let result = session(e, window, None, |_, _, _| Ok(()));
+    let result = session(e, window, None, |_, _, _| Ok(Export::Done));
     if let Err(failure) = driver.join().unwrap() {
         std::panic::resume_unwind(failure);
     }
@@ -837,7 +837,7 @@ fn keyboard_tool_switch_refreshes_cursor_without_mouse_move() {
         (initialized, text, rectangle)
     });
     message_loop(e, &window, Canvas::new(screen).unwrap(), None, |_, _, _| {
-        Ok(())
+        Ok(Export::Done)
     })
     .unwrap();
     assert_eq!(driver.join().unwrap(), (true, true, true));
@@ -904,6 +904,28 @@ fn resizing_cropped_text_from_right_keeps_original_vertical_geometry() {
     };
     assert_eq!(*mask_size, (1, 2));
     assert_eq!(coverage.as_ref(), &[64, 255]);
+}
+
+#[test]
+fn cancelled_save_keeps_translated_pixels_and_the_selection() {
+    let mut editor = fixture(IntRect::new(0, 0, 900, 620));
+    let original = editor.image.rect;
+    let frame = CapturedFrame {
+        width: original.width as u32,
+        height: original.height as u32,
+        rgba: [20, 50, 90, 255].repeat((original.width * original.height) as usize),
+    };
+    let pixels = frame.rgba.as_ptr();
+    editor.cache_translation(frame);
+    assert!(editor.visible_translation().is_some());
+    let result = editor.export_visible(Action::Save, None, &mut |_, image, _| {
+        assert_eq!(image.translated.as_ref().unwrap().rgba.as_ptr(), pixels);
+        Ok(Export::Cancelled)
+    });
+    assert!(matches!(result, Ok(Export::Cancelled)));
+    assert_eq!(editor.image.rect, original);
+    assert_eq!(editor.visible_translation().unwrap().rgba.as_ptr(), pixels);
+    assert!(editor.image.translated.is_none());
 }
 
 #[test]

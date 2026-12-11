@@ -37,6 +37,8 @@ pub(crate) enum Display {
     Hover(u64, IntPoint),
     Busy(u64, IntPoint, String, String),
     Done(u64, TranslationOutcome),
+    #[cfg(windows)]
+    DragMiss(IntPoint, &'static str),
     Failed(u64, &'static str, bool),
 }
 impl Display {
@@ -155,6 +157,7 @@ async fn run(
                 .map_err(|error| {
                     AppError::Message(match error {
                         PlatformError::SelectionProtected => "selection-protected",
+                        PlatformError::SelectionKeysHeld => "selection-release",
                         PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE) => {
                             "selection-clipboard-too-large"
                         }

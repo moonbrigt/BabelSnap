@@ -26,20 +26,29 @@ pub(super) fn targets(
     let center = viewport
         .map(|r| IntPoint::new(region.x + r.x + r.width / 2, region.y + r.y + r.height / 2));
     let grid = [
+        (4, 4),
+        (2, 4),
+        (6, 4),
+        (4, 2),
+        (4, 6),
+        // Probe side panes and short top/bottom panes missed by the central grid.
+        (1, 4),
+        (7, 4),
+        (4, 1),
+        (4, 7),
         (2, 2),
+        (6, 2),
+        (2, 6),
+        (6, 6),
         (1, 2),
-        (3, 2),
-        (2, 1),
-        (2, 3),
-        (1, 1),
-        (3, 1),
-        (1, 3),
-        (3, 3),
+        (7, 2),
+        (1, 6),
+        (7, 6),
     ]
     .map(|(x, y)| {
         IntPoint::new(
-            region.x + region.width * x / 4,
-            region.y + region.height * y / 4,
+            region.x + region.width * x / 8,
+            region.y + region.height * y / 8,
         )
     });
     let mut targets = Vec::new();

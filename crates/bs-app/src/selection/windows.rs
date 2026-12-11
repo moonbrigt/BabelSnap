@@ -30,6 +30,8 @@ const NONACTIVATING_EX_STYLE: u32 = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
 pub(crate) fn window_attributes(
     attrs: slint::winit_030::winit::window::WindowAttributes,
 ) -> slint::winit_030::winit::window::WindowAttributes {
+    #[cfg(windows)]
+    let attrs = crate::desktop::auxiliary_attributes(attrs);
     if CREATING_NONACTIVATING_WINDOW.get() {
         #[cfg(target_os = "linux")]
         let attrs = {
@@ -212,7 +214,7 @@ fn nonactivating<T>(
     create: impl FnOnce() -> Result<T, slint::PlatformError>,
 ) -> Result<T, slint::PlatformError> {
     CREATING_NONACTIVATING_WINDOW.set(true);
-    let window = create();
+    let window = crate::desktop::auxiliary_window(create);
     CREATING_NONACTIVATING_WINDOW.set(false);
     window
 }
@@ -388,6 +390,14 @@ impl Floating {
                         let _ = tx.send(Command::SaveText(out.clone()));
                     });
                 }
+            }
+            #[cfg(windows)]
+            Display::DragMiss(point, code) => {
+                self.status = Some(Status::Notice(code));
+                crate::capture::win_toast::show(
+                    feedback::notice(code, english(ui)),
+                    bs_core::IntRect::new(point.x, point.y, 1, 1),
+                );
             }
             Display::Failed(id, code, notify) => {
                 self.status = Some(Status::Notice(code));
@@ -629,7 +639,11 @@ fn configure_noactivate_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) -> bool
 
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        SetWindowLongW(hwnd, GWL_EXSTYLE, (style | NONACTIVATING_EX_STYLE) as i32);
+        SetWindowLongW(
+            hwnd,
+            GWL_EXSTYLE,
+            ((style | NONACTIVATING_EX_STYLE) & !WS_EX_APPWINDOW) as i32,
+        );
         GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & NONACTIVATING_EX_STYLE == NONACTIVATING_EX_STYLE
             && SetWindowSubclass(hwnd, Some(noactivate_window_proc), 0, 0) != 0
             && SetWindowPos(
@@ -678,7 +692,9 @@ unsafe extern "system" fn noactivate_window_proc(
         if message == WM_STYLECHANGING && wparam as i32 == GWL_EXSTYLE && lparam != 0 {
             // Winit replaces the extended style when showing the window.
             // WM_STYLECHANGING provides a writable STYLESTRUCT for this call.
-            (*(lparam as *mut STYLESTRUCT)).styleNew |= NONACTIVATING_EX_STYLE;
+            let style = &mut (*(lparam as *mut STYLESTRUCT)).styleNew;
+            *style = (*style | NONACTIVATING_EX_STYLE)
+                & !windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_APPWINDOW;
         }
         result
     }

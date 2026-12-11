@@ -84,6 +84,7 @@ async fn capture_translation_uses_only_capture_confirmation_and_records_capture_
     for _ in 0..2 {
         let (mut stream, body) = mock::accept_request_body(&server).await;
         assert!(body.contains("Alpha") || body.contains("Beta"));
+        assert!(body.contains("to en."));
         reply(&mut stream, "translated").await;
     }
     let result = job.await.unwrap().unwrap();

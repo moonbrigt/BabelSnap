@@ -21,6 +21,29 @@ use crate::{MainWindow, commands::Command, ui_bridge};
 #[cfg(windows)]
 mod win;
 
+#[cfg(windows)]
+thread_local! {
+    static AUXILIARY_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Slint calls the attributes hook synchronously while creating a window adapter.
+pub(crate) fn auxiliary_window<T>(create: impl FnOnce() -> T) -> T {
+    #[cfg(windows)]
+    let previous = AUXILIARY_WINDOW.replace(true);
+    let window = create();
+    #[cfg(windows)]
+    AUXILIARY_WINDOW.set(previous);
+    window
+}
+
+#[cfg(windows)]
+pub(crate) fn auxiliary_attributes(
+    attrs: winit::window::WindowAttributes,
+) -> winit::window::WindowAttributes {
+    use winit::platform::windows::WindowAttributesExtWindows;
+    attrs.with_skip_taskbar(AUXILIARY_WINDOW.get())
+}
+
 #[derive(Default)]
 pub(crate) struct TrayState {
     handle: Option<Box<dyn TrayHandle>>,
