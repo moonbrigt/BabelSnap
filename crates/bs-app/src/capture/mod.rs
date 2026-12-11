@@ -37,7 +37,7 @@ mod painting;
 mod pin_window;
 mod silent_ocr;
 #[cfg(windows)]
-mod win_toast;
+pub(crate) mod win_toast;
 pub(crate) use pin_window::open_frames as open_pin_frames;
 #[cfg(target_os = "windows")]
 mod win_overlay;

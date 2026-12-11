@@ -27,7 +27,7 @@ thread_local! {
     static TIMEOUT: Timer = Timer::default();
 }
 
-pub(super) fn show(message: &str, selection: IntRect) {
+pub(crate) fn show(message: &str, selection: IntRect) {
     if let Ok(window) = open(message, selection) {
         TOAST.replace(Some(window));
         TIMEOUT.with(|timer| {

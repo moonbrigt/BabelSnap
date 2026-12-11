@@ -4,7 +4,7 @@ use super::{Mode, Result, image::Source, ocr_window, pin_window};
 #[cfg(windows)]
 use super::{
     image,
-    win_overlay::{self, Action},
+    win_overlay::{self, Action, Export},
     win_scroll_host,
     work::RecognizedText,
 };
@@ -52,17 +52,21 @@ fn capture(
         win_overlay::run(desktop, mode, english, sender, |action, image, text| {
             recognized = text;
             notice = match action {
-                Action::Save => format!(
-                    "已保存到 {}",
-                    image::save(&directory, |out| image.write(out))?.display()
-                ),
+                Action::Save => {
+                    let Some(message) =
+                        super::native::save_png_as(&directory, |out| image.write(out))?
+                    else {
+                        return Ok(Export::Cancelled);
+                    };
+                    message
+                }
                 Action::Copy => {
                     image::copy(&image.materialize()?)?;
                     "已复制截图".into()
                 }
-                _ => return Ok(()),
+                _ => return Ok(Export::Done),
             };
-            Ok(())
+            Ok(Export::Done)
         })?
     else {
         return Ok(Output::Cancelled);
@@ -77,7 +81,7 @@ fn capture(
                 selected.rect.height,
             );
             drop(selected);
-            finish_scroll(win_scroll_host::run(bounds, region)?, &directory)
+            finish_scroll(win_scroll_host::run(bounds, region, &directory)?)
         }
         Action::Save | Action::Copy => Ok(Output::Notice(notice)),
         Action::Pin => Ok(Output::Pin(selected.materialize()?, origin)),
@@ -98,21 +102,18 @@ fn capture(
     }
 }
 #[cfg(windows)]
-fn finish_scroll(outcome: win_scroll_host::Outcome, directory: &std::path::Path) -> Result<Output> {
+fn finish_scroll(outcome: win_scroll_host::Outcome) -> Result<Output> {
     use win_scroll_host::Outcome;
     let copy = |frame: CapturedFrame| {
         image::copy(&frame)?;
         Ok(Output::Notice("已复制长截图".into()))
     };
-    let saved = |path: PathBuf| Output::Notice(format!("已保存到 {}", path.display()));
     match outcome {
         Outcome::Cancelled => Ok(Output::Cancelled),
-        Outcome::Edited(Action::Save, frame) => {
-            image::save(directory, |out| image::encode(out, &frame)).map(saved)
-        }
-        Outcome::Edited(_, frame) => copy(frame),
+        Outcome::Saved => Ok(Output::Notice("已保存长截图".into())),
+        Outcome::Edited(frame) => copy(frame),
         Outcome::Complete(session) => copy(win_scroll_host::materialize(&session)),
-        Outcome::Save(session) => {
+        Outcome::Save(session, path) => {
             let source = Source::Scroll(session);
             let mut selected = image::SelectionImage {
                 rect: source.bounds(),
@@ -120,7 +121,7 @@ fn finish_scroll(outcome: win_scroll_host::Outcome, directory: &std::path::Path)
                 document: Default::default(),
                 translated: None,
             };
-            image::save(directory, |out| selected.write(out)).map(saved)
+            super::native::write_png(&path, |out| selected.write(out)).map(Output::Notice)
         }
     }
 }
@@ -356,6 +357,21 @@ async fn silent_ocr_background_work_does_not_hold_the_overlay_lease() {
 
 #[cfg(all(windows, test))]
 #[test]
+fn failed_export_does_not_truncate_a_previous_screenshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("截图.png");
+    std::fs::write(&path, b"previous").unwrap();
+    let result = super::native::write_png(&path, |out| {
+        out.write_all(b"incomplete").unwrap();
+        Err("encode failed".into())
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(all(windows, test))]
+#[test]
 fn scroll_completion_exports_the_stitched_pixels() {
     use bs_core::{FrameView, ScrollSession};
     let directory = tempfile::tempdir().unwrap();
@@ -379,9 +395,10 @@ fn scroll_completion_exports_the_stitched_pixels() {
         assert_eq!(s.total_height(), 80);
         s
     };
-    let finish = |action| finish_scroll(action, directory.path()).unwrap();
+    let finish = |action| finish_scroll(action).unwrap();
+    let path = directory.path().join("滚动选区.png");
     assert!(matches!(
-        finish(win_scroll_host::Outcome::Save(session())),
+        finish(win_scroll_host::Outcome::Save(session(), path.clone())),
         Output::Notice(_)
     ));
     let files = std::fs::read_dir(directory.path())
@@ -389,6 +406,7 @@ fn scroll_completion_exports_the_stitched_pixels() {
         .collect::<std::io::Result<Vec<_>>>()
         .unwrap();
     assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path(), path);
     let png = slint::Image::load_from_path(&files[0].path()).unwrap();
     let pixels = png.to_rgba8().unwrap();
     assert_eq!((pixels.width(), pixels.height()), (64, 80));

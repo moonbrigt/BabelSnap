@@ -494,19 +494,20 @@ impl NativeWindow {
         } else {
             WS_POPUP | WS_CLIPCHILDREN
         };
+        let ex_style = if editor {
+            WS_EX_TOOLWINDOW
+        } else {
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | extra
+        };
         let mut outer = rect(r);
         if editor {
             unsafe {
-                AdjustWindowRectEx(&mut outer, style, 0, 0);
+                AdjustWindowRectEx(&mut outer, style, 0, ex_style);
             }
         }
         let hwnd = unsafe {
             CreateWindowExW(
-                if editor {
-                    0
-                } else {
-                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | extra
-                },
+                ex_style,
                 w!("BabelSnap.Capture"),
                 if editor {
                     w!("编辑图片 · BabelSnap")
@@ -602,13 +603,43 @@ pub fn save_png_dialog(
     directory: &std::path::Path,
     frame: &bs_platform::CapturedFrame,
 ) -> Result<String> {
-    use std::os::windows::ffi::OsStringExt;
+    Ok(save_png_as(directory, |out| super::image::encode(out, frame))?.unwrap_or_default())
+}
+
+pub fn save_png_as(
+    directory: &std::path::Path,
+    write: impl FnOnce(&mut dyn std::io::Write) -> Result<()>,
+) -> Result<Option<String>> {
+    let owner = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
+    let Some(path) = choose_png_path(owner, directory)? else {
+        return Ok(None);
+    };
+    write_png(&path, write).map(Some)
+}
+
+pub fn write_png(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut dyn std::io::Write) -> Result<()>,
+) -> Result<String> {
+    bs_storage::ResultExportService::save_png_as(path, |out| {
+        write(out).map_err(std::io::Error::other)
+    })
+    .map_err(|_| "无法写入 PNG，请检查目录权限和磁盘空间")?;
+    Ok(format!("已保存到 {}", path.display()))
+}
+
+pub fn choose_png_path(
+    hwnd: HWND,
+    directory: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::UI::Controls::Dialogs::*;
-    let directory = wide(&directory.to_string_lossy());
+    let directory: Vec<u16> = directory.as_os_str().encode_wide().chain([0]).collect();
     let mut path = vec![0u16; 32768];
     let name = wide("截图.png");
     path[..name.len()].copy_from_slice(&name);
     let mut dialog = OPENFILENAMEW {
+        hwndOwner: hwnd,
         lStructSize: size_of::<OPENFILENAMEW>() as _,
         lpstrFile: path.as_mut_ptr(),
         nMaxFile: path.len() as _,
@@ -620,7 +651,7 @@ pub fn save_png_dialog(
     };
     if unsafe { GetSaveFileNameW(&mut dialog) } == 0 {
         return if unsafe { CommDlgExtendedError() } == 0 {
-            Ok(String::new())
+            Ok(None)
         } else {
             Err("无法打开保存窗口".into())
         };
@@ -628,8 +659,5 @@ pub fn save_png_dialog(
     let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(
         &path[..path.iter().position(|&v| v == 0).unwrap_or(path.len())],
     ));
-    let mut bytes = Vec::new();
-    super::image::encode(&mut bytes, frame)?;
-    std::fs::write(&path, bytes).map_err(|_| "无法写入 PNG 文件")?;
-    Ok(format!("已保存到 {}", path.display()))
+    Ok(Some(path))
 }

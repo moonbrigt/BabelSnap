@@ -53,6 +53,10 @@ pub(crate) fn notice(code: &str, english: bool) -> &'static str {
             "无法确认目标应用，请重新划选",
             "Could not verify the target app. Select the text again.",
         ),
+        "selection-release" => (
+            "请松开修饰键后重新划选",
+            "Release the modifier and try selecting again.",
+        ),
         "selection-empty" => (
             "未取得可翻译的选区，请重新划选",
             "No readable text was selected. Select the text again.",

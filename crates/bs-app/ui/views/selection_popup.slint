@@ -45,7 +45,7 @@ export component SelectionPopup inherits Window {
     in property <string> cjk-font-family;
     in property <string> source; in property <string> translated; in property <string> status;
     in property <bool> busy; in-out property <bool> pinned;
-    in property <int> target-index;
+    in-out property <int> target-index;
     in property <[string]> translation-models;
     in property <int> model-index: -1;
     callback select-model(int);
@@ -90,7 +90,7 @@ export component SelectionPopup inherits Window {
                         width: 96px; height: Metrics.h-sm;
                         accessible-label: I18n.t("目标语言", "Target language");
                         model: I18n.target-languages;
-                        current-index: root.target-index;
+                        current-index <=> root.target-index;
                         selected => { root.target(self.current-index); }
                     }
                     Rectangle { width: 12px; }

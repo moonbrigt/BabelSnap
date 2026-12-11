@@ -76,6 +76,8 @@ pub enum PlatformError {
     Unavailable(&'static str),
     #[error("密码输入框中的选区受到保护")]
     SelectionProtected,
+    #[error("请松开修饰键后重新划选")]
+    SelectionKeysHeld,
     #[error("快捷键已被占用或被系统保留，请录制其他组合")]
     HotkeyConflict,
     #[error("系统凭据加密或解密失败")]

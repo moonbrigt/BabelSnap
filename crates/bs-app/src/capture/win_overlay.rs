@@ -335,13 +335,13 @@ impl Editor {
         &mut self,
         action: Action,
         text: Option<RecognizedText>,
-        export: &mut impl FnMut(Action, &mut SelectionImage, Option<RecognizedText>) -> Result<()>,
-    ) -> Result<()> {
+        export: &mut impl FnMut(Action, &mut SelectionImage, Option<RecognizedText>) -> Result<Export>,
+    ) -> Result<Export> {
         if self.visible_translation().is_some() {
             self.image.translated = self.translated_cache.take().map(|(_, frame)| frame);
         }
         let result = export(action, &mut self.image, text);
-        if result.is_err()
+        if !matches!(result, Ok(Export::Done))
             && let Some(frame) = self.image.translated.take()
         {
             self.translated_cache = Some((self.revision, frame));
@@ -1048,12 +1048,18 @@ enum Flow {
     Done(Action),
     Recognized(RecognizedText),
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Export {
+    Done,
+    Cancelled,
+}
+
 pub fn run(
     snapshot: bs_platform::DesktopSnapshot,
     mode: Mode,
     english: bool,
     service: tokio::sync::mpsc::UnboundedSender<crate::commands::Command>,
-    export: impl FnMut(Action, &mut SelectionImage, Option<RecognizedText>) -> Result<()>,
+    export: impl FnMut(Action, &mut SelectionImage, Option<RecognizedText>) -> Result<Export>,
 ) -> Result<Option<(Action, SelectionImage)>> {
     let desktop = snapshot.bounds;
     let mut editor = Editor::new(Source::Desktop(snapshot), desktop, String::new());
@@ -1072,7 +1078,7 @@ fn session(
     s: Editor,
     window: NativeWindow,
     service: Option<tokio::sync::mpsc::UnboundedSender<crate::commands::Command>>,
-    export: impl FnMut(Action, &mut SelectionImage, Option<RecognizedText>) -> Result<()>,
+    export: impl FnMut(Action, &mut SelectionImage, Option<RecognizedText>) -> Result<Export>,
 ) -> Result<Option<(Action, SelectionImage)>> {
     let hwnd = window.0;
     let restore_focus = s.mode != Mode::Normal;
@@ -1097,7 +1103,7 @@ fn message_loop(
     window: &NativeWindow,
     mut canvas: Canvas,
     service: Option<tokio::sync::mpsc::UnboundedSender<crate::commands::Command>>,
-    mut export: impl FnMut(Action, &mut SelectionImage, Option<RecognizedText>) -> Result<()>,
+    mut export: impl FnMut(Action, &mut SelectionImage, Option<RecognizedText>) -> Result<Export>,
 ) -> Result<Option<(Action, SelectionImage)>> {
     let hwnd = window.0;
     unsafe {
@@ -1338,8 +1344,9 @@ fn message_loop(
                 }
             }
             Flow::Done(a) => match s.export_visible(a, None, &mut export) {
-                Ok(()) if s.pinned() && s.crop_bounds.is_none() && a == Action::Save => {}
-                Ok(()) => return Ok(Some((a, s.image))),
+                Ok(Export::Cancelled) => {}
+                Ok(Export::Done) if s.pinned() && s.crop_bounds.is_none() && a == Action::Save => {}
+                Ok(Export::Done) => return Ok(Some((a, s.image))),
                 Err(e) => s.status = e,
             },
             Flow::Continue => {}
@@ -1363,14 +1370,15 @@ pub fn edit_pinned(
     let Source::Pinned(original) = source else {
         return Err("缺少待编辑图像".into());
     };
-    edit_image(original, area, Some(directory))
+    edit_image(original, area, directory, false)
 }
 
 pub fn edit_scroll(
     frame: CapturedFrame,
     area: IntRect,
+    directory: &std::path::Path,
 ) -> Result<Option<(Action, SelectionImage)>> {
-    edit_image(std::sync::Arc::new(frame), area, None)
+    edit_image(std::sync::Arc::new(frame), area, directory, true)
 }
 
 fn editor_viewport(
@@ -1403,19 +1411,15 @@ fn editor_viewport(
 fn edit_image(
     original: std::sync::Arc<CapturedFrame>,
     area: IntRect,
-    pin_directory: Option<&std::path::Path>,
+    directory: &std::path::Path,
+    crop: bool,
 ) -> Result<Option<(Action, SelectionImage)>> {
     let dpi = monitor_scale(POINT {
         x: area.x + area.width / 2,
         y: area.y + area.height / 2,
     });
-    let (area, image_rect, zoom) = editor_viewport(
-        area,
-        original.width,
-        original.height,
-        dpi,
-        pin_directory.is_none(),
-    );
+    let (area, image_rect, zoom) =
+        editor_viewport(area, original.width, original.height, dpi, crop);
     let (width, height) = (area.width, area.height);
     let (w, h) = (image_rect.width, image_rect.height);
     let mut pixels =
@@ -1444,7 +1448,7 @@ fn edit_image(
     editor.image.rect = image_rect;
     editor.text_raster_scale = 1. / zoom as f32;
     editor.tool = Some(Tool::Rectangle);
-    if pin_directory.is_none() {
+    if crop {
         editor.crop_bounds = Some(image_rect);
     }
     let project =
@@ -1454,14 +1458,14 @@ fn edit_image(
         NativeWindow::editor(area)?,
         None,
         |action, image, _| {
-            let projected = project(image);
+            let mut projected = project(image);
             validate_projected_image(&projected)?;
             if action == Action::Save
-                && let Some(directory) = pin_directory
+                && save_png_as(directory, |out| projected.write(out))?.is_none()
             {
-                super::native::save_png_dialog(directory, &projected.materialize()?)?;
+                return Ok(Export::Cancelled);
             }
-            Ok(())
+            Ok(Export::Done)
         },
     )?;
     Ok(result.map(|(a, image)| (a, project(&image))))
@@ -1654,7 +1658,7 @@ mod tests {
             let result = message_loop(editor, &window, canvas, Some(service), |action, _, text| {
                 assert_eq!(action, Action::Ocr);
                 recognized = text;
-                Ok(())
+                Ok(Export::Done)
             });
             let _ = finished.send(());
             driver.join().unwrap();

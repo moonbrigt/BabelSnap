@@ -103,6 +103,20 @@ fn quiet_posts_probe_system_input_and_alternate_points_before_pausing() {
 }
 
 #[test]
+fn automatic_wheel_reaches_narrow_side_panes_without_hitting_controls() {
+    let region = IntRect::new(-1200, 10, 1200, 800);
+    let right_pane = IntRect::new(-200, 110, 180, 600);
+    let bar = IntRect::new(-180, 350, 170, 100);
+    let points = wheel::targets(region, None, None, &[bar]);
+    assert!(points.iter().any(|&point| right_pane.contains(point)));
+    assert!(
+        points
+            .iter()
+            .all(|&point| region.contains(point) && !bar.contains(point))
+    );
+}
+
+#[test]
 fn successful_wheel_tunes_against_inner_height() {
     let point = IntPoint::new(10, 20);
     let start = Instant::now();
@@ -451,7 +465,12 @@ fn interactive_scroll_session() {
     };
     bs_platform::enable_per_monitor_dpi_awareness();
     let region = IntRect::new(320, 260, 640, 320);
-    let result = run(IntRect::new(100, 100, 1280, 750), region).unwrap();
+    let result = run(
+        IntRect::new(100, 100, 1280, 750),
+        region,
+        &std::env::temp_dir(),
+    )
+    .unwrap();
     match (action.as_str(), result) {
         ("complete", Outcome::Complete(s)) => assert_eq!((s.width(), s.total_height()), (640, 800)),
         ("cancel", Outcome::Cancelled) => {}
@@ -722,7 +741,9 @@ fn chat_scroll_desktop_review() {
         .collect();
     let desktop = PlatformBundle.virtual_desktop_bounds().unwrap();
     let region = IntRect::new(rect[0], rect[1], rect[2], rect[3]);
-    let Outcome::Complete(session) = run_session(desktop, region, true).unwrap() else {
+    let Outcome::Complete(session) =
+        run_session(desktop, region, &std::env::temp_dir(), true).unwrap()
+    else {
         panic!("capture did not finish")
     };
     let f = materialize(&session);

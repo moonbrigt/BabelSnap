@@ -278,6 +278,46 @@ async fn all_selection_modes_reach_acquisition_with_mode_specific_feedback() {
     }
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn hold_drag_reports_empty_text_without_notifying_for_passive_selection() {
+    let f = Fixture::new(false);
+    for mode in [
+        SelectionTriggerMode::HoldModifierDrag,
+        SelectionTriggerMode::AutoOnSelect,
+    ] {
+        let (tx, _) = mpsc::unbounded_channel();
+        let mut c = Coordinator::new(tx, false);
+        Change::Mode(mode).save(&f.service).unwrap();
+        c.sync(&f.service).unwrap();
+        let mut req = request(None);
+        req.sample.input = SelectionInput::Up { held: true };
+        c.queue.request = Some(req);
+        let events = RefCell::new(Vec::new());
+        c.update(
+            Update::Finished(
+                c.queue.generation,
+                Err(AppError::Message("selection-empty")),
+            ),
+            &f.service,
+            &|event| events.borrow_mut().push(event),
+        )
+        .unwrap();
+        let events = events.into_inner();
+        if mode == SelectionTriggerMode::HoldModifierDrag {
+            assert!(matches!(
+                events.as_slice(),
+                [Display::DragMiss(_, "selection-empty")]
+            ));
+        } else {
+            assert!(matches!(
+                events.as_slice(),
+                [Display::Failed(_, "selection-empty", false)]
+            ));
+        }
+    }
+}
+
 #[tokio::test]
 async fn popup_model_choice_confirms_only_selection_and_retranslates_the_same_session() {
     let f = Fixture::new(true);
@@ -365,11 +405,9 @@ async fn popup_model_choice_confirms_only_selection_and_retranslates_the_same_se
         Some("openai-compatible")
     );
     assert!(reopened.settings.pool_for_translation(MODULE).is_ok());
-    reply(
-        &mut accept_request(&server, "private text").await,
-        "translated",
-    )
-    .await;
+    let (mut socket, body) = crate::tests::mock::accept_request_body(&server).await;
+    assert!(body.contains("private text") && body.contains("to de."));
+    reply(&mut socket, "translated").await;
     let events = finish(&mut c, &mut rx, s).await;
     assert!(matches!(
         events.as_slice(),

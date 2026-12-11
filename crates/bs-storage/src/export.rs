@@ -61,6 +61,22 @@ impl ResultExportService {
         )
     }
 
+    /// Publish only a completely encoded PNG, even when replacing an existing file.
+    pub fn save_png_as(
+        path: &Path,
+        write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> Result<(), StorageError> {
+        let directory = path
+            .parent()
+            .filter(|_| path.is_absolute())
+            .ok_or(StorageError::InvalidExportPath)?;
+        let mut staged = NamedTempFile::new_in(directory)?;
+        write(staged.as_file_mut())?;
+        staged.as_file().sync_all()?;
+        staged.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    }
+
     pub fn save_binary(
         results_dir: &Path,
         stem: &str,

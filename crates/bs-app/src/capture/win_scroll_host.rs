@@ -81,14 +81,16 @@ fn masks(desktop: IntRect, r: IntRect, edge: i32) -> Result<Vec<Panel>> {
 
 const SPACE_HOTKEY: i32 = 1;
 const ESCAPE_HOTKEY: i32 = 2;
+const SAVE_HOTKEY: i32 = 3;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(40);
 const WHEEL_INTERVAL: Duration = Duration::from_millis(270);
 
 pub enum Outcome {
     Cancelled,
     Complete(ScrollSession),
-    Save(ScrollSession),
-    Edited(Action, CapturedFrame),
+    Save(ScrollSession, std::path::PathBuf),
+    Saved,
+    Edited(CapturedFrame),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,7 +150,7 @@ impl Mode {
 
     fn hint(self) -> &'static str {
         match self {
-            Self::Manual => "滚动鼠标截取长图，或点击「自动滚动」",
+            Self::Manual => "鼠标移到可滚动区域，滚动或按空格自动截取",
             Self::Automatic { gap: false } => "正在自动滚动 · 按空格暂停",
             Self::Automatic { gap: true } | Self::NoOverlap => {
                 "滚动过快未衔接，请往回轻滚一点即可继续"
@@ -169,24 +171,41 @@ enum Sample {
     Unchanged,
 }
 
-struct Hotkeys(HWND);
+struct Hotkeys {
+    hwnd: HWND,
+    save_registered: bool,
+}
 impl Hotkeys {
     fn register(hwnd: HWND) -> Result<Self> {
         if unsafe { RegisterHotKey(hwnd, ESCAPE_HOTKEY, MOD_NOREPEAT, u32::from(VK_ESCAPE)) } == 0 {
             return Err("Esc 键已被占用，无法开始长截图".into());
         }
-        let keys = Self(hwnd);
+        let mut keys = Self {
+            hwnd,
+            save_registered: false,
+        };
         if unsafe { RegisterHotKey(hwnd, SPACE_HOTKEY, MOD_NOREPEAT, u32::from(VK_SPACE)) } == 0 {
             return Err("空格键已被占用，无法开始长截图".into());
         }
+        keys.save_registered = unsafe {
+            RegisterHotKey(
+                hwnd,
+                SAVE_HOTKEY,
+                MOD_CONTROL | MOD_NOREPEAT,
+                u32::from(VK_S),
+            )
+        } != 0;
         Ok(keys)
     }
 }
 impl Drop for Hotkeys {
     fn drop(&mut self) {
         unsafe {
-            UnregisterHotKey(self.0, ESCAPE_HOTKEY);
-            UnregisterHotKey(self.0, SPACE_HOTKEY);
+            UnregisterHotKey(self.hwnd, ESCAPE_HOTKEY);
+            UnregisterHotKey(self.hwnd, SPACE_HOTKEY);
+            if self.save_registered {
+                UnregisterHotKey(self.hwnd, SAVE_HOTKEY);
+            }
         }
     }
 }
@@ -580,11 +599,16 @@ fn bar_click(
     None
 }
 
-pub fn run(desktop: IntRect, region: IntRect) -> Result<Outcome> {
-    run_session(desktop, region, false)
+pub fn run(desktop: IntRect, region: IntRect, directory: &std::path::Path) -> Result<Outcome> {
+    run_session(desktop, region, directory, false)
 }
 
-fn run_session(desktop: IntRect, region: IntRect, debug: bool) -> Result<Outcome> {
+fn run_session(
+    desktop: IntRect,
+    region: IntRect,
+    directory: &std::path::Path,
+    debug: bool,
+) -> Result<Outcome> {
     let screen = work_area(region, desktop);
     let scale = monitor_scale(POINT {
         x: region.x + region.width / 2,
@@ -632,6 +656,8 @@ fn run_session(desktop: IntRect, region: IntRect, debug: bool) -> Result<Outcome
             }
             let button = if hotkey && msg.wParam == SPACE_HOTKEY as usize {
                 Some(ScrollButton::Toggle)
+            } else if hotkey && msg.wParam == SAVE_HOTKEY as usize {
+                Some(ScrollButton::Save)
             } else if is_bar {
                 bar_click(&mut pressed, &msg, &layers.layout)
             } else {
@@ -702,27 +728,34 @@ fn run_session(desktop: IntRect, region: IntRect, debug: bool) -> Result<Outcome
             && (mode == Mode::Limit || sampled_at >= requested_at)
             && let Some(button) = action.take()
         {
-            if button == ScrollButton::Edit {
-                sampling.stop();
-                layers.hide();
-                drop(keys.take());
-                let session = stitched.as_ref().expect("stitched frame available");
-                if let Some((action, edited)) =
-                    win_overlay::edit_scroll(materialize(session), screen)?
-                {
-                    return Ok(Outcome::Edited(action, edited.materialize()?));
+            if button == ScrollButton::Done {
+                return Ok(Outcome::Complete(
+                    stitched.take().expect("stitched frame available"),
+                ));
+            }
+            sampling.stop();
+            layers.hide();
+            drop(keys.take());
+            let session = stitched.as_ref().expect("stitched frame available");
+            if button == ScrollButton::Save {
+                if let Some(path) = choose_png_path(layers.bar.window.0, directory)? {
+                    return Ok(Outcome::Save(
+                        stitched.take().expect("stitched frame available"),
+                        path,
+                    ));
                 }
-                keys = Some(Hotkeys::register(layers.bar.window.0)?);
-                layers.show_masks()?;
-                sampling = Sampling::new(region, layers.bar.window.0)?;
-            } else {
-                let session = stitched.take().expect("stitched frame available");
-                return Ok(if button == ScrollButton::Save {
-                    Outcome::Save(session)
+            } else if let Some((action, edited)) =
+                win_overlay::edit_scroll(materialize(session), screen, directory)?
+            {
+                return Ok(if action == Action::Save {
+                    Outcome::Saved
                 } else {
-                    Outcome::Complete(session)
+                    Outcome::Edited(edited.materialize()?)
                 });
             }
+            keys = Some(Hotkeys::register(layers.bar.window.0)?);
+            layers.show_masks()?;
+            sampling = Sampling::new(region, layers.bar.window.0)?;
         }
 
         if mode == Mode::Limit {
