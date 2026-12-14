@@ -1128,7 +1128,7 @@ pub enum Export {
 }
 
 pub fn run(
-    snapshot: bs_platform::DesktopSnapshot,
+    (snapshot, surface): (bs_platform::DesktopSnapshot, bs_platform::CaptureSurface),
     launch: super::Launch,
     mode: Mode,
     english: bool,
@@ -1154,6 +1154,7 @@ pub fn run(
     session(
         editor,
         window,
+        Canvas::with_surface(desktop, surface)?,
         (mode == Mode::Normal).then_some(service),
         export,
     )
@@ -1161,13 +1162,13 @@ pub fn run(
 fn session(
     mut s: Editor,
     window: NativeWindow,
+    canvas: Canvas,
     service: Option<tokio::sync::mpsc::UnboundedSender<crate::commands::Command>>,
     export: impl FnMut(Action, &mut SelectionImage, Option<ReadyText>) -> Result<Export>,
 ) -> Result<Option<(Action, SelectionImage)>> {
     let hwnd = window.0;
     let restore_focus = s.mode != Mode::Normal;
     let previous = unsafe { GetForegroundWindow() };
-    let canvas = Canvas::new(s.screen)?;
     if !s.current() {
         return Ok(None);
     }
@@ -1318,6 +1319,8 @@ fn message_loop(
                 continue;
             }
             WM_PAINT if is_main => {
+                #[cfg(test)]
+                let paint_start = std::time::Instant::now();
                 let exposed = if let Some(stats) = &mut frame_stats {
                     stats.measure(|| canvas.paint(hwnd, &s))?
                 } else {
@@ -1341,6 +1344,8 @@ fn message_loop(
                 if let Some(trace) = pointer_paint.take() {
                     trace.step(Stage::OverlayPointerPaint);
                 }
+                #[cfg(test)]
+                frame_tests::after_paint(hwnd, &s, paint_start);
                 continue;
             }
             WM_CLOSE | REQUEST_CLOSE if is_main => return Ok(None),
@@ -1765,6 +1770,7 @@ fn edit_image(
     let result = session(
         editor,
         NativeWindow::editor(area)?,
+        Canvas::new(area)?,
         None,
         |action, image, _| {
             let mut projected = project(image);

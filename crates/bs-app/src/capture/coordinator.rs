@@ -15,7 +15,9 @@ use crate::{
     commands::Command,
     ui_bridge::{Bridge, toast},
 };
-use bs_platform::{CapturedFrame, PlatformBundle, ScreenCapturer};
+use bs_platform::CapturedFrame;
+#[cfg(not(windows))]
+use bs_platform::{PlatformBundle, ScreenCapturer};
 use slint::ComponentHandle;
 #[cfg(windows)]
 use slint::winit_030::{
@@ -65,9 +67,7 @@ fn capture(
     {
         return Ok(Output::Cancelled);
     }
-    let desktop = PlatformBundle
-        .capture_virtual_desktop_rgba()
-        .map_err(|e| e.to_string())?;
+    let desktop = bs_platform::CaptureSurface::desktop().map_err(|e| e.to_string())?;
     if let Some(input) = &launch.early
         && !input.source_active()?
     {
@@ -76,7 +76,7 @@ fn capture(
     launch
         .trace
         .step(bs_platform::diagnostics::Stage::DesktopGrab);
-    let bounds = desktop.bounds;
+    let bounds = desktop.0.bounds;
     let mut notice = String::new();
     let mut recognized = None;
     let mut silent_clipboard = None;
@@ -205,6 +205,9 @@ async fn present(
         )
         .map(|pin| pin.global::<crate::I18n>().set_english(english)),
         Output::SilentOcr(frame, region, clipboard) => {
+            // Recognition can outlive the overlay and overlap a later capture.
+            #[cfg(windows)]
+            let _recognition = RecognitionGuard::start();
             super::silent_ocr::present(ui, sender, frame, region, clipboard).await;
             Ok(())
         }
@@ -395,6 +398,71 @@ impl Launch {
 
 thread_local! {
     static HOTKEY: Cell<Option<Launch>> = const { Cell::new(None) };
+    #[cfg(windows)]
+    static IDLE: slint::Timer = slint::Timer::default();
+    #[cfg(windows)]
+    static RECOGNIZING: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(windows)]
+struct RecognitionGuard;
+
+#[cfg(windows)]
+impl RecognitionGuard {
+    fn start() -> Self {
+        RECOGNIZING.set(RECOGNIZING.get() + 1);
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RecognitionGuard {
+    fn drop(&mut self) {
+        RECOGNIZING.set(RECOGNIZING.get() - 1);
+        if RECOGNIZING.get() == 0 {
+            schedule_tray_trim();
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn schedule_tray_trim() {
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM},
+        System::Threading::GetCurrentThreadId,
+        UI::WindowsAndMessaging::{
+            EnumThreadWindows, GWL_EXSTYLE, GetWindowLongW, IsWindowVisible, WS_EX_NOACTIVATE,
+            WS_EX_TRANSPARENT,
+        },
+    };
+    unsafe extern "system" fn idle_window(hwnd: HWND, _: LPARAM) -> i32 {
+        // Winit's transparent, non-activating event target stays WS_VISIBLE
+        // even when all application windows have been hidden.
+        const PASSIVE: u32 = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+        unsafe {
+            i32::from(
+                IsWindowVisible(hwnd) == 0
+                    || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & PASSIVE == PASSIVE,
+            )
+        }
+    }
+
+    // The worker has dropped the snapshot and DIB. GDI can still have the
+    // desktop mapped. Debounce bursts and leave visible pins/editors alone.
+    IDLE.with(|timer| {
+        timer.start(
+            slint::TimerMode::SingleShot,
+            std::time::Duration::from_millis(2500),
+            || {
+                if RECOGNIZING.get() == 0
+                    && !ACTIVE.load(Ordering::Acquire)
+                    && unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(idle_window), 0) } != 0
+                {
+                    bs_platform::trim_working_set();
+                }
+            },
+        );
+    });
 }
 
 /// Slint callbacks are synchronous. Scope the hotkey timestamp to this one invocation.
@@ -425,6 +493,9 @@ impl SessionLease {
 impl Drop for SessionLease {
     fn drop(&mut self) {
         ACTIVE.store(false, Ordering::Release);
+        // A pin can close while its editor still holds this lease.
+        #[cfg(windows)]
+        schedule_tray_trim();
     }
 }
 pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
@@ -526,6 +597,8 @@ pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
 
         let weak = ui.as_weak();
         let sender = b.sender.clone();
+        #[cfg(windows)]
+        IDLE.with(slint::Timer::stop);
         let _ = slint::spawn_local(async move {
             let output = lease
                 .run_overlay(async {
@@ -597,8 +670,35 @@ async fn silent_ocr_background_work_does_not_hold_the_overlay_lease() {
         SessionLease::acquire().is_none(),
         "the next overlay still owns the lease"
     );
+    #[cfg(windows)]
+    IDLE.with(slint::Timer::stop);
     drop(next_overlay);
+    #[cfg(windows)]
+    assert!(IDLE.with(slint::Timer::running));
     assert!(SessionLease::acquire().is_some());
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn cancelling_the_last_silent_ocr_rearms_tray_trim() {
+    use std::task::{Context, Waker};
+
+    let first = RecognitionGuard::start();
+    let mut pending = Box::pin(async {
+        let _recognition = RecognitionGuard::start();
+        std::future::pending::<()>().await;
+    });
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(pending.as_mut().poll(&mut context).is_pending());
+    assert_eq!(RECOGNIZING.get(), 2);
+    // Simulate the overlay's single-shot timer expiring while OCR is busy.
+    IDLE.with(slint::Timer::stop);
+    drop(first);
+    assert_eq!(RECOGNIZING.get(), 1);
+    assert!(!IDLE.with(slint::Timer::running));
+    drop(pending);
+    assert_eq!(RECOGNIZING.get(), 0);
+    assert!(IDLE.with(slint::Timer::running));
 }
 
 #[cfg(all(windows, test))]

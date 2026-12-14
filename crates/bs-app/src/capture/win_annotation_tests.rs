@@ -480,7 +480,8 @@ fn annotation_desktop_review() {
         }
         result
     });
-    let result = session(e, window, None, |_, _, _| Ok(Export::Done));
+    let canvas = Canvas::new(e.screen).unwrap();
+    let result = session(e, window, canvas, None, |_, _, _| Ok(Export::Done));
     if let Err(failure) = driver.join().unwrap() {
         std::panic::resume_unwind(failure);
     }
