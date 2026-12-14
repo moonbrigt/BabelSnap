@@ -171,6 +171,8 @@ fn bind_translation(
         if let Some(ui) = weak.upgrade() {
             ui.invoke_cancel();
         }
+        #[cfg(windows)]
+        super::coordinator::schedule_tray_trim();
         slint::CloseRequestResponse::HideWindow
     });
     let weak = ui.as_weak();
@@ -492,6 +494,8 @@ fn bind_events(ui: &OcrResultWindow, #[cfg(windows)] frame: std::sync::Arc<Captu
                         ui.invoke_cancel();
                     } else {
                         let _ = ui.hide();
+                        #[cfg(windows)]
+                        super::coordinator::schedule_tray_trim();
                     }
                 }
                 return EventResult::PreventDefault;

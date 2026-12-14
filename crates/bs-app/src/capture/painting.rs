@@ -1,11 +1,8 @@
-use super::{
-    native::*,
-    win_overlay::Editor,
-    win_text::{Surface, edit_viewport},
-};
+use super::{native::*, win_overlay::Editor, win_text::edit_viewport};
 use bs_capture::CaptureRenderer;
 use bs_capture::overlay_ui::{Backdrop, Layout, OverlayPainter, Pixmap, Scene};
 use bs_core::{AnnotationItem, IntPoint, IntRect};
+use bs_platform::CaptureSurface;
 use std::collections::BTreeMap;
 use windows_sys::Win32::{
     Foundation::HWND, Graphics::Gdi::*, UI::WindowsAndMessaging::IsWindowVisible,
@@ -45,7 +42,7 @@ pub struct Canvas {
     offset: Option<(i32, i32)>,
     preview_pixels: Vec<u8>,
     frame: Pixmap,
-    surface: Surface,
+    surface: CaptureSurface,
     previous: Option<Painted>,
     pub(super) toolbar: Option<(IntRect, Layout)>,
     lens: Option<LensPatch>,
@@ -56,13 +53,21 @@ pub struct Canvas {
 }
 impl Canvas {
     pub fn new(area: IntRect) -> Result<Self> {
+        let surface = CaptureSurface::blank(area.width, area.height).map_err(|e| e.to_string())?;
+        Self::with_surface(area, surface)
+    }
+
+    pub(super) fn with_surface(area: IntRect, surface: CaptureSurface) -> Result<Self> {
+        if surface.size() != (area.width, area.height) {
+            return Err("截图画布尺寸无效".into());
+        }
         let frame = Pixmap::new(area.width as _, area.height as _).ok_or("截图画布不可用")?;
         Ok(Self {
             frame,
             painter: Default::default(),
             offset: None,
             preview_pixels: Vec::new(),
-            surface: Surface::new(area.width, area.height)?,
+            surface,
             previous: None,
             toolbar: None,
             lens: None,
@@ -152,7 +157,7 @@ impl Canvas {
     }
 
     fn present(&mut self, dc: HDC, area: IntRect) -> bool {
-        let displayed = self.blit(dc, self.surface.dc, area);
+        let displayed = self.blit(dc, self.surface.dc(), area);
         if unsafe { GdiFlush() } != 0 {
             return displayed;
         }
@@ -300,7 +305,7 @@ impl Canvas {
                 return;
             }
             for i in 0..self.damage.len() {
-                assert!(self.blit(dc, self.surface.dc, self.damage[i]));
+                assert!(self.blit(dc, self.surface.dc(), self.damage[i]));
             }
         } else {
             // The original Win32 presentation path for the full repaint reference.

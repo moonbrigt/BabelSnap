@@ -38,6 +38,25 @@ Remove-Item Env:BABELSNAP_DIAG_LOG
 
 显示回调、渲染完成、系统合成以及屏幕实际呈现是不同的测量点。需要验证交互时，记录消息投递、窗口可见、可响应和 `DwmFlush` 返回。测得的上界仍含探针调度。不能以 UI 属性赋值时间代替物理显示时间。
 
+## Windows 截图会话
+
+在空闲、已解锁的交互桌面上用同一份 Release 测试程序对比。基准只在内存中抓取当前桌面，每种启动方式预热 2 次、记录 20 次。环境变量只影响这项测试。
+
+```powershell
+$env:BABELSNAP_BENCH_SEPARATE_DIB = '1'
+cargo test --release --locked -p bs-app --bin bs-app capture_session_benchmark -- --ignored --nocapture --test-threads=1
+Remove-Item Env:BABELSNAP_BENCH_SEPARATE_DIB
+cargo test --release --locked -p bs-app --bin bs-app capture_session_benchmark -- --ignored --nocapture --test-threads=1
+```
+
+第一轮分别分配抓屏和显示 DIB，第二轮复用同一张。两轮都保留独立的 RGBA 原图，首帧完整覆盖 DIB。计时从启动截图线程到 `DwmFlush` 返回，`first_gdi`、`immediate_gdi` 截止于 GDI 提交。立即拖放通过启动队列回放，后续拖动从向测试窗口投递消息开始，逐帧核对选区和拖动状态。窗口不抢焦点，真实热键派发、钩子交接和屏幕扫描另测。
+
+另用新隔离目录运行 `bs-app.exe --isolated --data-root <目录> --smoke-tray-exit-ms 18000`。自动化探针只向该进程投递热键消息和覆盖层的按下、移动、松开、Esc。记录启动后 2 秒、每次窗口销毁后 60 毫秒和第 20 次结束后再等 4 秒的 `WorkingSet64`、`PrivateMemorySize64`（分别除以 1 MiB）及 `GetGuiResources` 的 GDI、USER 计数。首次注册窗口类和光标会改变基数，从首次关闭后逐轮比较。用 `repeated_overlay_cleanup` 单独检查位图、DC 和动作源引用的释放。
+
+覆盖层退出时释放画布和 DIB。连续截图会重置 2.5 秒的空闲计时器，回到托盘且没有活动截图、静默识别或可见应用窗口时才整理工作集。区分即时释放与延迟回收，单看工作集无法判断堆分配是否泄漏。
+
+2026-12-14 在 Windows x64 GNU Release、单屏 1920×1080 上正反序各测一组。连续 20 次拖选取消后，原版空闲工作集为 17.582、18.371 MiB，复用 DIB 并延迟回收后为 1.828、1.785 MiB，后者的 Private Bytes 为 10.625、10.613 MiB。测试窗口首帧 P95 分别从 53.099、48.143 ms 降到 48.374、48.003 ms。立即拖放 P95 分别从 56.882、46.683 ms 变为 50.540、57.021 ms，未观察到稳定改善。
+
 ## 回归测试
 
 ```powershell

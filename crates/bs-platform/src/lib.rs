@@ -40,11 +40,11 @@ pub use linux::{PlatformBundle, current_process_rss_bytes, cursor_position, proc
 pub use macos::{PlatformBundle, current_process_rss_bytes, cursor_position, process_rss_bytes};
 #[cfg(target_os = "windows")]
 pub use win::{
-    CaptureHideGuard, ChildJob, PlatformBundle, ScrollTarget, ScrollWheelError, WheelTakeover,
-    WindowsNativeOcr, capture_window_candidates, clamp_window_position, clipboard_sequence,
-    current_process_rss_bytes, cursor_position, enable_per_monitor_dpi_awareness,
-    exclude_window_from_capture, hide_window_for_capture, process_rss_bytes, trim_working_set,
-    write_clipboard_if_unchanged,
+    CaptureHideGuard, CaptureSurface, ChildJob, PlatformBundle, ScrollTarget, ScrollWheelError,
+    WheelTakeover, WindowsNativeOcr, capture_window_candidates, clamp_window_position,
+    clipboard_sequence, current_process_rss_bytes, cursor_position,
+    enable_per_monitor_dpi_awareness, exclude_window_from_capture, hide_window_for_capture,
+    process_rss_bytes, trim_working_set, write_clipboard_if_unchanged,
 };
 
 #[cfg(not(target_os = "windows"))]

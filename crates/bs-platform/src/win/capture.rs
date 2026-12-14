@@ -1,4 +1,4 @@
-use crate::{CapturedFrame, PlatformBundle, PlatformError, ScreenCapturer};
+use crate::{CapturedFrame, DesktopSnapshot, PlatformBundle, PlatformError, ScreenCapturer};
 use bs_core::IntRect;
 use std::{mem::size_of, ptr::null_mut};
 use windows_sys::Win32::{
@@ -122,17 +122,53 @@ fn last_gdi_error(api: &str) -> PlatformError {
 }
 
 // Fields drop in declaration order: deselect before deleting the bitmap or DC.
-struct CaptureSurface {
+/// Thread-bound top-down BGRA DIB. The overlay can reuse the grab destination
+/// once the immutable RGBA snapshot has been copied out.
+pub struct CaptureSurface {
     _selected: Selected,
     _bitmap: Bitmap,
     destination: MemoryDc,
-    bits: *const [u8; 4],
+    bits: *mut [u8; 4],
     len: usize,
     width: i32,
     height: i32,
 }
 
 impl CaptureSurface {
+    pub fn desktop() -> Result<(DesktopSnapshot, Self), PlatformError> {
+        let bounds = PlatformBundle.virtual_desktop_bounds()?;
+        let source = ScreenDc::acquire(bounds)?;
+        let mut surface = Self::new(source.0, bounds.width, bounds.height)?;
+        let frame = surface.read(source.0, bounds.x, bounds.y, SRCCOPY | CAPTUREBLT)?;
+        Ok((
+            DesktopSnapshot {
+                bounds,
+                width: frame.width,
+                height: frame.height,
+                rgba: frame.rgba,
+            },
+            surface,
+        ))
+    }
+
+    pub fn blank(width: i32, height: i32) -> Result<Self, PlatformError> {
+        Self::new(null_mut(), width, height)
+    }
+
+    pub fn size(&self) -> (i32, i32) {
+        (self.width, self.height)
+    }
+
+    pub fn dc(&self) -> HDC {
+        self.destination.0
+    }
+
+    pub fn pixels(&mut self) -> &mut [u8] {
+        // SAFETY: the selected bitmap owns len initialized pixels. All GDI
+        // transfers must be flushed before switching back to CPU access.
+        unsafe { std::slice::from_raw_parts_mut(self.bits.cast(), self.len * 4) }
+    }
+
     fn new(source: HDC, width: i32, height: i32) -> Result<Self, PlatformError> {
         let invalid = || PlatformError::Unavailable("截图区域无效");
         if width <= 0 || height <= 0 {
@@ -162,7 +198,7 @@ impl CaptureSurface {
             }
             let mut bits = null_mut();
             let bitmap = Bitmap(CreateDIBSection(
-                source,
+                dst.0,
                 &info,
                 DIB_RGB_COLORS,
                 &mut bits,
@@ -280,6 +316,10 @@ mod tests {
             let mut surface = CaptureSurface::new(src_dc.0, 12, 10).unwrap();
             let frame = surface.read(src_dc.0, 4, 3, SRCCOPY).unwrap();
             let second = surface.read(src_dc.0, 1, 2, SRCCOPY).unwrap();
+            // The destination becomes writable overlay storage after the grab.
+            // Neither the original nor the most recent snapshot may alias it.
+            surface.pixels().fill(0);
+            drop(surface);
             assert_eq!(&second.rgba[..4], &[0xAB, 18, 7, 255]);
             assert_eq!((frame.width, frame.height), (12, 10));
             assert_eq!(frame.rgba.len(), 12 * 10 * 4);

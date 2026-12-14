@@ -4,6 +4,256 @@ use bs_platform::{DesktopSnapshot, PlatformBundle, ScreenCapturer};
 use std::{fs, path::PathBuf, time::Instant};
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 
+// Run on a fresh overlay thread per desktop grab, just like the coordinator.
+// Only the benchmark requests compositor waits. No screenshots leave memory.
+struct FrameProbe {
+    start: Instant,
+    next: usize,
+    samples: Vec<(&'static str, f64)>,
+}
+
+thread_local! {
+    static PROBE: std::cell::RefCell<Option<FrameProbe>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn after_paint(hwnd: HWND, s: &Editor, paint: Instant) {
+    PROBE.with_borrow_mut(|probe| {
+        let Some(probe) = probe else { return };
+        let submitted = Instant::now();
+        let w = s.screen.width;
+        let h = s.screen.height;
+        let a = IntPoint::new(w / 6, h / 6);
+        let b = IntPoint::new(w / 2, h / 2);
+        let c = IntPoint::new(w / 2 + 15, h / 2 + 12);
+        let edge = IntPoint::new(w - 1, h - 1);
+        let rev = IntPoint::new(w / 10, h / 10);
+        let steps = [
+            ("first", IntRect::default(), false),
+            ("press", IntRect::from_points(a, b), true),
+            ("continuous", IntRect::from_points(a, c), true),
+            ("edge", IntRect::from_points(a, edge), true),
+            ("reversal", IntRect::from_points(a, rev), false),
+            ("reselect", IntRect::from_points(b, c), false),
+            ("immediate", IntRect::from_points(a, b), false),
+        ];
+        let (name, rect, held) = steps[probe.next];
+        assert_eq!((s.image.rect, s.dragging()), (rect, held), "{name}");
+        assert_eq!(unsafe { DwmFlush() }, 0);
+        let visible = probe.start.elapsed();
+        probe.samples.push((name, visible.as_secs_f64() * 1000.));
+        if matches!(name, "first" | "immediate") {
+            let ms = |t: Instant| (t - probe.start).as_secs_f64() * 1000.;
+            let (gdi, render) = if name == "first" {
+                ("first_gdi", "first_paint")
+            } else {
+                ("immediate_gdi", "immediate_paint")
+            };
+            probe.samples.push((gdi, ms(submitted)));
+            probe.samples.push((render, ms(submitted) - ms(paint)));
+        }
+        let post = |msg, p: IntPoint| {
+            let xy = ((p.y as isize) << 16) | p.x as isize;
+            assert_ne!(unsafe { PostMessageW(hwnd, msg, 0, xy) }, 0);
+        };
+        probe.start = Instant::now();
+        match probe.next {
+            0 => {
+                post(WM_LBUTTONDOWN, a);
+                post(WM_MOUSEMOVE, b);
+            }
+            1 => post(WM_MOUSEMOVE, c),
+            2 => post(WM_MOUSEMOVE, edge),
+            3 => post(WM_LBUTTONUP, rev),
+            4 => {
+                post(WM_RBUTTONDOWN, rev);
+                post(WM_RBUTTONUP, rev);
+                post(WM_LBUTTONDOWN, b);
+                post(WM_LBUTTONUP, c);
+            }
+            _ => post(WM_CLOSE, a),
+        }
+        // SetCapture can synthesize a move at the physical cursor. Keep the
+        // scripted batch and its paint contiguous in the posted-message queue.
+        if probe.next < 5 {
+            post(WM_PAINT, IntPoint::default());
+        }
+        probe.next += 1;
+    });
+}
+
+#[test]
+#[ignore = "interactive Release desktop benchmark, no image files"]
+fn capture_session_benchmark() {
+    use super::super::win_input::{EarlyInput, Pointer};
+    bs_platform::enable_per_monitor_dpi_awareness();
+    let baseline = std::env::var_os("BABELSNAP_BENCH_SEPARATE_DIB").is_some();
+    let mut all = std::collections::BTreeMap::<_, Vec<f64>>::new();
+    for round in 0..22 {
+        for immediate in [false, true] {
+            assert_eq!(unsafe { DwmFlush() }, 0);
+            let start = Instant::now();
+            let samples = std::thread::spawn(move || {
+                bs_capture::overlay_ui::OverlayPainter::prepare_fonts();
+                let (snap, surface) = if baseline {
+                    (PlatformBundle.capture_virtual_desktop_rgba().unwrap(), None)
+                } else {
+                    let (snap, surface) = bs_platform::CaptureSurface::desktop().unwrap();
+                    (snap, Some(surface))
+                };
+                let d = snap.bounds;
+                let grab = start.elapsed();
+                let mut e = Editor::new(Source::Desktop(snap), d, String::new());
+                e.candidates = bs_platform::capture_window_candidates(d);
+                let candidates = start.elapsed() - grab;
+                let window = NativeWindow::popup(d, WS_EX_NOACTIVATE).unwrap();
+                let canvas = match surface {
+                    Some(dib) => Canvas::with_surface(e.screen, dib),
+                    None => Canvas::new(e.screen),
+                }
+                .unwrap();
+                e.first_frame = Some(Trace::default());
+                if immediate {
+                    let event = |message, k| Pointer {
+                        message,
+                        point: IntPoint::new(d.x + d.width / k, d.y + d.height / k),
+                    };
+                    e.early = Some(EarlyInput::replay(vec![
+                        event(WM_LBUTTONDOWN, 6),
+                        event(WM_LBUTTONUP, 2),
+                    ]));
+                }
+                PROBE.replace(Some(FrameProbe {
+                    start,
+                    next: if immediate { 6 } else { 0 },
+                    samples: vec![
+                        ("grab", grab.as_secs_f64() * 1000.),
+                        ("candidates", candidates.as_secs_f64() * 1000.),
+                        (
+                            "setup",
+                            (start.elapsed() - grab - candidates).as_secs_f64() * 1000.,
+                        ),
+                    ],
+                }));
+                window.show(false);
+                unsafe { InvalidateRect(window.0, null(), 0) };
+                let output = message_loop(e, &window, canvas, None, |_, _, _| panic!()).unwrap();
+                assert!(output.is_none());
+                let probe = PROBE.take().unwrap();
+                assert_eq!(probe.next, if immediate { 7 } else { 6 });
+                probe.samples
+            })
+            .join()
+            .unwrap();
+            if round >= 2 {
+                for (name, value) in samples {
+                    all.entry(name).or_default().push(value);
+                }
+            }
+        }
+    }
+    for (name, mut samples) in all {
+        samples.sort_by(f64::total_cmp);
+        let n = samples.len();
+        eprintln!(
+            "{name} n={n} median={:.3} p95={:.3} ms",
+            samples[n.div_ceil(2) - 1],
+            samples[(95 * n).div_ceil(100) - 1]
+        );
+    }
+}
+
+#[test]
+fn repeated_overlay_cleanup() {
+    use windows_sys::Win32::System::Threading::{
+        GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+    };
+
+    // Counts are process-wide. Isolate this assertion from concurrently running UI tests.
+    const CHILD: &str = "BS_OVERLAY_CLEANUP_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = concat!(module_path!(), "::repeated_overlay_cleanup");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    let counts = || unsafe {
+        let process = GetCurrentProcess();
+        (
+            GetGuiResources(process, GR_GDIOBJECTS),
+            GetGuiResources(process, GR_USEROBJECTS),
+        )
+    };
+    let exits = [
+        None,
+        Some(Action::Pin),
+        Some(Action::Copy),
+        Some(Action::Save),
+    ];
+    let cycle = |exit| {
+        let area = IntRect::new(0, 0, 960, 540);
+        let window = NativeWindow::popup(area, WS_EX_NOACTIVATE).unwrap();
+        let mut editor = fixture(area);
+        let mut dib = bs_platform::CaptureSurface::blank(area.width, area.height).unwrap();
+        dib.pixels().fill(0x7b);
+        let dc = dib.dc();
+        let bitmap = unsafe { GetCurrentObject(dc, OBJ_BITMAP as _) };
+        assert!(!bitmap.is_null());
+        // GetObjectType can still report the encoded type of a deleted handle.
+        let bitmap_size = || unsafe {
+            let mut info = BITMAP::default();
+            GetObjectW(bitmap, size_of::<BITMAP>() as _, (&raw mut info).cast())
+        };
+        assert_eq!(bitmap_size(), size_of::<BITMAP>() as i32);
+        let mut canvas = Canvas::with_surface(area, dib).unwrap();
+        let target = Surface::new(area.width, area.height).unwrap();
+        canvas.paint_test_frame(target.dc, &editor, true);
+        editor.image.rect = IntRect::new(100, 80, 500, 250);
+        let frame = editor.action_frame().unwrap();
+        let weak = Arc::downgrade(&frame);
+        editor.cache_translation(Arc::unwrap_or_clone(frame));
+        canvas.paint_test_frame(target.dc, &editor, true);
+        if let Some(action) = exit {
+            let r = editor
+                .toolbar()
+                .cells
+                .into_iter()
+                .find(|cell| cell.button == Button::Action(action) && cell.enabled)
+                .unwrap()
+                .area;
+            let xy = ((r.y + r.height / 2) << 16) | (r.x + r.width / 2);
+            for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                assert_ne!(unsafe { PostMessageW(window.0, msg, 0, xy as isize) }, 0);
+            }
+        }
+        assert_ne!(unsafe { PostMessageW(window.0, WM_CLOSE, 0, 0) }, 0);
+        let output = message_loop(editor, &window, canvas, None, |_, image, _| {
+            assert_eq!(image.materialize()?.rgba.len(), 500 * 250 * 4);
+            Ok(Export::Done)
+        })
+        .unwrap();
+        assert_eq!(output.map(|(action, _)| action), exit);
+        assert_eq!(bitmap_size(), 0);
+        assert!(unsafe { GetCurrentObject(dc, OBJ_BITMAP as _) }.is_null());
+        assert!(weak.upgrade().is_none());
+    };
+    // Warm process-lifetime class, cursor and font discovery before comparing.
+    for exit in exits {
+        cycle(exit);
+    }
+    let baseline = counts();
+    for i in 0..16 {
+        cycle(exits[i % exits.len()]);
+        assert_eq!(counts(), baseline, "cycle {i}");
+    }
+}
+
 fn fixture(desktop: IntRect) -> Editor {
     let w = desktop.width;
     let h = desktop.height;

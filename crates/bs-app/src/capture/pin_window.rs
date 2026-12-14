@@ -535,6 +535,7 @@ fn bind_work(
                 super::native::prepare_pin_close(hwnd);
             }
             let _ = ui.hide();
+            super::coordinator::schedule_tray_trim();
         }
     });
     for translate in [false, true] {
