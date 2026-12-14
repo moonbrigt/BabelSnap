@@ -22,31 +22,42 @@ pub(super) fn detect(previous: FrameView<'_>, next: FrameView<'_>) -> Option<Int
             *count += u32::from(changed(p, q, previous, next));
         }
     }
-    let mut runs = substantial_runs(&columns, |count| *count >= 2, w);
-    let first = runs.next()?;
+    let peak = columns.iter().copied().max()?;
+    let runs = substantial_runs(&columns, |count| *count >= 2, w);
+    let mut active = runs.filter(|run| {
+        // A rail badge changes a short, isolated run of columns. Preserve
+        // wide, sparse text and narrow columns changing down the page.
+        run.len() * 5 >= w || columns[run.clone()].iter().any(|&n| n * 5 >= peak)
+    });
+    let first = active.next()?;
     let left = first.start;
-    let right = runs.last().unwrap_or(first).end;
+    let right = active.last().unwrap_or(first).end;
     if right - left < MIN_SIDE {
         return None;
     }
-    let mut rows = previous
-        .rows()
-        .zip(next.rows())
-        .enumerate()
-        .filter_map(|(y, (a, b))| {
-            let pixels = a[left * 4..right * 4]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(b[left * 4..right * 4].as_chunks::<4>().0);
-            (pixels
-                .filter(|(p, q)| changed(p, q, previous, next))
-                .nth(3)
-                .is_some())
-            .then_some(y)
-        });
+    // A clock can change dozens of pixels but only within a small part
+    // of the row. Find widely separated changes, then restore any quiet
+    // margins at the verified displacement in extend().
+    let moving = |&y: &usize| {
+        let bytes = left * 4..right * 4;
+        let mut changes = previous.row(y)[bytes.clone()]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(next.row(y)[bytes].as_chunks::<4>().0)
+            .enumerate()
+            .filter(|(_, (p, q))| changed(p, q, previous, next));
+        let Some((first, _)) = changes.next() else {
+            return false;
+        };
+        changes.nth(1).is_some()
+            && changes
+                .next_back()
+                .is_some_and(|(last, _)| (last - first) * 4 >= right - left)
+    };
+    let mut rows = (0..h).filter(moving);
     let top = rows.next()?;
-    let bottom = rows.last().unwrap_or(top) + 1;
+    let bottom = rows.next_back()? + 1;
     (bottom - top >= MIN_SIDE).then(|| rect(left..right, top..bottom))
 }
 
@@ -102,27 +113,35 @@ pub(super) fn extend_motion(
     let right = substantial_runs(&counts[right..], moving, w)
         .last()
         .map_or(right, |run| right + run.end);
-    // A wide image may first enter an otherwise empty gutter in the newly
-    // exposed rows. Accept contiguous detail touching the established body
-    // only when the whole old overlap aligns. A separate badge, a flat
-    // button or the scrollbar does not justify crossing a fixed sidebar.
-    let enters = |&x: &usize| {
-        if counts[x].1 != 0 {
-            return false;
-        }
+    // A wide image or a sparse label may first appear in the new rows.
+    // Never cross a column that contradicts the verified displacement.
+    let enters = |x: usize| {
         let mut first = None;
+        let mut contrast = false;
+        let mut fresh = false;
         for y in rows.end - dy..rows.end {
             let old = &above.row(y).as_chunks::<4>().0[x];
             let new = &below.row(y).as_chunks::<4>().0[x];
-            if changed(old, new, above, below) {
-                let value = below.gray(new);
-                if first.get_or_insert(value).abs_diff(value) > CHANGE {
-                    return true;
-                }
+            // Unchanged paper contributes the contrast of monochrome ink.
+            let value = below.gray(new);
+            contrast |= first.get_or_insert(value).abs_diff(value) > CHANGE;
+            fresh |= changed(old, new, above, below);
+            if fresh && contrast {
+                return true;
             }
         }
         false
     };
+    let aligned = |&x: &usize| counts[x].1 == 0;
+    let mut incoming = vec![false; w];
+    for x in (0..left)
+        .rev()
+        .take_while(aligned)
+        .chain((right..w).take_while(aligned))
+    {
+        incoming[x] = enters(x);
+    }
+    let enters = |&x: &usize| incoming[x];
     // A one-pixel animation step exposes only a single scanline, so vertical
     // contrast cannot confirm it yet. Look for several independent edges in
     // a contiguous new strip. A solid sidebar badge still fails this test.
@@ -166,7 +185,27 @@ pub(super) fn extend_motion(
     let b = right + (right..w).take_while(continuous).count();
     let left = left - widen((0..left).rev().take_while(enters).count(), a..left);
     let right = right + widen((right..w).take_while(enters).count(), right..b);
-    rect(left..right, rows)
+    // Join nearby ink strokes for the horizontal detail check only. A
+    // solid badge still lacks the independent edges needed across a gutter.
+    let mut last_end = None;
+    for x in 0..w {
+        if incoming[x] {
+            if let Some(end) = last_end
+                && x - end <= 4
+            {
+                incoming[end..x].fill(true);
+            }
+            last_end = Some(x + 1);
+        }
+    }
+    let labels = substantial_runs(&incoming, |&v| v, w).filter(|run| {
+        (rows.end - dy..rows.end)
+            .any(|y| super::anchors::detailed(&below.row(y)[run.start * 4..run.end * 4]))
+    });
+    let span = labels.fold(left..right, |span, label| {
+        span.start.min(label.start)..span.end.max(label.end)
+    });
+    rect(span, rows)
 }
 
 fn changed(p: &[u8; 4], q: &[u8; 4], previous: FrameView<'_>, next: FrameView<'_>) -> bool {
@@ -192,19 +231,26 @@ pub(super) fn extend(
 ) -> IntRect {
     let (mut top, mut bottom) = (r.y as usize, r.bottom() as usize);
     let (mut left, mut right) = (r.x as usize, r.right() as usize);
-    let aligned_row = |a, b| {
+    let aligned_row = |a, b, fixed| {
         let bytes = left * 4..right * 4;
-        previous.row(a)[bytes.clone()]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(next.row(b)[bytes].as_chunks::<4>().0)
-            .all(|(p, q)| !changed(p, q, previous, next))
+        let differences = |p, q| {
+            previous.row(p)[bytes.clone()]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(next.row(q)[bytes.clone()].as_chunks::<4>().0)
+                .filter(|(p, q)| changed(p, q, previous, next))
+                .count()
+        };
+        // A narrow line can scroll even when most of its row is blank.
+        // Isolated edge noise must not turn that line into permanent chrome.
+        let shifted = differences(a, b);
+        shifted == 0 || (shifted == 1 && differences(fixed, fixed) >= 4)
     };
-    while top > 0 && aligned_row(top - 1 + dy, top - 1) {
+    while top > 0 && aligned_row(top - 1 + dy, top - 1, top - 1) {
         top -= 1;
     }
-    while bottom < previous.height as usize && aligned_row(bottom, bottom - dy) {
+    while bottom < previous.height as usize && aligned_row(bottom, bottom - dy, bottom) {
         bottom += 1;
     }
     // Expand through quiet canvas adjacent to the detected content. A column
@@ -240,5 +286,7 @@ pub(super) fn extend(
     while right < previous.width as usize && canvas(right, right - 1) {
         right += 1;
     }
-    rect(left..right, top..bottom)
+    // A sparse margin may have looked like a detached badge in the first
+    // projection. Check its motion before committing even the first strip.
+    extend_motion(previous, next, rect(left..right, top..bottom), dy)
 }
