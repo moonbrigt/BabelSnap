@@ -208,16 +208,15 @@ impl SourceInk {
                 index,
             );
         }
-        let mut layout = Layout::fit_height(glyphs, area, ratio, height);
-        // Never hide a suffix or turn a translation into an unreadable
-        // one-pixel approximation. Full text is available independently.
+        let mut layout = Layout::fit_height(glyphs, area, ratio, height, (height * 0.67).max(9.))?;
         let ink = layout.size * ratio;
-        if ink < (height * 0.67).max(9.)
-            || ink.ceil() > (area.bottom - area.top) as f32
-            || layout.rows.last()?.end != glyphs.len()
-        {
+        if layout.rows.last()?.end != glyphs.len() {
             return None;
         }
+        // Reserve only the space actually needed at the chosen size.
+        // Surplus margin must not push a single line away from its source.
+        let used = ink.ceil() as u32 + (layout.rows.len() - 1) as u32 * layout.line_step as u32;
+        area.bottom = self.rect.bottom.max(area.top + used).min(area.bottom);
         layout.balance_short_tail(glyphs, width);
         if self.line_count > 1 && layout.rows.len() > 1 {
             let space =

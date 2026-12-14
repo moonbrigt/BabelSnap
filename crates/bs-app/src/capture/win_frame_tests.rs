@@ -386,7 +386,7 @@ fn repeated_overlay_cleanup() {
         editor.image.rect = IntRect::new(100, 80, 500, 250);
         let frame = editor.action_frame().unwrap();
         let weak = Arc::downgrade(&frame);
-        editor.cache_translation(Arc::unwrap_or_clone(frame));
+        editor.cache_translation(Arc::unwrap_or_clone(frame), ReadyText::sample(0));
         canvas.paint_test_frame(target.dc, &editor, true);
         if let Some(action) = exit {
             let r = editor

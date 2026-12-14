@@ -78,8 +78,9 @@ pub(super) fn message_loop(
             overlay_jobs::READY if is_main => {
                 if let Some(result) = jobs.as_mut().and_then(|j| j.take()) {
                     match result {
-                        Ok(overlay_jobs::Outcome::Image(frame, trace)) => {
-                            s.cache_translation(frame);
+                        Ok(overlay_jobs::Outcome::Image(frame, review)) => {
+                            let trace = review.submitted.trace;
+                            s.cache_translation(frame, review);
                             trace.step(Stage::ImageDelivered);
                         }
                         Ok(overlay_jobs::Outcome::Text(text)) => {
@@ -330,6 +331,18 @@ pub(super) fn message_loop(
             && let Some(j) = &mut jobs
         {
             j.cancel();
+        }
+        if matches!(flow, Flow::Done(Action::Ocr))
+            && let Some(review) = s.cached_review()
+        {
+            flow = match review.submitted.verify(s.english) {
+                Ok(()) => Flow::Recognized(review.clone()),
+                Err(error) => {
+                    s.changed();
+                    s.status = error;
+                    Flow::Continue
+                }
+            };
         }
         match flow {
             Flow::Cancel if s.translating || s.waiting => {

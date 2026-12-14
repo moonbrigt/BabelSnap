@@ -252,11 +252,11 @@ pub(super) async fn capture(
             view_model::tr(english, "已保存到", "Saved to"),
             image::save(directory, |out| selected.write(out))?.display()
         )),
-        2 => Output::Pin(
-            selected.materialize()?,
-            None,
-            IntPoint::new(bounds.x, bounds.y),
-        ),
+        2 => Output::Pin {
+            frame: selected.materialize()?,
+            translated: None,
+            origin: IntPoint::new(bounds.x, bounds.y),
+        },
         3 | 4 => {
             let frame = selected.materialize()?;
             if action == 3 {

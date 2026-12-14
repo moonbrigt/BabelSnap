@@ -30,11 +30,13 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 pub(super) enum Output {
     Cancelled,
     Notice(String),
-    Pin(
-        CapturedFrame,
-        Option<(CapturedFrame, bool)>,
-        bs_core::IntPoint,
-    ),
+    Pin {
+        frame: CapturedFrame,
+        translated: Option<(CapturedFrame, bool)>,
+        #[cfg(windows)]
+        review: Option<ReadyText>,
+        origin: bs_core::IntPoint,
+    },
     SilentOcr(
         CapturedFrame,
         bs_core::IntRect,
@@ -144,7 +146,12 @@ fn capture(
         Action::Save | Action::Copy => Ok(Output::Notice(notice)),
         Action::Pin => {
             let translated = selected.translated.take();
-            Ok(Output::Pin(selected.materialize()?, translated, origin))
+            Ok(Output::Pin {
+                frame: selected.materialize()?,
+                translated,
+                review: recognized,
+                origin,
+            })
         }
         Action::SilentOcr => Ok(Output::SilentOcr(
             selected.materialize()?,
@@ -195,15 +202,32 @@ async fn present(
             toast(ui, message, false);
             Ok(())
         }
-        Output::Pin(frame, translated, origin) => pin_window::open_for(
-            bs_core::ModuleId::Capture,
+        Output::Pin {
             frame,
             translated,
+            #[cfg(windows)]
+            review,
             origin,
-            directory,
-            sender,
-        )
-        .map(|pin| pin.global::<crate::I18n>().set_english(english)),
+        } => {
+            #[cfg(windows)]
+            let hint = review.as_ref().map_or("", |r| r.hint(english));
+            let pin = pin_window::open_for(
+                bs_core::ModuleId::Capture,
+                frame,
+                translated,
+                #[cfg(windows)]
+                review,
+                origin,
+                directory,
+                sender,
+            )?;
+            pin.global::<crate::I18n>().set_english(english);
+            #[cfg(windows)]
+            if pin.get_is_translated() {
+                pin.set_message(hint.into());
+            }
+            Ok(())
+        }
         Output::SilentOcr(frame, region, clipboard) => {
             // Recognition can outlive the overlay and overlap a later capture.
             #[cfg(windows)]
@@ -213,9 +237,7 @@ async fn present(
         }
         #[cfg(windows)]
         Output::Recognized(frame, ready, origin) => {
-            ready.submitted.verify(english)?;
-            ocr_window::open_with_pin(frame, ready.text, origin, directory, sender)
-                .map(|ocr| ocr.global::<crate::I18n>().set_english(english))
+            ocr_window::open_with_pin(frame, ready, origin, directory, sender, english).map(|_| ())
         }
         #[cfg(not(windows))]
         Output::Ocr(frame) => {
@@ -263,7 +285,7 @@ async fn present(
                     Default::default(),
                 )))
                 .map_err(|_| "截图服务已关闭")?;
-            match receive(rx, english).await?.for_display(trace) {
+            match receive(rx, english).await?.for_display(trace, &frame) {
                 super::CaptureTranslation::Image(image) => ocr_window::translated(*image, english)?,
                 super::CaptureTranslation::Text(text) => {
                     ocr_window::open(std::sync::Arc::unwrap_or_clone(frame), text, sender)?

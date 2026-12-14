@@ -450,6 +450,43 @@ fn fixed_glyphs(text: &str) -> Vec<Character> {
     text.chars().map(|ch| Character::new(ch, None)).collect()
 }
 
+#[test]
+fn tight_paragraph_uses_a_clean_strip_only_if_a_complete_readable_row_fits() {
+    let paper = Rgba([255; 4]);
+    let mut image = RgbaImage::from_pixel(120, 80, paper);
+    let rect = Rect {
+        left: 0,
+        top: 0,
+        right: 120,
+        bottom: 40,
+    };
+    let source = SourceInk {
+        rect,
+        background: paper,
+        height: 18.,
+        emphasized: false,
+        line_count: 2,
+    };
+    let glyphs = fixed_glyphs("离线下载完成后即可在设备上阅读并搜索所有已保存的文章");
+    let place = |image: &RgbaImage, top| {
+        let protected = Rect {
+            top,
+            bottom: 80,
+            ..rect
+        };
+        source.place(image, &glyphs, &[], &[Some(rect), Some(protected)], 0)
+    };
+    // At 18px the margin cannot fit a third row. At 12–13px it can.
+    let (area, layout) = place(&image, 51).expect("usable margin");
+    assert!(area.bottom > 40 && area.bottom < 51);
+    assert_eq!(layout.rows.len(), 3);
+    assert_eq!(layout.rows.last().unwrap().end, glyphs.len());
+    assert!(layout.size * Layout::ink_ratio(&glyphs) >= 18. * 0.67);
+    assert!(place(&image, 42).is_none(), "verbatim neighbor");
+    image.put_pixel(119, 41, Rgba([12, 72, 160, 255]));
+    assert!(place(&image, 51).is_none(), "unrecognized icon");
+}
+
 // The font-independent fallback advances exactly eight pixels at size ten.
 fn wrapped(text: &str, columns: usize, capacity: usize) -> Vec<String> {
     let glyphs = fixed_glyphs(text);
@@ -608,7 +645,7 @@ fn balance_all_rows_at_the_requested_scale_without_a_one_character_tail() {
         right: 72,
         bottom: 18,
     };
-    let layout = Layout::fit_height(&glyphs, rect, 0.75, 7.5);
+    let layout = Layout::fit_height(&glyphs, rect, 0.75, 7.5, 0.).unwrap();
     assert_eq!(layout.size, 10.);
     assert_eq!(layout.rows, [0..5, 5..10]);
 }

@@ -181,7 +181,7 @@ fn export_review_wechat_pngs() {
     );
     editor.image.rect = region;
     let mut canvas = Canvas::new(screen).unwrap();
-    editor.cache_translation(translated);
+    editor.cache_translation(translated, ReadyText::sample(0));
     let toolbar = editor.toolbar();
     let restore = toolbar
         .cells

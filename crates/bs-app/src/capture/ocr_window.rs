@@ -7,23 +7,43 @@ use slint::{ComponentHandle, Model};
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 #[cfg(windows)]
+pub(super) fn open_review(
+    original: std::sync::Arc<CapturedFrame>,
+    review: &super::overlay_jobs::ReadyText,
+    module: bs_core::ModuleId,
+    sender: UnboundedSender<Command>,
+    english: bool,
+) -> Result<OcrResultWindow> {
+    review.submitted.verify(english)?;
+    let ui = open_shared(original, &review.text, module, sender)?;
+    ui.global::<I18n>().set_english(english);
+    // The full-translation window otherwise assumes some lines did not fit.
+    if review.omitted_blocks == Some(0) {
+        ui.set_status(tr(english, "翻译完成", "Translation complete").into());
+    }
+    Ok(ui)
+}
+
+#[cfg(windows)]
 pub(super) fn open_with_pin(
     frame: CapturedFrame,
-    mut text: RecognizedText,
+    review: super::overlay_jobs::ReadyText,
     origin: bs_core::IntPoint,
     directory: std::path::PathBuf,
     sender: UnboundedSender<Command>,
+    english: bool,
 ) -> Result<OcrResultWindow> {
-    let Some(partial) = text.partial.take() else {
-        return open(frame, text, sender);
-    };
     let original = std::sync::Arc::new(frame);
-    let ui = open_shared(
+    let ui = open_review(
         original.clone(),
-        text,
+        &review,
         bs_core::ModuleId::Capture,
         sender.clone(),
+        english,
     )?;
+    let Some(partial) = review.text.partial.clone() else {
+        return Ok(ui);
+    };
     let weak = ui.as_weak();
     ui.set_can_pin_partial(true);
     let owner = ui.as_weak();
@@ -43,6 +63,7 @@ pub(super) fn open_with_pin(
             bs_core::ModuleId::Capture,
             (*original).clone(),
             Some(((*partial).clone(), true)),
+            None,
             origin,
             directory.clone(),
             sender.clone(),
@@ -54,6 +75,7 @@ pub(super) fn open_with_pin(
     Ok(ui)
 }
 
+#[cfg(any(not(windows), test))]
 pub fn open(
     frame: CapturedFrame,
     result: RecognizedText,
@@ -68,12 +90,12 @@ pub(crate) fn open_for(
     module: bs_core::ModuleId,
     sender: UnboundedSender<Command>,
 ) -> Result<OcrResultWindow> {
-    open_shared(frame.into(), result, module, sender)
+    open_shared(frame.into(), &result, module, sender)
 }
 
-fn open_shared(
+pub(super) fn open_shared(
     frame: std::sync::Arc<CapturedFrame>,
-    result: RecognizedText,
+    result: &RecognizedText,
     module: bs_core::ModuleId,
     sender: UnboundedSender<Command>,
 ) -> Result<OcrResultWindow> {
@@ -108,13 +130,13 @@ fn open_shared(
     {
         bind_rows(&ui, rows);
     }
-    if let Some(translation) = result.translation {
+    if let Some(translation) = &result.translation {
         ui.set_text_only(result.text.is_empty());
         ui.set_full_translation(true);
-        ui.set_translated_text(translation.into());
+        ui.set_translated_text(translation.as_str().into());
         ui.set_reading_translation(true);
     }
-    ui.set_source_text(result.text.into());
+    ui.set_source_text(result.text.as_str().into());
     #[cfg(windows)]
     {
         ui.set_native_preview(true);

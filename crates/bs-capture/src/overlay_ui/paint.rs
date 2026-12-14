@@ -467,7 +467,7 @@ impl OverlayPainter {
         let screen = ui.screen;
         let d = |n| px(n, ui.scale);
         let key = ui.layout.shortcut(OverlayOp::Button(c.button));
-        let name = if key.is_empty() || !c.enabled {
+        let name = if key.is_empty() {
             std::borrow::Cow::Borrowed(c.label)
         } else {
             std::borrow::Cow::Owned(format!("{} ({key})", c.label))
@@ -964,6 +964,71 @@ fn magnifier_bounds(ui: &Scene<'_>) -> IntRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_undo_still_shows_its_configured_shortcut() {
+        let screen = IntRect::new(0, 0, 1280, 720);
+        let region = IntRect::new(120, 100, 800, 360);
+        let mut layout = Layout::new(
+            region,
+            screen,
+            1.,
+            Options {
+                source: SourceKind::Desktop,
+                tool: None,
+                marked: false,
+                filled: false,
+                can_undo: false,
+            },
+        );
+        let undo = layout
+            .cells
+            .iter()
+            .find(|c| c.button == Button::Undo)
+            .unwrap();
+        assert!(!undo.enabled);
+        let pointer = IntPoint::new(undo.area.x + 1, undo.area.y + 1);
+        let mut painter = OverlayPainter::default();
+        for (key, expected) in [
+            (None, "撤销 (Ctrl+Z)"),
+            (Some("F8"), "撤销 (F8)"),
+            (Some(""), "撤销"),
+        ] {
+            if let Some(key) = key {
+                layout.shortcut_labels = Some(
+                    COMMANDS
+                        .iter()
+                        .map(|c| {
+                            if c.op == OverlayOp::Button(Button::Undo) {
+                                key
+                            } else {
+                                c.default
+                            }
+                            .to_owned()
+                        })
+                        .collect(),
+                );
+            }
+            let scene = Scene {
+                screen,
+                region,
+                scale: 1.,
+                pointer,
+                screen_pointer: pointer,
+                layout: &layout,
+                tool: None,
+                style: Default::default(),
+                emoji: 0,
+                selected: None,
+                edit: None,
+                edit_clip: None,
+                status: "",
+                toolbar: true,
+                magnifier: false,
+            };
+            assert_eq!(painter.tooltip(&scene).unwrap().1, expected);
+        }
+    }
 
     #[test]
     fn hover_label_clears_selection_and_both_toolbar_rows() {
