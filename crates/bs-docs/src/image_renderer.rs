@@ -622,6 +622,9 @@ impl Layout {
         size: f32,
         capacity: usize,
     ) -> (Vec<std::ops::Range<usize>>, bool) {
+        if reflow::has_cjk(text) {
+            return reflow::wrap_cjk(text, width, size, capacity);
+        }
         let mut rows = Vec::new();
         let mut start = 0;
         while start < text.len() && rows.len() < capacity {
@@ -649,14 +652,6 @@ impl Layout {
                     break;
                 }
                 end += 1;
-                // CJK letters can break between glyphs. Latin words wrap at spaces.
-                if matches!(glyph.ch, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}')
-                    && !text
-                        .get(end)
-                        .is_some_and(|next| "。！？，：；、）》」』】”.!?,:%％".contains(next.ch))
-                {
-                    boundary = Some(end);
-                }
             }
             rows.push(start..end);
             start = end;
@@ -674,7 +669,11 @@ impl Layout {
     }
 
     fn balance_short_tail(&mut self, glyphs: &[Character], width: f32) {
-        if self.rows.len() < 2 || self.rows.len() > 4 || glyphs.iter().any(|g| g.ch == '\n') {
+        if self.rows.len() < 2
+            || self.rows.len() > 4
+            || reflow::has_cjk(glyphs)
+            || glyphs.iter().any(|g| g.ch == '\n')
+        {
             return;
         }
         let Some(tail) = self.rows.last() else {
