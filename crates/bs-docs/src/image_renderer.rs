@@ -318,15 +318,11 @@ impl Rect {
                 })
             })
             .unwrap_or(limit);
-        // A partial strip of margin must not move single-line ink. It is
-        // usable only when it admits at least one additional complete row.
-        let step = (1.2 * ink_height).ceil() as u32;
-        let first = self.top + ink_height.ceil() as u32;
-        let available = |end: u32| end.checked_sub(first).map_or(0, |extra| 1 + extra / step);
-        if available(bottom) > available(self.bottom) {
-            Self { bottom, ..self }
-        } else {
-            self
+        // Only the final fitted line spacing tells us whether this strip
+        // admits another full row. Keep the original box as the lower bound.
+        Self {
+            bottom: bottom.max(self.bottom),
+            ..self
         }
     }
 
@@ -592,28 +588,45 @@ impl Layout {
             rect,
             Self::ink_ratio(text),
             (rect.bottom - rect.top) as f32,
+            0.,
         )
+        .unwrap()
     }
 
-    fn fit_height(text: &[Character], rect: Rect, ink_ratio: f32, source_height: f32) -> Self {
+    fn fit_height(
+        text: &[Character],
+        rect: Rect,
+        ink_ratio: f32,
+        source_height: f32,
+        min_ink: f32,
+    ) -> Option<Self> {
         let width = (rect.right - rect.left) as f32;
         let height = (rect.bottom - rect.top) as f32;
         let target = (source_height / ink_ratio).clamp(1., 256.);
-        for step in 0..=target.ceil() as u32 {
-            let size = (target - step as f32).max(1.);
+        // Integer steps can jump from a slightly oversized row to below
+        // the readability limit. Always try the exact limit once.
+        let mut minimum = (min_ink / ink_ratio).max(1.);
+        if minimum * ink_ratio < min_ink {
+            minimum = minimum.next_up();
+        }
+        if minimum > target {
+            return None;
+        }
+        for step in 0..=(target - minimum).ceil() as u32 {
+            let size = (target - step as f32).max(minimum);
             let ink_height = size * ink_ratio;
             let line_step = (ink_height * 1.20).ceil();
             let capacity = 1 + ((height - ink_height).max(0.) / line_step) as usize;
             let (rows, complete) = Self::wrap(text, width, size, capacity);
-            if (complete && ink_height <= height + 0.01) || size == 1. {
-                return Self {
+            if complete && ink_height <= height {
+                return Some(Self {
                     size,
                     rows,
                     line_step,
-                };
+                });
             }
         }
-        unreachable!("one-pixel fallback is included")
+        None
     }
 
     fn wrap(

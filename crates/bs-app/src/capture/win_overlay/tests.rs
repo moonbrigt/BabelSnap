@@ -205,12 +205,15 @@ fn translation_clicks_reuse_the_image_until_the_selection_or_annotations_change(
     let translate = |editor: &mut Editor, requests: &mut u32| {
         if !editor.toggle_cached_translation() {
             *requests += 1;
-            editor.cache_translation(CapturedFrame {
-                width: editor.image.rect.width as u32,
-                height: editor.image.rect.height as u32,
-                rgba: [24, 41, 66, 255]
-                    .repeat((editor.image.rect.width * editor.image.rect.height) as usize),
-            });
+            editor.cache_translation(
+                CapturedFrame {
+                    width: editor.image.rect.width as u32,
+                    height: editor.image.rect.height as u32,
+                    rgba: [24, 41, 66, 255]
+                        .repeat((editor.image.rect.width * editor.image.rect.height) as usize),
+                },
+                ReadyText::sample(1),
+            );
         }
     };
     let label = |editor: &Editor| {
@@ -224,7 +227,8 @@ fn translation_clicks_reuse_the_image_until_the_selection_or_annotations_change(
     };
     let mut requests = 0;
     translate(&mut editor, &mut requests);
-    assert!(!Arc::ptr_eq(&source, &editor.action_frame().unwrap()));
+    assert!(Arc::ptr_eq(&source, &editor.action_frame().unwrap()));
+    assert!(editor.status.contains("提取文字"));
     assert_eq!(label(&editor), "查看原图");
     assert!(
         editor
@@ -235,10 +239,38 @@ fn translation_clicks_reuse_the_image_until_the_selection_or_annotations_change(
             .all(|c| !c.enabled)
     );
     let pixels = editor.visible_translation().unwrap().rgba.as_ptr();
+    for action in [Action::Copy, Action::Save, Action::Pin] {
+        editor
+            .export_visible(action, None, &mut |_, selection, review| {
+                assert_eq!(review.is_some(), action == Action::Pin);
+                if let Some(review) = review {
+                    assert_eq!(review.text.translation.as_deref(), Some("甲 乙"));
+                }
+                let (frame, visible) = selection.translated.as_ref().unwrap();
+                assert!(*visible);
+                assert_eq!(frame.rgba.as_ptr(), pixels);
+                assert_eq!(selection.materialize()?.rgba, frame.rgba);
+                let mut expected = Vec::new();
+                crate::capture::image::encode(&mut expected, frame)?;
+                let mut png = Vec::new();
+                selection.write(&mut png)?;
+                assert_eq!(png, expected);
+                if action == Action::Pin {
+                    let pair = selection.translated.take();
+                    assert_eq!(selection.materialize()?.rgba, source.rgba);
+                    selection.translated = pair;
+                }
+                Ok(Export::Cancelled)
+            })
+            .unwrap();
+        assert_eq!(editor.visible_translation().unwrap().rgba.as_ptr(), pixels);
+    }
     translate(&mut editor, &mut requests);
     assert_eq!(label(&editor), "查看译图");
     assert!(Arc::ptr_eq(&source, &editor.action_frame().unwrap()));
     assert!(editor.visible_translation().is_none());
+    assert!(editor.status.is_empty());
+    assert!(editor.cached_review().is_some());
     assert!(
         editor
             .toolbar()
@@ -257,9 +289,11 @@ fn translation_clicks_reuse_the_image_until_the_selection_or_annotations_change(
     editor.pointer = IntPoint::new(116, 83);
     editor.motion();
     assert!(editor.visible_translation().is_none());
+    assert!(editor.cached_review().is_none());
     assert!(editor.cached_translation().is_some());
     editor.release();
     assert!(editor.cached_translation().is_none());
+    assert!(editor.cached_review().is_none());
     assert!(!Arc::ptr_eq(&source, &editor.action_frame().unwrap()));
     translate(&mut editor, &mut requests);
     translate(&mut editor, &mut requests);
@@ -273,8 +307,74 @@ fn translation_clicks_reuse_the_image_until_the_selection_or_annotations_change(
     editor.release();
     assert_eq!(label(&editor), "翻译图片");
     assert_eq!(editor.revision, 2);
+    assert!(editor.cached_review().is_none());
     translate(&mut editor, &mut requests);
     assert_eq!(requests, 3);
+}
+
+#[test]
+fn extract_on_a_partial_translation_opens_original_and_full_text_without_a_request() {
+    let bounds = IntRect::new(0, 0, 900, 600);
+    let mut editor = Editor::new(
+        Source::Desktop(bs_platform::DesktopSnapshot {
+            bounds,
+            width: 900,
+            height: 600,
+            rgba: vec![255; 900 * 600 * 4],
+        }),
+        bounds,
+        String::new(),
+    );
+    editor.image.rect = IntRect::new(100, 80, 520, 340);
+    let source = editor.action_frame().unwrap();
+    let mut partial = (*source).clone();
+    partial.rgba[0] = 12;
+    editor.cache_translation(partial, ReadyText::sample(1));
+    assert_eq!(editor.visible_translation().unwrap().rgba[0], 12);
+    let button = editor
+        .toolbar()
+        .cells
+        .into_iter()
+        .find(|c| c.button == Button::Action(Action::Ocr) && c.enabled)
+        .unwrap()
+        .area;
+    let window = NativeWindow::popup(bounds, WS_EX_NOACTIVATE).unwrap();
+    let x = button.x + button.width / 2;
+    let y = button.y + button.height / 2;
+    for (message, key) in [
+        (WM_PAINT, 0),
+        (WM_LBUTTONDOWN, 1),
+        (WM_LBUTTONUP, 0),
+        (WM_CLOSE, 0),
+    ] {
+        assert_ne!(
+            unsafe { PostMessageW(window.0, message, key, ((y << 16) | x) as isize) },
+            0
+        );
+    }
+    let (service, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let mut delivered = None;
+    let (action, selection) = message_loop(
+        editor,
+        &window,
+        Canvas::new(bounds).unwrap(),
+        Some(service),
+        |action, _, text| {
+            assert_eq!(action, Action::Ocr);
+            delivered = text;
+            Ok(Export::Done)
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(action, Action::Ocr);
+    assert_eq!(selection.materialize().unwrap().rgba, source.rgba);
+    assert!(commands.try_recv().is_err());
+    let review = delivered.unwrap();
+    assert_eq!(review.text.text, "Alpha Beta");
+    assert_eq!(review.text.translation.as_deref(), Some("甲 乙"));
+    assert_eq!(review.text.lines[0].text, "Beta");
+    assert_eq!(review.text.engine, "test");
 }
 
 #[test]

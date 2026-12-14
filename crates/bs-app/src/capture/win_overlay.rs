@@ -65,6 +65,11 @@ enum Drag {
     New(IntPoint),
     Resize(IntPoint, IntRect, ResizeHandle),
 }
+struct CachedTranslation {
+    revision: u64,
+    frame: CapturedFrame,
+    review: ReadyText,
+}
 pub struct Editor {
     first_frame: Option<Trace>,
     early: Option<super::win_input::EarlyInput>,
@@ -75,7 +80,7 @@ pub struct Editor {
     pressed: Option<Button>,
     revision: u64,
     action_source: Option<Arc<CapturedFrame>>,
-    translated_cache: Option<(u64, CapturedFrame)>,
+    translated_cache: Option<CachedTranslation>,
     showing_translated: bool,
     waiting: bool,
     translating: bool,
@@ -289,9 +294,6 @@ impl Editor {
         self.status.clear();
     }
     fn action_frame(&mut self) -> Result<Arc<CapturedFrame>> {
-        if let Some(translation) = self.visible_translation() {
-            return Ok(Arc::new(translation.clone()));
-        }
         // The OCR cache checks Arc identity. Reuse only within an unchanged session revision,
         // including retries after cancellation. Any edit or selection change drops this Arc.
         if let Some(frame) = &self.action_source {
@@ -301,11 +303,21 @@ impl Editor {
         self.action_source = Some(frame.clone());
         Ok(frame)
     }
-    fn cached_translation(&self) -> Option<&CapturedFrame> {
+    fn current_translation(&self) -> Option<&CachedTranslation> {
         self.translated_cache
             .as_ref()
-            .filter(|(revision, _)| *revision == self.revision)
-            .map(|(_, frame)| frame)
+            .filter(|cache| cache.revision == self.revision)
+    }
+    fn cached_translation(&self) -> Option<&CapturedFrame> {
+        self.current_translation().map(|cache| &cache.frame)
+    }
+    fn cached_review(&self) -> Option<&ReadyText> {
+        self.current_translation()
+            .filter(|_| {
+                self.drag_origin
+                    .is_none_or(|origin| origin == self.image.rect)
+            })
+            .map(|cache| &cache.review)
     }
     pub fn visible_translation(&self) -> Option<&CapturedFrame> {
         self.cached_translation().filter(|_| {
@@ -315,11 +327,14 @@ impl Editor {
                     .is_none_or(|origin| origin == self.image.rect)
         })
     }
-    fn cache_translation(&mut self, frame: CapturedFrame) {
-        self.translated_cache = Some((self.revision, frame));
+    fn cache_translation(&mut self, frame: CapturedFrame, review: ReadyText) {
+        self.translated_cache = Some(CachedTranslation {
+            revision: self.revision,
+            frame,
+            review,
+        });
         self.set_translation_visible(true);
         self.translating = false;
-        self.status.clear();
     }
     fn toggle_cached_translation(&mut self) -> bool {
         if self.cached_translation().is_none() {
@@ -332,6 +347,11 @@ impl Editor {
         self.showing_translated = visible;
         self.tool = None;
         self.selected = None;
+        self.status = self
+            .cached_review()
+            .filter(|_| visible)
+            .map_or("", |review| review.hint(self.english))
+            .into();
     }
     fn export_visible(
         &mut self,
@@ -340,17 +360,30 @@ impl Editor {
         export: &mut impl FnMut(Action, &mut SelectionImage, Option<ReadyText>) -> Result<Export>,
     ) -> Result<Export> {
         let visible = self.visible_translation().is_some();
-        if visible || (action == Action::Pin && self.cached_translation().is_some()) {
-            self.image.translated = self
-                .translated_cache
-                .take()
-                .map(|(_, frame)| (frame, visible));
+        // OCR coordinates always refer to the original selection. Only pixel
+        // exports use the visible rendition; pins inherit both versions.
+        let mut review = None;
+        if action != Action::Ocr
+            && (visible || (action == Action::Pin && self.cached_review().is_some()))
+            && let Some(cache) = self.translated_cache.take()
+        {
+            self.image.translated = Some((cache.frame, visible));
+            review = Some(cache.review);
         }
+        let text = if action == Action::Pin {
+            review.clone()
+        } else {
+            text
+        };
         let result = export(action, &mut self.image, text);
         if !matches!(result, Ok(Export::Done))
-            && let Some((frame, _)) = self.image.translated.take()
+            && let (Some((frame, _)), Some(review)) = (self.image.translated.take(), review)
         {
-            self.translated_cache = Some((self.revision, frame));
+            self.translated_cache = Some(CachedTranslation {
+                revision: self.revision,
+                frame,
+                review,
+            });
         }
         result
     }

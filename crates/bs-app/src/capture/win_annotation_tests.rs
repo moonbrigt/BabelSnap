@@ -928,7 +928,7 @@ fn cancelled_save_keeps_translated_pixels_and_the_selection() {
         rgba: [20, 50, 90, 255].repeat((original.width * original.height) as usize),
     };
     let pixels = frame.rgba.as_ptr();
-    editor.cache_translation(frame);
+    editor.cache_translation(frame, ReadyText::sample(0));
     assert!(editor.visible_translation().is_some());
     let result = editor.export_visible(Action::Save, None, &mut |_, image, _| {
         assert_eq!(image.translated.as_ref().unwrap().0.rgba.as_ptr(), pixels);
@@ -952,7 +952,7 @@ fn pin_transfers_both_versions_without_retranslating_or_losing_the_active_side()
             rgba: [10, 15, 20, 255].repeat((region.width * region.height) as usize),
         };
         let pixels = frame.rgba.as_ptr();
-        editor.cache_translation(frame);
+        editor.cache_translation(frame, ReadyText::sample(0));
         editor.set_translation_visible(show);
         let result = editor.export_visible(Action::Pin, None, &mut |_, _, _| Ok(Export::Done));
         assert!(matches!(result, Ok(Export::Done)));
@@ -982,7 +982,7 @@ fn selection_capture_loss_preserves_translation_until_changed_release() {
         rgba: [20, 50, 90, 255].repeat((original.width * original.height) as usize),
     };
     let pixels = frame.rgba.as_ptr();
-    e.cache_translation(frame);
+    e.cache_translation(frame, ReadyText::sample(0));
     assert!(e.toggle_cached_translation());
     let edge = point(original.right(), original.y + original.height / 2);
     unsafe { SetPropW(window.0, w!("BS.OverlayInput"), 1usize as HANDLE) };

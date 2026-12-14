@@ -242,10 +242,15 @@ impl JsonSettingsStore {
         capture.hide_main_window_on_capture = flag;
         restore_after_corruption(&capture_path, &capture)?;
         restore_after_corruption(&selection_path, &selection)?;
-        let pool = load_pool(
-            &directory.join(MODEL_POOL),
-            general.silent_ocr_engine_id.as_deref(),
-        )?;
+        let pool_path = directory.join(MODEL_POOL);
+        let pool = read_pool(&pool_path, general.silent_ocr_engine_id.as_deref())?;
+        // Only a fresh profile has no pool after recovery. Discover a preinstalled
+        // package before freezing the factory bindings to independent IDs.
+        let pool = if cfg!(windows) && !pool_path.try_exists()? {
+            initialize_ocr(pool, &pool_path, &paths.models_dir)?
+        } else {
+            pool.into_module_bindings()
+        };
         Ok(Self {
             directory,
             state: Mutex::new(Settings {
@@ -569,6 +574,165 @@ fn salvage_retention(bytes: &[u8]) -> HistoryRetention {
     }
     serde_json::from_slice::<Retention>(bytes)
         .map_or(HistoryRetention::Off, |value| value.history_retention)
+}
+
+fn initialize_ocr(
+    pool: ModelPoolState,
+    path: &Path,
+    models: &Path,
+) -> Result<ModelPoolState, StorageError> {
+    use bs_core::catalog::{RAPID_BASE_FILES, RAPID_DEFAULT, RAPID_DIRECTORY};
+
+    let directory = models.join(RAPID_DIRECTORY);
+    if !RAPID_BASE_FILES
+        .iter()
+        .all(|file| crate::rapid_file_present(&directory, file))
+    {
+        return Ok(pool.into_module_bindings());
+    }
+    let mut assets = pool.assets().to_vec();
+    let rapid = assets
+        .iter_mut()
+        .find(|a| a.id == RAPID_DEFAULT)
+        .ok_or(CoreError::UnknownModel)?;
+    rapid.install_state = ModelInstallState::Ready;
+    // Only factory choices may change. General settings may already contain
+    // a silent OCR choice (or a damaged one awaiting confirmation).
+    let mut bindings = pool.bindings().clone();
+    for module in [ModuleId::Capture, ModuleId::SilentOcr] {
+        if pool.defaults().default_ocr_binding.is_none()
+            && pool
+                .resolve_module_ocr(module)
+                .is_some_and(|b| b.follows_default)
+        {
+            let binding = bindings.get_mut(&module).ok_or(CoreError::InvalidBinding)?;
+            binding.ocr_model_id = Some(RAPID_DEFAULT.into());
+            binding.allow_native_fallback = module == ModuleId::SilentOcr;
+        }
+    }
+    let pool = ModelPoolState::from_settings(
+        assets,
+        bindings,
+        pool.defaults().clone(),
+        pool.unconfirmed_translation_modules().clone(),
+    )?
+    .with_unconfirmed_ocr(pool.unconfirmed_ocr_modules().clone())?
+    .into_module_bindings();
+    save_pool(path, &pool)?;
+    Ok(pool)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn legacy_null_ocr_bindings_ignore_stale_rapid_readiness() {
+    use bs_core::catalog::{RAPID_DEFAULT, WINDOWS_NATIVE_OCR};
+
+    let root = tempfile::tempdir().unwrap();
+    let paths = AppDataPaths::resolve(&bs_core::StartupOptions {
+        isolated: true,
+        data_root: Some(root.path().join("data")),
+    })
+    .unwrap();
+    let pool = ModelPoolState::default();
+    let mut rapid = pool.asset(RAPID_DEFAULT).unwrap().clone();
+    rapid.install_state = ModelInstallState::Ready;
+    let saved = serde_json::json!({
+        "assets": [rapid],
+        "bindings": pool.bindings(),
+        "default_translation_binding": null,
+        "default_ocr_binding": null
+    });
+    fs::create_dir_all(&paths.settings_dir).unwrap();
+    let path = paths.settings_dir.join(MODEL_POOL);
+    let bytes = serde_json::to_vec(&saved).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    assert!(!paths.models_dir.exists());
+    let store = JsonSettingsStore::open(&paths).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let pool = store.pool().unwrap();
+    assert_eq!(
+        pool.asset(RAPID_DEFAULT).unwrap().install_state,
+        ModelInstallState::Ready
+    );
+    for module in [
+        ModuleId::Capture,
+        ModuleId::SilentOcr,
+        ModuleId::IoTranslate,
+    ] {
+        assert_eq!(
+            pool.resolve_module_ocr(module).unwrap().asset.id,
+            WINDOWS_NATIVE_OCR
+        );
+        assert_eq!(
+            pool.bindings()[&module].ocr_model_id.as_deref(),
+            Some(WINDOWS_NATIVE_OCR)
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn fresh_profile_detects_a_complete_pack_before_freezing_ocr_choices() {
+    use bs_core::catalog::{RAPID_BASE_FILES, RAPID_DEFAULT, RAPID_DIRECTORY, WINDOWS_NATIVE_OCR};
+
+    let root = tempfile::tempdir().unwrap();
+    let paths = AppDataPaths::resolve(&bs_core::StartupOptions {
+        isolated: true,
+        data_root: Some(root.path().join("data")),
+    })
+    .unwrap();
+    let directory = paths.models_dir.join(RAPID_DIRECTORY);
+    fs::create_dir_all(&directory).unwrap();
+    for file in RAPID_BASE_FILES {
+        let store = JsonSettingsStore::open(&paths).unwrap();
+        assert_eq!(
+            store
+                .pool()
+                .unwrap()
+                .resolve_module_ocr(ModuleId::Capture)
+                .unwrap()
+                .asset
+                .id,
+            WINDOWS_NATIVE_OCR
+        );
+        fs::File::create(directory.join(file.file_name))
+            .unwrap()
+            .set_len(file.size)
+            .unwrap();
+    }
+    let store = JsonSettingsStore::open(&paths).unwrap();
+    let pool = store.pool().unwrap();
+    for module in [ModuleId::Capture, ModuleId::SilentOcr] {
+        assert_eq!(
+            pool.bindings()[&module].ocr_model_id.as_deref(),
+            Some(RAPID_DEFAULT)
+        );
+    }
+    assert_eq!(
+        pool.bindings()[&ModuleId::IoTranslate]
+            .ocr_model_id
+            .as_deref(),
+        Some(WINDOWS_NATIVE_OCR)
+    );
+    assert!(pool.bindings()[&ModuleId::SilentOcr].allow_native_fallback);
+    let mut capture = pool.bindings()[&ModuleId::Capture].clone();
+    capture.ocr_model_id = Some(WINDOWS_NATIVE_OCR.into());
+    store
+        .bind_module_confirming(capture, Some(ModelKind::Ocr))
+        .unwrap();
+    let restored = JsonSettingsStore::open(&paths).unwrap().pool().unwrap();
+    assert_eq!(
+        restored.bindings()[&ModuleId::Capture]
+            .ocr_model_id
+            .as_deref(),
+        Some(WINDOWS_NATIVE_OCR)
+    );
+    assert_eq!(
+        restored.bindings()[&ModuleId::SilentOcr]
+            .ocr_model_id
+            .as_deref(),
+        Some(RAPID_DEFAULT)
+    );
 }
 
 fn load_pool(path: &Path, legacy_silent_ocr: Option<&str>) -> Result<ModelPoolState, StorageError> {

@@ -93,6 +93,11 @@ impl Default for Submission {
     }
 }
 impl Submission {
+    #[cfg(all(test, windows))]
+    pub(super) fn cancel_for_test(&self) {
+        self.scope.get_or_init(CancellationToken::new).cancel();
+    }
+
     pub(super) fn verify(&self, english: bool) -> super::Result<()> {
         if self
             .scope

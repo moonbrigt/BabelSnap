@@ -16,13 +16,72 @@ use windows_sys::Win32::{
 };
 
 pub(super) const READY: u32 = WM_APP + 43;
+#[derive(Clone)]
 pub(super) struct ReadyText {
-    pub text: RecognizedText,
+    pub text: Arc<RecognizedText>,
     pub submitted: super::work::Submission,
+    pub omitted_blocks: Option<usize>,
+}
+impl ReadyText {
+    fn new(text: RecognizedText, submitted: super::work::Submission) -> Self {
+        Self {
+            text: Arc::new(text),
+            submitted,
+            omitted_blocks: None,
+        }
+    }
+
+    pub fn from_image(
+        mut image: bs_docs::ImageTranslationResult,
+        submitted: super::work::Submission,
+    ) -> (CapturedFrame, Self) {
+        let frame = CapturedFrame {
+            width: image.translated_width,
+            height: image.translated_height,
+            rgba: std::mem::take(&mut image.translated_rgba),
+        };
+        let review = Self {
+            omitted_blocks: Some(image.omitted_blocks),
+            text: Arc::new(RecognizedText::from_image(image, submitted.trace)),
+            submitted,
+        };
+        (frame, review)
+    }
+
+    pub fn hint(&self, english: bool) -> &'static str {
+        if self.omitted_blocks.unwrap_or_default() == 0 {
+            return "";
+        }
+        tr(
+            english,
+            "部分保留原文，点「提取文字」看全文",
+            "Some text unchanged. Extract text for full translation.",
+        )
+    }
+
+    #[cfg(test)]
+    pub fn sample(omitted_blocks: usize) -> Self {
+        Self {
+            text: Arc::new(RecognizedText {
+                trace: Default::default(),
+                text: "Alpha Beta".into(),
+                translation: Some("甲 乙".into()),
+                partial: None,
+                lines: vec![bs_core::OcrLine {
+                    text: "Beta".into(),
+                    bounds: bs_core::OcrQuad::from_rect(1., 0., 1., 1.),
+                    confidence: None,
+                }],
+                engine: "test".into(),
+            }),
+            submitted: Default::default(),
+            omitted_blocks: Some(omitted_blocks),
+        }
+    }
 }
 pub(super) enum Outcome {
     Text(ReadyText),
-    Image(CapturedFrame, diagnostics::Trace),
+    Image(CapturedFrame, ReadyText),
 }
 pub(super) type Reply = (u64, super::work::Submission, bool, Result<Outcome>);
 
@@ -97,10 +156,7 @@ impl Jobs {
                         let r = match receive(rx, english).await?.for_display(trace, &frame) {
                             super::CaptureTranslation::Image(r) => r,
                             super::CaptureTranslation::Text(text) => {
-                                return Ok(Outcome::Text(ReadyText {
-                                    text,
-                                    submitted: submitted.clone(),
-                                }));
+                                return Ok(Outcome::Text(ReadyText::new(text, submitted.clone())));
                             }
                         };
                         if (r.translated_width, r.translated_height) != dimensions {
@@ -111,14 +167,8 @@ impl Jobs {
                             )
                             .into());
                         }
-                        Ok(Outcome::Image(
-                            CapturedFrame {
-                                width: r.translated_width,
-                                height: r.translated_height,
-                                rgba: r.translated_rgba,
-                            },
-                            trace,
-                        ))
+                        let (frame, review) = ReadyText::from_image(*r, submitted.clone());
+                        Ok(Outcome::Image(frame, review))
                     } else {
                         let (reply, rx) = oneshot::channel();
                         service
@@ -135,12 +185,9 @@ impl Jobs {
                                     "OCR service stopped. Restart the app.",
                                 )
                             })?;
-                        receive(rx, english).await.map(|text| {
-                            Outcome::Text(ReadyText {
-                                text,
-                                submitted: submitted.clone(),
-                            })
-                        })
+                        receive(rx, english)
+                            .await
+                            .map(|text| Outcome::Text(ReadyText::new(text, submitted.clone())))
                     }
                 };
                 let result = match tokio::runtime::Builder::new_current_thread().build() {

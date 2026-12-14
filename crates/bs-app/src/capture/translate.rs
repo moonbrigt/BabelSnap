@@ -16,28 +16,33 @@ impl CaptureTranslation {
     pub(super) fn for_display(
         self,
         trace: bs_platform::diagnostics::Trace,
-        #[cfg(windows)] original: &CapturedFrame,
+        original: &CapturedFrame,
     ) -> Self {
         match self {
-            Self::Image(image) if image.omitted_blocks != 0 => Self::Text(RecognizedText {
-                trace,
-                text: image.source_text,
-                translation: Some(image.translated_text),
-                #[cfg(windows)]
-                partial: if original.rgba != image.translated_rgba {
-                    Some(Box::new(CapturedFrame {
-                        width: image.translated_width,
-                        height: image.translated_height,
-                        rgba: image.translated_rgba,
-                    }))
-                } else {
-                    None
-                },
-                lines: image.source_lines,
-                #[cfg(windows)]
-                engine: image.ocr_name,
-            }),
+            Self::Image(image)
+                if image.omitted_blocks != 0 && image.translated_rgba == original.rgba =>
+            {
+                Self::Text(RecognizedText::from_image(*image, trace))
+            }
             result => result,
+        }
+    }
+}
+
+impl RecognizedText {
+    pub(super) fn from_image(
+        image: ImageTranslationResult,
+        trace: bs_platform::diagnostics::Trace,
+    ) -> Self {
+        Self {
+            trace,
+            text: image.source_text,
+            translation: Some(image.translated_text),
+            #[cfg(windows)]
+            partial: None,
+            lines: image.source_lines,
+            #[cfg(windows)]
+            engine: image.ocr_name,
         }
     }
 }
@@ -133,15 +138,15 @@ impl AppService {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[test]
-fn omissions_show_the_full_text_and_only_a_genuinely_partial_image() {
+fn only_omissions_without_any_painted_pixels_open_full_text() {
     let source = CapturedFrame {
         width: 2,
         height: 1,
         rgba: vec![255; 8],
     };
-    for changed in [false, true] {
+    for (changed, omitted) in [(false, 2), (true, 1), (true, 0), (false, 0)] {
         let mut pixels = source.rgba.clone();
         if changed {
             pixels[0] = 17;
@@ -156,25 +161,43 @@ fn omissions_show_the_full_text_and_only_a_genuinely_partial_image() {
             translated_width: source.width,
             translated_height: source.height,
             source_text: "Alpha Beta".into(),
-            source_lines: vec![],
+            source_lines: vec![bs_core::OcrLine {
+                text: "Beta".into(),
+                bounds: bs_core::OcrQuad::from_rect(1., 0., 1., 1.),
+                confidence: None,
+            }],
             translated_text: "甲 乙".into(),
-            omitted_blocks: if changed { 1 } else { 2 },
+            omitted_blocks: omitted,
             detected_source_language: "en".into(),
             model_name: "test".into(),
             ocr_name: "test".into(),
             latency_ms: 0,
         };
-        let CaptureTranslation::Text(display) =
-            CaptureTranslation::Image(Box::new(image)).for_display(Default::default(), &source)
-        else {
-            panic!("omissions must show full text");
-        };
-        assert_eq!(display.text, "Alpha Beta");
-        assert_eq!(display.translation.as_deref(), Some("甲 乙"));
-        assert_eq!(display.partial.is_some(), changed);
-        if let Some(frame) = display.partial {
-            assert_eq!((frame.width, frame.height), (source.width, source.height));
-            assert_eq!(frame.rgba, pixels);
+        match CaptureTranslation::Image(Box::new(image)).for_display(Default::default(), &source) {
+            CaptureTranslation::Image(image) => {
+                assert!(changed || omitted == 0);
+                assert_eq!(image.translated_rgba, pixels);
+                assert_eq!(image.omitted_blocks, omitted);
+                assert_eq!(image.translated_text, "甲 乙");
+                #[cfg(windows)]
+                {
+                    let (frame, review) =
+                        super::overlay_jobs::ReadyText::from_image(*image, Default::default());
+                    assert_eq!(frame.rgba, pixels);
+                    assert_eq!(review.text.text, "Alpha Beta");
+                    assert_eq!(review.text.translation.as_deref(), Some("甲 乙"));
+                    assert_eq!(review.text.lines[0].text, "Beta");
+                    assert_eq!(review.text.engine, "test");
+                    assert_eq!(review.hint(false).is_empty(), omitted == 0);
+                }
+            }
+            CaptureTranslation::Text(display) => {
+                assert!(!changed && omitted > 0);
+                assert_eq!(display.text, "Alpha Beta");
+                assert_eq!(display.translation.as_deref(), Some("甲 乙"));
+                #[cfg(windows)]
+                assert!(display.partial.is_none());
+            }
         }
     }
 }

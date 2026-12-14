@@ -3,6 +3,7 @@ use super::{Result, image};
 use super::{
     coordinator::SessionLease,
     native::{hwnd, monitor_scale, wide, work_area},
+    overlay_jobs::ReadyText,
     win_overlay,
 };
 #[cfg(windows)]
@@ -22,6 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 struct PinTranslation {
     original: Arc<CapturedFrame>,
     translated: Option<Arc<CapturedFrame>>,
+    review: Option<ReadyText>,
     showing_translated: bool,
 }
 
@@ -31,6 +33,7 @@ impl PinTranslation {
         Self {
             original,
             translated: None,
+            review: None,
             showing_translated: false,
         }
     }
@@ -55,9 +58,28 @@ impl PinTranslation {
         })
     }
 
-    fn complete(&mut self, translated: CapturedFrame) -> Arc<CapturedFrame> {
+    fn hint(&self, english: bool) -> &'static str {
+        self.review
+            .as_ref()
+            .filter(|_| self.showing_translated)
+            .map_or("", |review| review.hint(english))
+    }
+
+    fn cached_review(&mut self, english: bool) -> Result<Option<(Arc<CapturedFrame>, ReadyText)>> {
+        let Some(review) = &self.review else {
+            return Ok(None);
+        };
+        if let Err(error) = review.submitted.verify(english) {
+            *self = Self::new(self.original.clone());
+            return Err(error);
+        }
+        Ok(Some((self.original.clone(), review.clone())))
+    }
+
+    fn complete(&mut self, translated: CapturedFrame, review: ReadyText) -> Arc<CapturedFrame> {
         let frame = Arc::new(translated);
         self.translated = Some(frame.clone());
+        self.review = Some(review);
         self.showing_translated = true;
         frame
     }
@@ -211,7 +233,7 @@ fn bind_edit(
                             ui.set_is_translated(false);
                             ui.set_can_switch_frame(false);
                         }
-                        ui.set_message("".into());
+                        ui.set_message(translation.borrow().hint(english).into());
                     }
                     Err(e) => ui.set_message(e.into()),
                     Ok(None) => {}
@@ -234,6 +256,8 @@ pub(crate) fn open_frames(
         ModuleId::IoTranslate,
         original,
         translated,
+        #[cfg(windows)]
+        None,
         origin,
         directory,
         sender,
@@ -244,6 +268,7 @@ pub(super) fn open_for(
     module: ModuleId,
     original: CapturedFrame,
     translated: Option<(CapturedFrame, bool)>,
+    #[cfg(windows)] review: Option<ReadyText>,
     origin: IntPoint,
     directory: PathBuf,
     sender: UnboundedSender<Command>,
@@ -269,6 +294,7 @@ pub(super) fn open_for(
         let translation = Rc::new(RefCell::new(PinTranslation {
             original,
             translated,
+            review,
             showing_translated: show_translated,
         }));
         bind_edit(
@@ -527,8 +553,10 @@ fn bind_work(
     });
     let weak = ui.as_weak();
     let close = pending.clone();
+    let closing = translation.clone();
     ui.on_close_pin(move || {
         close.cancel();
+        closing.borrow_mut().review = None;
         if let Some(ui) = weak.upgrade() {
             ui.set_busy(false);
             if let Some(hwnd) = hwnd(ui.window()) {
@@ -549,19 +577,50 @@ fn bind_work(
             if ui.get_busy() {
                 return;
             }
-            if translate && let Some(shown) = translation.borrow_mut().toggle() {
-                ui.set_photo(image::display(&shown));
-                frame.replace(shown);
-                ui.set_is_translated(!ui.get_is_translated());
-                ui.set_message("".into());
-                return;
+            let english = ui.global::<I18n>().get_english();
+            if translate {
+                let mut state = translation.borrow_mut();
+                if let Some(shown) = state.toggle() {
+                    ui.set_photo(image::display(&shown));
+                    frame.replace(shown);
+                    ui.set_is_translated(state.showing_translated);
+                    ui.set_message(state.hint(english).into());
+                    return;
+                }
+            } else {
+                let cached = translation.borrow_mut().cached_review(english);
+                match cached {
+                    Ok(Some((original, review))) => {
+                        if let Err(error) = super::ocr_window::open_review(
+                            original,
+                            &review,
+                            module,
+                            sender.clone(),
+                            english,
+                        ) {
+                            ui.set_message(error.into());
+                        }
+                        return;
+                    }
+                    Err(error) => {
+                        let original = translation.borrow().original.clone();
+                        ui.set_photo(image::display(&original));
+                        frame.replace(original);
+                        ui.set_is_translated(false);
+                        ui.set_can_switch_frame(false);
+                        ui.set_message(error.into());
+                        return;
+                    }
+                    Ok(None) => {}
+                }
             }
-            let snapshot = frame.borrow().clone();
+            // An imported pin can have a translated frame without OCR metadata.
+            // Even then, recognition must use the original pixels.
+            let snapshot = translation.borrow().original.clone();
             let sender = sender.clone();
             let weak = ui.as_weak();
             let translation = translation.clone();
             let frame = frame.clone();
-            let english = ui.global::<I18n>().get_english();
             ui.set_busy(true);
             ui.set_message(
                 if translate {
@@ -595,21 +654,9 @@ fn bind_work(
                         {
                             let r = match r.for_display(trace, &snapshot) {
                                 super::CaptureTranslation::Image(r) => r,
-                                super::CaptureTranslation::Text(mut text) => {
-                                    // Preserve the source and any safely rendered blocks on
-                                    // this pin while the editor shows the complete text.
-                                    if let Some(partial) = text.partial.take() {
-                                        let shown = translation.borrow_mut().complete(*partial);
-                                        ui.set_photo(image::display(&shown));
-                                        frame.replace(shown);
-                                        ui.set_is_translated(true);
-                                        ui.set_can_switch_frame(true);
-                                    }
-                                    super::ocr_window::open_for(
-                                        (*snapshot).clone(),
-                                        text,
-                                        module,
-                                        sender,
+                                super::CaptureTranslation::Text(text) => {
+                                    super::ocr_window::open_shared(
+                                        snapshot, &text, module, sender,
                                     )?
                                     .global::<crate::I18n>()
                                     .set_english(english);
@@ -626,11 +673,8 @@ fn bind_work(
                                 )
                                 .into());
                             }
-                            let shown = translation.borrow_mut().complete(CapturedFrame {
-                                width: r.translated_width,
-                                height: r.translated_height,
-                                rgba: r.translated_rgba,
-                            });
+                            let (pixels, review) = ReadyText::from_image(*r, submitted);
+                            let shown = translation.borrow_mut().complete(pixels, review);
                             ui.set_photo(image::display(&shown));
                             frame.replace(shown);
                             ui.set_is_translated(true);
@@ -651,10 +695,10 @@ fn bind_work(
                         submitted.verify(english)?;
                         if let Some(ui) = weak.upgrade()
                             && ui.window().is_visible()
-                            && Arc::ptr_eq(&snapshot, &frame.borrow())
+                            && Arc::ptr_eq(&snapshot, &translation.borrow().original)
                         {
                             let english = ui.global::<crate::I18n>().get_english();
-                            super::ocr_window::open_for((*snapshot).clone(), text, module, sender)?
+                            super::ocr_window::open_shared(snapshot, &text, module, sender)?
                                 .global::<crate::I18n>()
                                 .set_english(english);
                         }
@@ -664,7 +708,12 @@ fn bind_work(
                 .await;
                 if let Some(ui) = weak.upgrade() {
                     ui.set_busy(false);
-                    ui.set_message(result.err().unwrap_or_default().into());
+                    ui.set_message(
+                        result
+                            .err()
+                            .unwrap_or_else(|| translation.borrow().hint(english).into())
+                            .into(),
+                    );
                 }
             });
             if job.is_err() {
@@ -692,6 +741,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn extract_reuses_the_pin_review_without_resubmitting_pixels() {
+        use slint::platform::{
+            self, Platform, WindowAdapter, software_renderer::MinimalSoftwareWindow,
+        };
+        use std::cell::Cell;
+
+        struct Windows(Rc<Cell<usize>>);
+        impl Platform for Windows {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                self.0.set(self.0.get() + 1);
+                Ok(MinimalSoftwareWindow::new(Default::default()))
+            }
+        }
+
+        let count = Rc::new(Cell::new(0));
+        platform::set_platform(Box::new(Windows(count.clone()))).unwrap();
+        let original = Arc::new(CapturedFrame {
+            width: 2,
+            height: 1,
+            rgba: vec![255; 8],
+        });
+        let mut partial = (*original).clone();
+        partial.rgba[0] = 12;
+        let mut state = PinTranslation::new(original.clone());
+        let shown = state.complete(partial, ReadyText::sample(1));
+        let state = Rc::new(RefCell::new(state));
+        let pin = PinWindow::new().unwrap();
+        let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        bind_work(
+            &pin,
+            ModuleId::Capture,
+            Rc::new(RefCell::new(shown)),
+            state.clone(),
+            sender.clone(),
+        );
+        let before = count.get();
+        pin.invoke_extract();
+        assert_eq!(count.get(), before + 1);
+        assert!(!pin.get_busy());
+        assert!(requests.try_recv().is_err());
+        let (frame, review) = state.borrow_mut().cached_review(false).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&frame, &original));
+        let ui = crate::capture::ocr_window::open_review(
+            frame,
+            &review,
+            ModuleId::Capture,
+            sender,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ui.get_source_text(), "Alpha Beta");
+        assert_eq!(ui.get_content(), "甲 乙");
+        assert_eq!(ui.get_engine_label(), "test");
+        assert!(ui.get_reading_translation());
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn invalidated_review_restores_the_original_for_an_explicit_retry() {
+        let original = Arc::new(CapturedFrame {
+            width: 1,
+            height: 1,
+            rgba: vec![255; 4],
+        });
+        let mut pin = PinTranslation::new(original.clone());
+        let review = ReadyText::sample(1);
+        let submitted = review.submitted.clone();
+        let mut translated = (*original).clone();
+        translated.rgba[0] = 0;
+        pin.complete(translated, review);
+        submitted.cancel_for_test();
+        assert!(pin.cached_review(true).is_err());
+        assert!(pin.cached_review(true).unwrap().is_none());
+        assert!(pin.toggle().is_none());
+        assert!(Arc::ptr_eq(&pin.original, &original));
+        assert!(!pin.showing_translated);
+    }
+
+    #[test]
     fn pin_translation_is_reused_and_only_an_actual_edit_invalidates_it() {
         let sample = |color| CapturedFrame {
             width: 1,
@@ -704,12 +834,17 @@ mod tests {
         let mut translate = |pin: &mut PinTranslation| {
             pin.toggle().unwrap_or_else(|| {
                 requests += 1;
-                pin.complete(sample(78))
+                pin.complete(sample(78), ReadyText::sample(1))
             })
         };
         assert_eq!(pin.label(false), "翻译图片");
         assert_eq!(pin.label(true), "Translate image");
         let translated = translate(&mut pin);
+        assert!(pin.hint(false).contains("提取文字"));
+        let (source, review) = pin.cached_review(false).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&source, &original));
+        assert_eq!(review.text.translation.as_deref(), Some("甲 乙"));
+        assert_eq!(review.text.lines[0].text, "Beta");
         assert_eq!(pin.label(false), "查看原图");
         assert_eq!(pin.label(true), "Show original");
         assert!(Arc::ptr_eq(&translate(&mut pin), &original));
@@ -717,9 +852,12 @@ mod tests {
         assert_eq!(pin.label(true), "Show translation");
         assert!(Arc::ptr_eq(&translate(&mut pin), &translated));
         assert!(pin.apply_edit(&translated, sample(78)).is_none());
+        assert!(pin.cached_review(false).unwrap().is_some());
         assert!(Arc::ptr_eq(&translate(&mut pin), &original));
         assert!(Arc::ptr_eq(&translate(&mut pin), &translated));
         assert!(pin.apply_edit(&translated, sample(120)).is_some());
+        assert!(pin.cached_review(false).unwrap().is_none());
+        assert!(pin.hint(false).is_empty());
         assert_eq!(pin.label(false), "翻译图片");
         assert!(!Arc::ptr_eq(&translate(&mut pin), &translated));
         assert_eq!(requests, 2);
