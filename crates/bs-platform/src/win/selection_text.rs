@@ -171,6 +171,18 @@ fn refresh_focus_after_release<E>(
     Err(FocusIssue::UiaFocusMissing)
 }
 
+// Use provider timeouts even on the blocking acquisition worker. A stalled
+// provider must not indefinitely hold the serial clipboard permit.
+fn automation() -> Option<IUIAutomation> {
+    unsafe {
+        let client: IUIAutomation2 =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        client.SetConnectionTimeout(300).ok()?;
+        client.SetTransactionTimeout(300).ok()?;
+        Some(client.into())
+    }
+}
+
 struct Focus {
     automation: Option<IUIAutomation>,
     target: SelectionTarget,
@@ -337,7 +349,11 @@ impl Focus {
             let ranges = pattern.GetSelection().ok()?;
             let mut texts = Vec::new();
             let count = ranges.Length().ok()?;
+            let deadline = Instant::now() + Duration::from_millis(750);
             for i in 0..count {
+                if !current() || Instant::now() >= deadline {
+                    return Some(SelectionRead::Stale);
+                }
                 let range = ranges.GetElement(i).ok()?;
                 if range
                     .CompareEndpoints(
@@ -364,6 +380,9 @@ impl Focus {
                 return Some(SelectionRead::Stale);
             }
             for i in 0..count {
+                if !current() || Instant::now() >= deadline {
+                    return Some(SelectionRead::Stale);
+                }
                 if !ranges
                     .GetElement(i)
                     .ok()?
@@ -481,7 +500,7 @@ pub fn acquire_selected_text_with_progress(
             .ok()
             .map(|_| Apartment)
     };
-    let automation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
+    let automation = automation();
     init.finish(
         "uia_init",
         if automation.is_some() {

@@ -4,6 +4,8 @@ use bs_core::{
 };
 use std::{sync::Arc, time::Instant};
 
+#[cfg(windows)]
+pub const SELECTION_COPY_MISSED: &str = "目标应用未提供新的剪贴板内容";
 pub const SELECTION_CLIPBOARD_TOO_LARGE: &str = "剪贴板内容过大，已保留原内容";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +26,7 @@ pub struct SelectionSample {
     pub point: IntPoint,
     pub time: Instant,
     pub clipboard_sequence: u32,
-    /// Captured synchronously at mouse-up, before dispatch to the worker.
+    /// Bound to the press generation and foreground frame sampled at mouse-up.
     #[cfg(windows)]
     pub focus: Option<SelectionFocus>,
 }

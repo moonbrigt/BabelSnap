@@ -1,11 +1,21 @@
-use super::selection_apps::{foreground_target, invalidate_drag, sample, target};
-use crate::{PlatformError, SelectionCallback, SelectionTarget};
+use super::selection_apps::{client_target, invalidate_drag, press_generation, target};
+use crate::{PlatformError, SelectionCallback, SelectionFocus, SelectionSample, SelectionTarget};
 use bs_core::{
     HoldModifier, IntPoint, SelectionSettings, SelectionTriggerMode, selection::SelectionInput,
 };
-use std::{cell::RefCell, ptr::null_mut, sync::mpsc, thread};
+use std::{
+    cell::RefCell,
+    ptr::null_mut,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::{
-    Foundation::POINT,
+    Foundation::HWND,
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
@@ -13,8 +23,6 @@ use windows_sys::Win32::{
 struct Context {
     callback: SelectionCallback,
     modifier: HoldModifier,
-    mode: SelectionTriggerMode,
-    c_down: bool,
     drag_target: Option<SelectionTarget>,
     modifier_down: [Option<bool>; 3],
 }
@@ -74,7 +82,46 @@ impl Context {
         ))
     }
 }
-thread_local! {static CONTEXT:RefCell<Option<Context>>=const{RefCell::new(None)};}
+enum RawInput {
+    Button(u32, [bool; 3]),
+    Modifier(u16, bool),
+    Copy(u32),
+}
+
+struct Event {
+    input: RawInput,
+    point: IntPoint,
+    time: Instant,
+    foreground: isize,
+    focus: Option<SelectionFocus>,
+}
+
+struct Hook {
+    sender: mpsc::Sender<Event>,
+    modifier: HoldModifier,
+    mode: SelectionTriggerMode,
+    c_down: bool,
+}
+
+impl Hook {
+    fn send(&self, input: RawInput, point: IntPoint) {
+        let _ = self.sender.send(Event {
+            point,
+            time: Instant::now(),
+            foreground: unsafe { GetForegroundWindow() } as isize,
+            // AutoOnSelect has no keyboard hook to notice Tab after mouse-up.
+            // Capture only native identity here. Hit testing stays on the resolver.
+            focus: if matches!(input, RawInput::Button(WM_LBUTTONUP, _)) {
+                SelectionFocus::at_release()
+            } else {
+                None
+            },
+            input,
+        });
+    }
+}
+
+thread_local! {static CONTEXT:RefCell<Option<Hook>>=const{RefCell::new(None)};}
 fn held(key: u16) -> bool {
     unsafe { GetAsyncKeyState(key as i32) < 0 }
 }
@@ -85,12 +132,85 @@ fn modifier_keys(modifier: HoldModifier) -> [u16; 3] {
         HoldModifier::Shift => [VK_SHIFT, VK_LSHIFT, VK_RSHIFT],
     }
 }
-fn mouse_target(pt: POINT) -> SelectionTarget {
-    let pointer = target(unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) });
-    if pointer.window == 0 || pointer.pid == 0 {
-        return foreground_target();
+impl Context {
+    fn endpoint(
+        &mut self,
+        message: u32,
+        pointer: Option<SelectionTarget>,
+        down: [bool; 3],
+    ) -> (SelectionInput, SelectionTarget) {
+        if let Some(pointer) = pointer {
+            return (self.button(message, pointer, down), pointer);
+        }
+        // An invalid down must still retire pending acquisition and click history.
+        self.drag_target = None;
+        let input = if message == WM_LBUTTONUP {
+            SelectionInput::Interrupted
+        } else {
+            SelectionInput::OtherButtonDown
+        };
+        (input, SelectionTarget { window: 0, pid: 0 })
     }
-    pointer
+
+    fn release(
+        &mut self,
+        pointer: Option<SelectionTarget>,
+        down: [bool; 3],
+        captured: Option<SelectionFocus>,
+        current: Option<SelectionFocus>,
+    ) -> (SelectionInput, SelectionTarget) {
+        let verified = pointer.filter(|_| {
+            matches!((captured, current), (Some(a), Some(b)) if a.control == b.control && a.press == b.press)
+        });
+        self.endpoint(WM_LBUTTONUP, verified, down)
+    }
+
+    fn dispatch(&mut self, event: Event) {
+        let Event {
+            input,
+            point,
+            time,
+            foreground,
+            focus,
+        } = event;
+        let mut clipboard_sequence = 0;
+        let (input, target) = match input {
+            RawInput::Button(message, down) => {
+                let pointer = if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP)
+                    && time.elapsed() < Duration::from_millis(100)
+                {
+                    client_target(point)
+                } else {
+                    None
+                };
+                if message == WM_LBUTTONUP {
+                    let current =
+                        SelectionFocus::capture(target(foreground as HWND), press_generation());
+                    self.release(pointer, down, focus, current)
+                } else {
+                    self.endpoint(message, pointer, down)
+                }
+            }
+            RawInput::Modifier(key, pressed) => {
+                let Some(event) = self.modifier_event(key, pressed) else {
+                    return;
+                };
+                event
+            }
+            RawInput::Copy(seq) => {
+                clipboard_sequence = seq;
+                (SelectionInput::Copy, target(foreground as HWND))
+            }
+        };
+        (self.callback)(SelectionSample {
+            target,
+            input,
+            point,
+            time,
+            focus,
+            clipboard_sequence,
+        });
+    }
 }
 
 unsafe extern "system" fn mouse(code: i32, msg: usize, data: isize) -> isize {
@@ -106,7 +226,6 @@ unsafe extern "system" fn mouse(code: i32, msg: usize, data: isize) -> isize {
                 if msg as u32 != WM_LBUTTONUP {
                     invalidate_drag();
                 }
-                let target = mouse_target(ev.pt);
                 let down = if c.mode == SelectionTriggerMode::HoldModifierDrag
                     && matches!(msg as u32, WM_LBUTTONDOWN | WM_LBUTTONUP)
                 {
@@ -115,8 +234,10 @@ unsafe extern "system" fn mouse(code: i32, msg: usize, data: isize) -> isize {
                 } else {
                     [false; 3]
                 };
-                let input = c.button(msg as u32, target, down);
-                (c.callback)(sample(target, input, IntPoint::new(ev.pt.x, ev.pt.y)));
+                c.send(
+                    RawInput::Button(msg as u32, down),
+                    IntPoint::new(ev.pt.x, ev.pt.y),
+                );
             }
         });
     }
@@ -130,28 +251,30 @@ unsafe extern "system" fn keyboard(code: i32, msg: usize, data: isize) -> isize 
                 let Some(c) = ctx else { return };
                 let up = matches!(msg as u32, WM_KEYUP | WM_SYSKEYUP);
                 let key = ev.vkCode as u16;
+                if !up && matches!(key, VK_C | VK_INSERT | VK_X) && held(VK_CONTROL) {
+                    super::selection_clipboard::user_copy();
+                }
                 if !up && key == VK_TAB && c.mode == SelectionTriggerMode::HoldModifierDrag {
                     invalidate_drag();
                 }
-                let (input, target) = match c.mode {
+                let input = match c.mode {
                     SelectionTriggerMode::DoubleCtrlC if key == VK_C => {
                         let first = !c.c_down;
                         c.c_down = !up;
                         if up || !first || !held(VK_CONTROL) || held(VK_MENU) || held(VK_SHIFT) {
                             return;
                         }
-                        (SelectionInput::Copy, foreground_target())
+                        RawInput::Copy(super::selection_clipboard::sequence())
                     }
-                    SelectionTriggerMode::HoldModifierDrag => {
-                        let Some(event) = c.modifier_event(key, !up) else {
-                            return;
-                        };
-                        event
+                    SelectionTriggerMode::HoldModifierDrag
+                        if key == VK_TAB || modifier_keys(c.modifier).contains(&key) =>
+                    {
+                        RawInput::Modifier(key, !up)
                     }
                     _ => return,
                 };
                 if let Some(p) = crate::cursor_position() {
-                    (c.callback)(sample(target, input, p));
+                    c.send(input, p);
                 }
             });
         }
@@ -161,6 +284,8 @@ unsafe extern "system" fn keyboard(code: i32, msg: usize, data: isize) -> isize 
 pub(crate) struct Worker {
     tid: u32,
     join: Option<thread::JoinHandle<()>>,
+    resolver: Option<thread::JoinHandle<()>>,
+    stopping: Arc<AtomicBool>,
     pub mouse: bool,
     pub keyboard: bool,
 }
@@ -174,19 +299,36 @@ impl Worker {
         let modifier = s.hold_modifier;
         let need_mouse = matches!(mode, HoldModifierDrag | SelectionHoverIcon | AutoOnSelect);
         let need_key = matches!(mode, HoldModifierDrag | DoubleCtrlC);
+        let (sender, events) = mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = stopping.clone();
+        let resolver = thread::Builder::new()
+            .name("selection-resolver".into())
+            .spawn(move || {
+                let mut context = Context {
+                    callback,
+                    modifier,
+                    drag_target: None,
+                    modifier_down: [None; 3],
+                };
+                for event in events {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    context.dispatch(event);
+                }
+            })?;
         let (tx, rx) = mpsc::sync_channel(1);
         let join = thread::Builder::new()
             .name("selection-hooks".into())
             .spawn(move || unsafe {
                 let mut msg = MSG::default();
                 PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
-                CONTEXT.set(Some(Context {
-                    callback,
+                CONTEXT.set(Some(Hook {
+                    sender,
                     modifier,
                     mode,
                     c_down: false,
-                    drag_target: None,
-                    modifier_down: [None; 3],
                 }));
                 let module = GetModuleHandleW(std::ptr::null());
                 let m = if need_mouse {
@@ -218,22 +360,29 @@ impl Worker {
             Ok(Self {
                 tid,
                 join: Some(join),
+                resolver: Some(resolver),
+                stopping,
                 mouse: need_mouse,
                 keyboard: need_key,
             })
         } else {
             let _ = join.join();
+            let _ = resolver.join();
             Err(PlatformError::Unavailable("无法安装划词监听"))
         }
     }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
         unsafe {
             PostThreadMessageW(self.tid, WM_QUIT, 0, 0);
         }
         if let Some(j) = self.join.take() {
             let _ = j.join();
+        }
+        if let Some(resolver) = self.resolver.take() {
+            let _ = resolver.join();
         }
     }
 }
@@ -242,7 +391,66 @@ impl Drop for Worker {
 mod tests {
     use super::*;
     use bs_core::selection::{ForegroundAppInfo, GestureMiss, SelectionTriggerStateMachine};
-    use std::sync::Arc;
+    #[test]
+    fn auto_selection_cannot_rebind_to_a_sibling_after_mouse_up() {
+        let frame = SelectionTarget { window: 1, pid: 10 };
+        let focus = |window, press| SelectionFocus {
+            control: SelectionTarget {
+                window,
+                pid: frame.pid,
+            },
+            press,
+        };
+        let mut c = Context {
+            callback: Arc::new(|_| {}),
+            modifier: HoldModifier::Ctrl,
+            drag_target: None,
+            modifier_down: [None; 3],
+        };
+        let original = Some(focus(2, 7));
+        for (release, current) in [
+            (original, Some(focus(3, 7))), // Tab to another field, no new mouse press
+            (original, Some(focus(2, 8))),
+            (original, None),
+            (None, original),
+            (None, None),
+        ] {
+            c.button(WM_LBUTTONDOWN, frame, [false; 3]);
+            let (input, _) = c.release(Some(frame), [false; 3], release, current);
+            assert_eq!(input, SelectionInput::Interrupted);
+            assert!(c.drag_target.is_none());
+        }
+        c.button(WM_LBUTTONDOWN, frame, [false; 3]);
+        assert_eq!(
+            c.release(Some(frame), [false; 3], original, original),
+            (SelectionInput::Up { held: false }, frame)
+        );
+    }
+
+    #[test]
+    fn either_non_client_endpoint_breaks_the_drag_and_the_next_client_drag_works() {
+        let target = SelectionTarget { window: 1, pid: 10 };
+        let held = [false, true, false];
+        let mut c = Context {
+            callback: Arc::new(|_| {}),
+            modifier: HoldModifier::Ctrl,
+            drag_target: None,
+            modifier_down: [None; 3],
+        };
+        for (start, end) in [(None, Some(target)), (Some(target), None), (None, None)] {
+            c.endpoint(WM_LBUTTONDOWN, start, held);
+            assert_eq!(
+                c.endpoint(WM_LBUTTONUP, end, held).0,
+                SelectionInput::Interrupted
+            );
+            assert!(c.drag_target.is_none());
+        }
+        c.endpoint(WM_LBUTTONDOWN, Some(target), held);
+        assert_eq!(
+            c.endpoint(WM_LBUTTONUP, Some(target), held).0,
+            SelectionInput::Up { held: true }
+        );
+    }
 
     #[test]
     fn a_focus_switch_or_competing_button_during_drag_cannot_retarget_the_release() {
@@ -251,8 +459,6 @@ mod tests {
         let mut c = Context {
             callback: Arc::new(|_| {}),
             modifier: HoldModifier::Ctrl,
-            mode: SelectionTriggerMode::HoldModifierDrag,
-            c_down: false,
             drag_target: None,
             modifier_down: [None; 3],
         };
@@ -292,8 +498,6 @@ mod tests {
             let mut context = Context {
                 callback: Arc::new(|_| {}),
                 modifier,
-                mode: SelectionTriggerMode::HoldModifierDrag,
-                c_down: false,
                 drag_target: None,
                 modifier_down: [None; 3],
             };
@@ -358,8 +562,6 @@ mod tests {
             let mut context = Context {
                 callback: Arc::new(|_| {}),
                 modifier: HoldModifier::Ctrl,
-                mode: SelectionTriggerMode::HoldModifierDrag,
-                c_down: false,
                 drag_target: None,
                 modifier_down: [None; 3],
             };
