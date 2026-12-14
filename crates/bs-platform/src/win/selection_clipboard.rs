@@ -4,6 +4,7 @@ use crate::{
 };
 use std::{
     ptr::{null, null_mut},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -13,6 +14,8 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 type Result<T> = std::result::Result<T, PlatformError>;
+const FORMAT_LIMIT: usize = 16 * 1024 * 1024;
+const FORMAT_COUNT_LIMIT: usize = 128;
 const SNAPSHOT_LIMIT: usize = 32 * 1024 * 1024;
 const GMEM_INVALID_HANDLE: u32 = 0x8000;
 
@@ -25,10 +28,11 @@ impl Open {
         (unsafe { OpenClipboard(hwnd) } != 0).then(|| Self)
     }
     fn new(hwnd: HWND) -> Result<Self> {
-        Self::retry(hwnd, 40)
+        Self::retry(hwnd, Duration::from_millis(200))
     }
-    fn retry(hwnd: HWND, attempts: usize) -> Result<Self> {
-        for _ in 0..attempts {
+    fn retry(hwnd: HWND, budget: Duration) -> Result<Self> {
+        let deadline = Instant::now() + budget;
+        while Instant::now() < deadline {
             if let Some(open) = Self::try_once(hwnd) {
                 return Ok(open);
             }
@@ -78,6 +82,54 @@ impl Drop for Owner {
     }
 }
 struct Format(u32, HGLOBAL);
+impl Format {
+    fn allocate(fmt: u32, bytes: usize) -> Result<Self> {
+        let data = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes) };
+        if data.is_null() {
+            Err(failed())
+        } else {
+            Ok(Self(fmt, data))
+        }
+    }
+
+    // Only borrow the source handle while the clipboard is open. Duplicate all
+    // bytes (including embedded NULs) before disturbing the original owner.
+    fn duplicate(fmt: u32, source: HGLOBAL, total: &mut usize) -> Result<Self> {
+        if source.is_null() || unsafe { GlobalFlags(source) } == GMEM_INVALID_HANDLE {
+            return Err(failed());
+        }
+        let size = unsafe { GlobalSize(source) };
+        reserve_bytes(total, size)?;
+        let copy = Self::allocate(fmt, size)?;
+        unsafe {
+            let src = GlobalLock(source);
+            if src.is_null() {
+                return Err(failed());
+            }
+            let dst = GlobalLock(copy.1);
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst.cast::<u8>(), size);
+                GlobalUnlock(copy.1);
+            }
+            GlobalUnlock(source);
+            if dst.is_null() {
+                return Err(failed());
+            }
+        }
+        Ok(copy)
+    }
+}
+
+fn reserve_bytes(total: &mut usize, size: usize) -> Result<()> {
+    if size == 0 {
+        return Err(failed());
+    }
+    if size > FORMAT_LIMIT || size > SNAPSHOT_LIMIT.saturating_sub(*total) {
+        return Err(PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE));
+    }
+    *total += size;
+    Ok(())
+}
 impl Drop for Format {
     fn drop(&mut self) {
         if !self.1.is_null() {
@@ -90,8 +142,23 @@ impl Drop for Format {
 fn is_hglobal_format(fmt: u32) -> bool {
     matches!(
         u16::try_from(fmt).ok(),
-        Some(CF_TEXT | CF_OEMTEXT | CF_DIB | CF_UNICODETEXT | CF_HDROP | CF_LOCALE | CF_DIBV5)
-            | Some(0xC000..=0xFFFF)
+        Some(
+            CF_TEXT
+                | CF_OEMTEXT
+                | CF_DIB
+                | CF_UNICODETEXT
+                | CF_HDROP
+                | CF_LOCALE
+                | CF_DIBV5
+                | CF_SYLK
+                | CF_DIF
+                | CF_TIFF
+                | CF_PENDATA
+                | CF_RIFF
+                | CF_WAVE
+                | CF_DSPTEXT
+                | CF_GDIOBJFIRST..=CF_GDIOBJLAST
+        ) | Some(0xC000..=0xFFFF)
     )
 }
 
@@ -126,67 +193,102 @@ impl Snapshot {
             }
         });
         let mut bytes = 0usize;
-        Self::collect(offered, |fmt| unsafe {
-            if requires_live_owner(fmt) {
+        let start = Instant::now();
+        let mut snapshot = Self::collect(offered, |fmt| unsafe {
+            if start.elapsed() >= Duration::from_millis(200) || requires_live_owner(fmt) {
                 return Ok(None);
             }
-            let data = GetClipboardData(fmt);
-            if data.is_null() || GlobalFlags(data) == GMEM_INVALID_HANDLE {
-                return Ok(None);
-            }
-            let size = GlobalSize(data);
-            if size == 0 {
-                return Ok(None);
-            }
-            bytes = bytes.saturating_add(size);
-            if bytes > SNAPSHOT_LIMIT {
-                return Err(PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE));
-            }
-            let duplicate = OleDuplicateData(data, fmt as u16, GMEM_MOVEABLE);
-            if duplicate.is_null() {
+            Format::duplicate(fmt, GetClipboardData(fmt), &mut bytes).map(Some)
+        })?;
+        if start.elapsed() >= Duration::from_millis(200) {
+            return Err(failed());
+        }
+        snapshot.exclude_history(|| unsafe {
+            RegisterClipboardFormatW(windows_sys::core::w!(
+                "ExcludeClipboardContentFromMonitorProcessing"
+            ))
+        })?;
+        Ok(snapshot)
+    }
+
+    // Only mark our own restore, never a direct user copy or an OCR write.
+    // Preallocate before SendInput and keep an originally empty clipboard empty.
+    fn exclude_history(&mut self, register: impl FnOnce() -> u32) -> Result<()> {
+        if !self.0.is_empty() {
+            let marker = register();
+            if marker == 0 {
                 return Err(failed());
             }
-            Ok(Some(Format(fmt, duplicate)))
-        })
+            if !self.0.iter().any(|f| f.0 == marker) {
+                self.0.push(Format::allocate(marker, size_of::<u32>())?);
+            }
+        }
+        Ok(())
     }
     fn collect(
         offered: impl IntoIterator<Item = Result<u32>>,
         mut duplicate: impl FnMut(u32) -> Result<Option<Format>>,
     ) -> Result<Self> {
-        let mut empty = true;
-        let mut formats = Vec::new();
-        for item in offered {
-            empty = false;
+        let mut ids = Vec::new();
+        let mut dib = false;
+        for (index, item) in offered.into_iter().enumerate() {
+            if index >= FORMAT_COUNT_LIMIT {
+                return Err(PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE));
+            }
             let fmt = item?;
+            // USER32 lists synthesized bitmap views after the source DIB.
+            // Never request a GDI conversion, or accept a bitmap-first payload.
+            if dib && fmt == u32::from(CF_BITMAP) {
+                continue;
+            }
+            dib |= fmt == u32::from(CF_DIB) || fmt == u32::from(CF_DIBV5);
             // A text preview does not make a mixed payload restorable. Refuse the
             // entire transaction before injecting Ctrl+C if any format is lost.
             if !is_hglobal_format(fmt) {
                 return Err(failed());
             }
-            formats.push(duplicate(fmt)?.ok_or_else(failed)?);
+            ids.push(fmt);
         }
         // Restoring an empty snapshot clears the clipboard. Only do this if it
         // really was empty. CF_LOCALE alone cannot reconstruct the payload.
-        if !empty && formats.iter().all(|f| f.0 == u32::from(CF_LOCALE)) {
+        if !ids.is_empty() && ids.iter().all(|&id| id == u32::from(CF_LOCALE)) {
             return Err(failed());
+        }
+        // Preflight the whole list before requesting any delayed rendering.
+        let mut formats = Vec::with_capacity(ids.len());
+        for fmt in ids {
+            formats.push(duplicate(fmt)?.ok_or_else(failed)?);
         }
         Ok(Self(formats))
     }
-    fn restore(mut self, _open: &Open) -> Result<()> {
-        unsafe {
-            if EmptyClipboard() == 0 {
-                return Err(failed());
-            }
-            let mut ok = true;
-            for f in &mut self.0 {
+    fn restore(self, _open: &Open) -> Result<()> {
+        self.publish(
+            || unsafe { EmptyClipboard() != 0 },
+            |f| unsafe {
                 if SetClipboardData(f.0, f.1).is_null() {
-                    ok = false
-                } else {
-                    f.1 = null_mut()
+                    return false;
                 }
-            }
-            if ok { Ok(()) } else { Err(failed()) }
+                f.1 = null_mut(); // USER32 owns this allocation now.
+                true
+            },
+        )
+    }
+
+    fn publish(
+        mut self,
+        empty: impl FnOnce() -> bool,
+        mut set: impl FnMut(&mut Format) -> bool,
+    ) -> Result<()> {
+        if !empty() {
+            return Err(failed());
         }
+        // SetClipboardData isn't transactional. Still publish every remaining
+        // format on failure. Drop frees only the handles we didn't transfer.
+        let mut ok = true;
+        for format in &mut self.0 {
+            ok &= set(format);
+        }
+        if ok { Ok(()) } else { Err(failed()) }
     }
 }
 pub fn sequence() -> u32 {
@@ -203,12 +305,7 @@ pub fn write_clipboard_if_unchanged(expected: u32, text: &str) -> Result<bool> {
     let owner = Owner::new()?;
     let words: Vec<_> = text.encode_utf16().chain([0]).collect();
     let bytes = std::mem::size_of_val(words.as_slice());
-    let data = Format(u32::from(CF_UNICODETEXT), unsafe {
-        GlobalAlloc(GMEM_MOVEABLE, bytes)
-    });
-    if data.1.is_null() {
-        return Err(failed());
-    }
+    let data = Format::allocate(u32::from(CF_UNICODETEXT), bytes)?;
     // Format owns this allocation until SetClipboardData transfers ownership to USER32.
     unsafe {
         let dst = GlobalLock(data.1);
@@ -227,7 +324,51 @@ pub fn write_clipboard_if_unchanged(expected: u32, text: &str) -> Result<bool> {
 }
 
 fn owner_matches(_open: &Open, source: SelectionTarget) -> bool {
-    source.pid != 0 && target(unsafe { GetClipboardOwner() }).pid == source.pid
+    let owner = unsafe { GetClipboardOwner() };
+    let frame = unsafe { GetAncestor(owner, GA_ROOT) };
+    let visible = !frame.is_null() && unsafe { IsWindowVisible(frame) } != 0;
+    owned_by_source(source, target(owner).pid, visible.then_some(frame as isize))
+}
+
+fn owned_by_source(source: SelectionTarget, pid: u32, visible_frame: Option<isize>) -> bool {
+    // Hidden clipboard helpers are common. A visible sibling document, even
+    // within the same process, is never a valid source for this gesture.
+    source.pid != 0
+        && source.pid == pid
+        && visible_frame.is_none_or(|window| window == source.window)
+}
+
+// Observe competing physical copy shortcuts when the keyboard hook is active.
+// Do not install a hook in modes which do not use one.
+static USER_COPY: AtomicU64 = AtomicU64::new(0);
+pub(super) fn user_copy() {
+    USER_COPY.fetch_add(1, Ordering::SeqCst);
+}
+
+fn inject_copy(mut send: impl FnMut(&[INPUT]) -> u32) -> Result<bool> {
+    let keys = [
+        key(VK_CONTROL, false),
+        key(VK_C, false),
+        key(VK_C, true),
+        key(VK_CONTROL, true),
+    ];
+    let sent = send(&keys);
+    match sent {
+        1 | 3 => {
+            send(&keys[3..]);
+        }
+        2 => {
+            send(&keys[2..]);
+        }
+        _ => {}
+    }
+    // A partial batch may have delivered C-down. Restore in that case, but
+    // never translate. With only Ctrl-down, no copy can belong to this batch.
+    match sent {
+        4 => Ok(true),
+        2 | 3 => Ok(false),
+        _ => Err(PlatformError::Unavailable(crate::SELECTION_COPY_MISSED)),
+    }
 }
 fn read_text(_open: &Open) -> Option<String> {
     unsafe {
@@ -319,6 +460,9 @@ pub(super) fn direct(
         return Ok(None);
     }
     let text = read_text(&open);
+    if sequence() != seq || !owner_matches(&open, target) {
+        return Ok(None);
+    }
     drop(open);
     if text.is_some() && !safe()? {
         return Ok(None);
@@ -337,58 +481,66 @@ fn key(vk: u16, up: bool) -> INPUT {
         },
     }
 }
+// Opening may have retried for long enough to outlive the request. Check
+// eligibility under the lock before even enumerating a delayed format.
+fn prepare_copy<L>(
+    open: impl FnOnce() -> Result<L>,
+    safe: impl FnOnce() -> Result<bool>,
+    sequence: impl FnOnce() -> u32,
+    capture: impl FnOnce(&L) -> Result<Snapshot>,
+) -> Result<Option<(Snapshot, u32)>> {
+    let lock = open()?;
+    if !safe()? {
+        return Ok(None);
+    }
+    let before = sequence();
+    if before == 0 {
+        return Ok(None);
+    }
+    Ok(Some((capture(&lock)?, before)))
+}
+
 fn complete_copy(
+    before: u32,
     expected: u32,
-    current: u32,
-    source_owns_clipboard: bool,
+    current: impl Fn() -> (u32, bool),
+    foreground: impl Fn() -> bool,
     read: impl FnOnce() -> Result<Option<String>>,
     restore: impl FnOnce() -> Result<()>,
 ) -> Result<Option<String>> {
-    if current != expected || !source_owns_clipboard {
+    if before == 0 || expected == 0 || expected == before || current() != (expected, true) {
         return Ok(None);
     }
-    let text = read();
+    // Losing focus revokes permission to read, not responsibility for
+    // restoring the clipboard while this exact copy is still current.
+    let text = if foreground() { read() } else { Ok(None) };
+    // A delayed renderer can change the sequence even under OpenClipboard.
+    // Recheck immediately before EmptyClipboard, including on cancellation.
+    if current() != (expected, true) {
+        return Ok(None);
+    }
     restore()?;
     text
 }
 
 pub(super) fn copy(t: SelectionTarget, safe: &dyn Fn() -> Result<bool>) -> Result<Option<String>> {
     let owner = Owner::new()?;
-    let (snapshot, before) = {
-        let open = Open::new(owner.0)?;
-        if !safe()? {
-            return Ok(None);
-        }
-        (Snapshot::capture(&open)?, sequence())
+    let Some((snapshot, before)) =
+        prepare_copy(|| Open::new(owner.0), safe, sequence, Snapshot::capture)?
+    else {
+        return Ok(None);
     };
-    if !safe()? || before == 0 || before != sequence() || super::selection_text::conflicting_keys()
-    {
+    let user_copy = USER_COPY.load(Ordering::SeqCst);
+    if !safe()? || super::selection_text::conflicting_keys() || before != sequence() {
         selection_diag::Timer::start().finish(
             "clipboard_copy_skip",
             "unsafe_or_sequence_changed_or_keys_down",
         );
         return Ok(None);
     }
-    let keys = [
-        key(VK_CONTROL, false),
-        key(VK_C, false),
-        key(VK_C, true),
-        key(VK_CONTROL, true),
-    ];
-    let sent = unsafe { SendInput(4, keys.as_ptr(), size_of::<INPUT>() as _) };
-    if sent == 0 {
-        return Err(failed());
-    }
-    if sent < 4 {
-        let release = if sent == 2 { &keys[2..] } else { &keys[3..] };
-        unsafe {
-            SendInput(
-                release.len() as _,
-                release.as_ptr(),
-                size_of::<INPUT>() as _,
-            );
-        }
-    }
+    let complete = inject_copy(|keys| unsafe {
+        SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as _)
+    })?;
     // After injection, finish the transaction even if this request has been superseded.
     let wait = selection_diag::Timer::start();
     let (seq, open) = if let Ok(copy) = wait_change(
@@ -403,18 +555,22 @@ pub(super) fn copy(t: SelectionTarget, safe: &dyn Fn() -> Result<bool>) -> Resul
         let seq = sequence();
         if seq == 0 || seq == before {
             wait.finish("clipboard_copy_sequence", "timeout");
-            return Ok(None);
+            return Err(PlatformError::Unavailable(crate::SELECTION_COPY_MISSED));
         }
         // Give a busy clipboard time to unlock while keeping the observed sequence.
         wait.finish("clipboard_copy_sequence", "changed_while_busy");
-        (seq, Open::retry(owner.0, 300)?)
+        (seq, Open::retry(owner.0, Duration::from_millis(1500))?)
     };
+    if USER_COPY.load(Ordering::SeqCst) != user_copy {
+        return Err(PlatformError::Unavailable(crate::SELECTION_COPY_MISSED));
+    }
     let text = complete_copy(
+        before,
         seq,
-        sequence(),
-        owner_matches(&open, t),
+        || (sequence(), owner_matches(&open, t)),
+        || still_foreground(t),
         || {
-            if sent == 4 && safe()? {
+            if complete && safe()? {
                 Ok(read_text(&open))
             } else {
                 Ok(None)
@@ -483,6 +639,50 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_while_opening_never_inspects_the_clipboard() {
+        let active = Cell::new(true);
+        let result = prepare_copy(
+            || {
+                active.set(false);
+                Ok(())
+            },
+            || Ok(active.get()),
+            || panic!("queried clipboard after cancellation"),
+            |_| panic!("triggered delayed rendering after cancellation"),
+        );
+        assert!(result.unwrap().is_none());
+        assert!(matches!(
+            prepare_copy(
+                || Ok(()),
+                || Err(PlatformError::SelectionProtected),
+                || panic!("queried protected clipboard"),
+                |_| panic!("read protected clipboard"),
+            ),
+            Err(PlatformError::SelectionProtected)
+        ));
+    }
+
+    #[test]
+    fn foreground_switch_after_copy_restores_snapshot_without_reading_text() {
+        let clipboard = Cell::new("original");
+        let snapshot = clipboard.replace("temporary selection");
+        let result = complete_copy(
+            41,
+            42,
+            || (42, true),
+            || false,
+            || panic!("read from a background selection"),
+            || {
+                clipboard.set(snapshot);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(result.is_none());
+        assert_eq!(clipboard.get(), "original");
+    }
+
+    #[test]
     fn clipboard_restores_the_same_copy_even_when_reading_is_blocked() {
         for read in [
             Ok(Some("selection".into())),
@@ -492,9 +692,10 @@ mod tests {
             let restored = Cell::new(false);
             let expected = read.is_ok();
             let result = complete_copy(
+                41,
                 42,
-                42,
-                true,
+                || (42, true),
+                || true,
                 || read,
                 || {
                     restored.set(true);
@@ -510,9 +711,10 @@ mod tests {
     fn clipboard_preserves_newer_sequence_without_reading_or_restoring() {
         assert!(
             complete_copy(
+                41,
                 42,
-                43,
-                true,
+                || (43, true),
+                || true,
                 || panic!("read another copy"),
                 || panic!("overwrote another copy")
             )
@@ -525,14 +727,185 @@ mod tests {
     fn clipboard_leaves_a_different_owners_copy_unread_and_untouched() {
         assert!(
             complete_copy(
+                41,
                 42,
-                42,
-                false,
+                || (42, false),
+                || true,
                 || panic!("read another process's clipboard text"),
                 || panic!("overwrote another process's clipboard text")
             )
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn snapshot_round_trips_ordered_binary_payloads_without_the_system_clipboard() {
+        // Real local allocations, mock enumeration and publication. No OpenClipboard.
+        let entries: &[(u16, &[u8])] = &[
+            (CF_UNICODETEXT, b"A\0B\0\0\0"),
+            (CF_TEXT, b"AB\0"),
+            (CF_DIB, b"\x28\0\0\0\x80\xff"),
+            (CF_BITMAP, b"synthetic"),
+            (CF_DIBV5, b"\x7c\0\0\0\xfe"),
+            (0xc101, b"<b>AB</b>\0"),
+            (0xc102, b"{\\rtf1 AB}\0"),
+            (0xc103, b"\x89PNG\r\n\x1a\n"),
+            (CF_HDROP, b"\x14\0\0\0a\0\0\0b\0\0\0\0\0"),
+            (0xc104, b"\0\xff\0\xfe"),
+        ];
+        let mut total = 0;
+        let mut snapshot =
+            Snapshot::collect(entries.iter().map(|(fmt, _)| Ok(u32::from(*fmt))), |fmt| {
+                assert_ne!(fmt, u32::from(CF_BITMAP));
+                let bytes = entries
+                    .iter()
+                    .find(|(id, _)| u32::from(*id) == fmt)
+                    .unwrap()
+                    .1;
+                let source = Format::allocate(fmt, bytes.len())?;
+                unsafe {
+                    let dst = GlobalLock(source.1);
+                    assert!(!dst.is_null());
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast(), bytes.len());
+                    GlobalUnlock(source.1);
+                }
+                Format::duplicate(fmt, source.1, &mut total).map(Some)
+            })
+            .unwrap();
+        snapshot.exclude_history(|| 0xc105).unwrap();
+        snapshot.exclude_history(|| 0xc105).unwrap();
+        let empty = Cell::new(false);
+        let mut expected = entries
+            .iter()
+            .copied()
+            .filter(|(id, _)| *id != CF_BITMAP)
+            .chain([(0xc105, &[0u8; 4][..])]);
+        snapshot
+            .publish(
+                || {
+                    empty.set(true);
+                    true
+                },
+                |format| {
+                    assert!(empty.get());
+                    let (id, bytes) = expected.next().unwrap();
+                    assert_eq!(format.0, u32::from(id));
+                    unsafe {
+                        assert!(GlobalSize(format.1) >= bytes.len());
+                        let src = GlobalLock(format.1);
+                        assert!(!src.is_null());
+                        assert_eq!(
+                            std::slice::from_raw_parts(src.cast::<u8>(), bytes.len()),
+                            bytes
+                        );
+                        GlobalUnlock(format.1);
+                    }
+                    true
+                },
+            )
+            .unwrap();
+        assert!(expected.next().is_none());
+        let mut snapshot = Snapshot::collect([], |_| unreachable!()).unwrap();
+        snapshot
+            .exclude_history(|| panic!("empty must stay empty"))
+            .unwrap();
+        assert!(
+            snapshot
+                .publish(|| empty.replace(false), |_| unreachable!())
+                .is_ok()
+        );
+        assert!(!empty.get());
+    }
+
+    #[test]
+    fn snapshot_limits_are_checked_before_allocating_or_injecting() {
+        let mut total = 0;
+        for size in [0, FORMAT_LIMIT + 1, usize::MAX] {
+            assert!(reserve_bytes(&mut total, size).is_err());
+            assert_eq!(total, 0);
+        }
+        reserve_bytes(&mut total, FORMAT_LIMIT).unwrap();
+        reserve_bytes(&mut total, SNAPSHOT_LIMIT - FORMAT_LIMIT).unwrap();
+        assert!(reserve_bytes(&mut total, 1).is_err());
+        let many = (0..=FORMAT_COUNT_LIMIT).map(|n| Ok(0xc000 + n as u32));
+        assert!(Snapshot::collect(many, |fmt| Ok(Some(Format(fmt, null_mut())))).is_err());
+        let bitmap_first = [CF_BITMAP, CF_DIB].map(|id| Ok(u32::from(id)));
+        assert!(Snapshot::collect(bitmap_first, |_| unreachable!()).is_err());
+    }
+
+    #[test]
+    fn blocked_copy_and_late_render_never_publish_stale_text_or_overwrite_a_new_copy() {
+        for (before, expected) in [(42, 42), (0, 42), (42, 0)] {
+            assert!(
+                complete_copy(
+                    before,
+                    expected,
+                    || (expected, true),
+                    || true,
+                    || panic!("read pre-existing text"),
+                    || panic!("restored without a copy")
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+        for replacement in [(43, true), (42, false)] {
+            let current = Cell::new((42, true));
+            assert!(
+                complete_copy(
+                    41,
+                    42,
+                    || current.get(),
+                    || true,
+                    || {
+                        current.set(replacement);
+                        Ok(Some("stale".into()))
+                    },
+                    || panic!("lost concurrent edit")
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn uipi_and_ctrl_only_injection_never_claim_a_later_copy() {
+        for sent in 0..=4 {
+            let mut batches = Vec::new();
+            let result = inject_copy(|keys| {
+                batches.push(keys.len());
+                if batches.len() == 1 {
+                    sent
+                } else {
+                    keys.len() as u32
+                }
+            });
+            assert_eq!(
+                batches,
+                match sent {
+                    1 | 3 => vec![4, 1],
+                    2 => vec![4, 2],
+                    _ => vec![4],
+                }
+            );
+            match sent {
+                0 | 1 => assert!(matches!(
+                    result,
+                    Err(PlatformError::Unavailable(crate::SELECTION_COPY_MISSED))
+                )),
+                2 | 3 => assert!(!result.unwrap()),
+                _ => assert!(result.unwrap()),
+            }
+        }
+        let source = SelectionTarget {
+            window: 12,
+            pid: 56,
+        };
+        assert!(owned_by_source(source, 56, Some(12)));
+        assert!(owned_by_source(source, 56, None));
+        assert!(!owned_by_source(source, 56, Some(13)));
+        assert!(!owned_by_source(source, 57, None));
     }
 }

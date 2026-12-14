@@ -875,3 +875,129 @@ async fn selection_labs_pause_recording_and_settings_roundtrip() {
 }
 
 mod soak;
+
+#[cfg(windows)]
+#[tokio::test]
+async fn blocked_or_unchanged_copy_retires_the_hint_and_rejects_late_popup_updates() {
+    let fixture = Fixture::new(false);
+    let service = &fixture.service;
+    let (tx, _) = mpsc::unbounded_channel();
+    let mut c = Coordinator::new(tx, false);
+    c.sync(service).unwrap();
+    let mut req = request(None);
+    req.sample.input = SelectionInput::Up { held: true };
+    c.queue.request = Some(req);
+    let id = c.queue.generation;
+    let events = RefCell::new(Vec::new());
+    for update in [
+        Update::WaitingForCtrl(id, true),
+        Update::Finished(id, Err(AppError::Message("selection-copy-missed"))),
+        Update::WaitingForCtrl(id, true),
+        Update::Acquired(id, "stale".into()),
+        Update::Finished(id, Err(AppError::Message("selection-empty"))),
+    ] {
+        c.update(update, service, &|event| events.borrow_mut().push(event))
+            .unwrap();
+    }
+    assert!(matches!(events.borrow().as_slice(), [
+        Display::WaitingForCtrl(start, Some(_)), Display::WaitingForCtrl(end, None)
+    ] if *start == id && *end == id));
+    assert!(c.queue.request.is_none());
+    assert_ne!(c.queue.generation, id);
+    c.operation(Operation::Retry(id, None, None), service, &|_| {
+        panic!("stale retry")
+    })
+    .unwrap();
+    assert!(c.queue.request.is_none());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn failed_replacement_closes_the_previous_busy_popup_including_when_pinned() {
+    let f = Fixture::new(false);
+    let (tx, _) = mpsc::unbounded_channel();
+    let mut c = Coordinator::new(tx.clone(), false);
+    c.sync(&f.service).unwrap();
+    let old = c.queue.generation;
+    c.queue.request = Some(request(None));
+    c.update(
+        Update::Acquired(old, "first".into()),
+        &f.service,
+        &|event| assert!(matches!(event, Display::Busy(id, ..) if id == old)),
+    )
+    .unwrap();
+    c.queue.submit(f.service.clone(), request(None), tx);
+    let replacement = c.queue.generation;
+    assert_ne!(old, replacement);
+    let events = RefCell::new(Vec::new());
+    c.update(
+        Update::Finished(replacement, Err(AppError::Message("selection-copy-missed"))),
+        &f.service,
+        &|event| events.borrow_mut().push(event),
+    )
+    .unwrap();
+    assert!(matches!(
+        events.borrow().as_slice(),
+        [Display::Close, Display::WaitingForCtrl(_, None)]
+    ));
+    assert!(c.queue.request.is_none() && c.popup_session.is_none());
+    c.update(
+        Update::Acquired(old, "obsolete".into()),
+        &f.service,
+        &|_| panic!("obsolete popup"),
+    )
+    .unwrap();
+    c.shutdown().await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn copy_miss_notifies_only_explicit_modes_and_retires_every_session() {
+    use SelectionTriggerMode::*;
+    let f = Fixture::new(false);
+    for mode in [
+        AutoOnSelect,
+        HoldModifierDrag,
+        SelectThenHotkey,
+        SelectionHoverIcon,
+    ] {
+        let (tx, _) = mpsc::unbounded_channel();
+        let mut c = Coordinator::new(tx, false);
+        Change::Mode(mode).save(&f.service).unwrap();
+        c.sync(&f.service).unwrap();
+        let mut req = request(None);
+        req.sample.input = match mode {
+            SelectThenHotkey => SelectionInput::Hotkey,
+            _ => SelectionInput::Up {
+                held: mode == HoldModifierDrag,
+            },
+        };
+        c.queue.request = Some(req);
+        let id = c.queue.generation;
+        let session = c.session_id();
+        let events = RefCell::new(Vec::new());
+        c.update(
+            Update::Finished(id, Err(AppError::Message("selection-copy-missed"))),
+            &f.service,
+            &|event| events.borrow_mut().push(event),
+        )
+        .unwrap();
+        let events = events.into_inner();
+        assert!(
+            matches!(events.first(), Some(Display::WaitingForCtrl(active, None)) if *active == id)
+        );
+        if matches!(mode, SelectThenHotkey | SelectionHoverIcon) {
+            assert!(
+                matches!(&events[1..], [Display::Failed(active, "selection-clipboard", true)] if *active == session)
+            );
+        } else {
+            assert_eq!(events.len(), 1);
+        }
+        assert!(c.queue.request.is_none() && c.popup_session.is_none());
+        assert_ne!(c.queue.generation, id);
+        c.update(Update::Acquired(id, "late".into()), &f.service, &|_| {
+            panic!("stale popup")
+        })
+        .unwrap();
+    }
+}

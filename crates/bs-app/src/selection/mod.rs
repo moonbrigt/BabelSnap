@@ -48,6 +48,8 @@ pub(crate) struct Coordinator {
     gesture_target: Option<SelectionTarget>,
     origin: Instant,
     queue: Queue,
+    #[cfg(windows)]
+    popup_session: Option<u64>,
     hover: Option<Request>,
     updates: UnboundedSender<Update>,
 }
@@ -65,11 +67,15 @@ impl Coordinator {
             gesture_target: None,
             origin: Instant::now(),
             queue: Default::default(),
+            #[cfg(windows)]
+            popup_session: None,
             hover: None,
             updates,
         }
     }
     pub fn route_changed(&mut self) {
+        #[cfg(windows)]
+        self.popup_session.take();
         self.queue.cancel();
         self.reset_input();
     }
@@ -249,6 +255,8 @@ impl Coordinator {
                 emit(Display::Cancelled(id));
             }
             Operation::Dismiss(id) if id == self.queue.session_id => {
+                #[cfg(windows)]
+                self.popup_session.take();
                 self.queue.cancel();
                 self.hover = None;
                 emit(Display::Close);
@@ -257,15 +265,25 @@ impl Coordinator {
         }
         Ok(false)
     }
+    // Keep a pinned popup in place on successful replacement. If acquisition
+    // fails, the previous session no longer accepts cancel or retry commands.
+    #[cfg(windows)]
+    fn close_superseded_popup(&mut self, emit: &impl Fn(Display)) {
+        if self
+            .popup_session
+            .is_some_and(|id| id != self.queue.session_id)
+        {
+            self.popup_session = None;
+            emit(Display::Close);
+        }
+    }
+
     fn input(
         &mut self,
         service: &Arc<AppService>,
         sample: SelectionSample,
         emit: &impl Fn(Display),
     ) -> AppResult<()> {
-        let Some(settings) = &self.settings else {
-            return Ok(());
-        };
         if matches!(
             sample.input,
             SelectionInput::Down { .. } | SelectionInput::OtherButtonDown
@@ -273,14 +291,17 @@ impl Coordinator {
             // Retire only pending acquisition. A click on a popup must not
             // discard an already acquired translation or its retry context.
             #[cfg(windows)]
-            if matches!(
-                settings.mode,
-                SelectionTriggerMode::HoldModifierDrag | SelectionTriggerMode::AutoOnSelect
-            ) && self.queue.request.as_ref().is_some_and(|req| {
+            if self.settings.as_ref().is_some_and(|s| {
+                matches!(
+                    s.mode,
+                    SelectionTriggerMode::HoldModifierDrag | SelectionTriggerMode::AutoOnSelect
+                )
+            }) && self.queue.request.as_ref().is_some_and(|req| {
                 req.text.is_none() && matches!(req.sample.input, SelectionInput::Up { .. })
             }) {
                 emit(Display::WaitingForCtrl(self.queue.generation, None));
                 self.queue.cancel();
+                self.close_superseded_popup(emit);
             }
             if self.hover.is_some() || (!cfg!(windows) && self.queue.request.is_some()) {
                 emit(Display::Outside(sample.point));
@@ -294,6 +315,9 @@ impl Coordinator {
             self.gesture_target = None;
             return Ok(());
         }
+        let Some(settings) = &self.settings else {
+            return Ok(());
+        };
         let check = bs_platform::selection_diag::Timer::start();
         let info = bs_platform::app_info(sample.target);
         check.finish_with("window_blacklist", || match &info {
@@ -436,6 +460,10 @@ impl Coordinator {
             Update::Acquired(id, text) if id == self.queue.generation => {
                 if let Some(req) = &mut self.queue.request {
                     req.text = Some(text.clone());
+                    #[cfg(windows)]
+                    {
+                        self.popup_session = Some(self.queue.session_id);
+                    }
                     emit(Display::Busy(
                         self.queue.session_id,
                         req.sample.point,
@@ -470,6 +498,31 @@ impl Coordinator {
                         _ => "selection-translation-failed",
                     };
                     #[cfg(windows)]
+                    self.close_superseded_popup(emit);
+                    let notify = self.queue.request.as_ref().is_some_and(|req| {
+                        req.text.is_none()
+                            && self.settings.as_ref().is_some_and(|settings| {
+                                matches!(
+                                    settings.mode,
+                                    SelectionTriggerMode::SelectThenHotkey
+                                        | SelectionTriggerMode::SelectionHoverIcon
+                                )
+                            })
+                    });
+                    #[cfg(windows)]
+                    if code == "selection-copy-missed" {
+                        emit(Display::WaitingForCtrl(id, None));
+                        if notify {
+                            emit(Display::Failed(
+                                self.queue.session_id,
+                                "selection-clipboard",
+                                true,
+                            ));
+                        }
+                        self.queue.cancel();
+                        return Ok(());
+                    }
+                    #[cfg(windows)]
                     if let Some(req) = self.queue.request.as_ref()
                         && req.text.is_none()
                         && matches!(req.sample.input, SelectionInput::Up { .. })
@@ -487,19 +540,19 @@ impl Coordinator {
                         )
                     {
                         emit(Display::DragMiss(req.sample.point, code));
+                        self.queue.cancel();
                         return Ok(());
                     }
-                    let notify = self.queue.request.as_ref().is_some_and(|req| {
-                        req.text.is_none()
-                            && self.settings.as_ref().is_some_and(|settings| {
-                                matches!(
-                                    settings.mode,
-                                    SelectionTriggerMode::SelectThenHotkey
-                                        | SelectionTriggerMode::SelectionHoverIcon
-                                )
-                            })
-                    });
                     emit(Display::Failed(self.queue.session_id, code, notify));
+                    #[cfg(windows)]
+                    if self
+                        .queue
+                        .request
+                        .as_ref()
+                        .is_some_and(|req| req.text.is_none())
+                    {
+                        self.queue.cancel();
+                    }
                 }
             },
             _ => {}

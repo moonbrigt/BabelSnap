@@ -12,7 +12,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
     Storage::FileSystem::*,
-    System::{DataExchange::GetClipboardSequenceNumber, Threading::*},
+    System::Threading::*,
     UI::WindowsAndMessaging::*,
 };
 
@@ -35,25 +35,39 @@ pub(super) fn invalidate_drag() {
     PRESS.fetch_add(1, Ordering::SeqCst);
 }
 
-pub(super) fn focused_hwnd(root: SelectionTarget) -> HWND {
+fn foreground_focus_hwnd() -> HWND {
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as _,
         ..Default::default()
     };
-    // Hosted controls can receive focus on a thread other than the frame's.
-    unsafe {
-        if GetGUIThreadInfo(0, &mut info) == 0
-            || GetAncestor(info.hwndFocus, GA_ROOT) != root.window as HWND
-        {
-            return null_mut();
-        }
+    // Thread id zero queries the foreground input queue, including hosted
+    // controls. This is a state query, not a message to the target window.
+    if unsafe { GetGUIThreadInfo(0, &mut info) } == 0 {
+        return null_mut();
     }
     info.hwndFocus
 }
 
+pub(super) fn focused_hwnd(root: SelectionTarget) -> HWND {
+    let hwnd = foreground_focus_hwnd();
+    if unsafe { GetAncestor(hwnd, GA_ROOT) } != root.window as HWND {
+        return null_mut();
+    }
+    hwnd
+}
+
+pub(super) fn press_generation() -> u64 {
+    PRESS.load(Ordering::SeqCst)
+}
+
 impl SelectionFocus {
-    fn capture(root: SelectionTarget) -> Option<Self> {
-        let press = PRESS.load(Ordering::SeqCst);
+    pub(super) fn at_release() -> Option<Self> {
+        let press = press_generation();
+        let control = target(foreground_focus_hwnd());
+        (control.pid != 0).then_some(Self { control, press })
+    }
+
+    pub(super) fn capture(root: SelectionTarget, press: u64) -> Option<Self> {
         let control = target(focused_hwnd(root));
         (control.pid != 0).then_some(Self { control, press })
     }
@@ -87,37 +101,79 @@ impl SelectionSample {
     }
 }
 
-pub(super) fn sample(
-    target: SelectionTarget,
-    input: SelectionInput,
-    point: IntPoint,
-) -> SelectionSample {
-    SelectionSample {
-        target,
-        input,
-        point,
-        time: Instant::now(),
-        focus: match input {
-            // The pointer can be over a same-process popup while focus remains
-            // in the original document. Bind to the actual foreground frame.
-            SelectionInput::Up { .. } => SelectionFocus::capture(foreground_target()),
-            SelectionInput::Hotkey => SelectionFocus::capture(target),
-            _ => None,
-        },
-        clipboard_sequence: if input == SelectionInput::Copy {
-            unsafe { GetClipboardSequenceNumber() }
-        } else {
-            0
-        },
-    }
-}
 pub fn foreground_sample() -> Option<SelectionSample> {
-    Some(sample(
-        foreground_target(),
-        SelectionInput::Hotkey,
-        crate::cursor_position()?,
-    ))
+    let target = foreground_target();
+    Some(SelectionSample {
+        target,
+        input: SelectionInput::Hotkey,
+        point: crate::cursor_position()?,
+        time: Instant::now(),
+        focus: SelectionFocus::capture(target, press_generation()),
+        clipboard_sequence: 0,
+    })
 }
+
+fn pack_point(point: IntPoint) -> Option<isize> {
+    let x = i16::try_from(point.x).ok()? as u16;
+    let y = i16::try_from(point.y).ok()? as u16;
+    Some((u32::from(x) | (u32::from(y) << 16)) as isize)
+}
+
+fn client_hit(hit: Option<usize>) -> bool {
+    hit == Some(HTCLIENT as usize)
+}
+
+fn hit_test(hwnd: HWND, point: isize) -> Option<usize> {
+    let mut result = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NCHITTEST,
+            0,
+            point,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+            25,
+            &mut result,
+        )
+    };
+    (ok != 0).then_some(result)
+}
+
+// Called only by the resolver. A client child can have its own border or
+// scrollbar, and a custom frame can draw caption controls over client content.
+pub(super) fn client_target(point: IntPoint) -> Option<SelectionTarget> {
+    let packed = pack_point(point)?;
+    let child = unsafe {
+        WindowFromPoint(POINT {
+            x: point.x,
+            y: point.y,
+        })
+    };
+    if child.is_null() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(child, GA_ROOT) };
+    let frame = target(root);
+    if frame.pid == 0 || frame.pid == std::process::id() {
+        return None;
+    }
+    let mut name = [0u16; 64];
+    let len = unsafe { GetClassNameW(child, name.as_mut_ptr(), name.len() as i32) };
+    if len <= 0
+        || matches!(
+            String::from_utf16_lossy(&name[..len as usize])
+                .to_ascii_lowercase()
+                .as_str(),
+            "scrollbar" | "button" | "msctls_trackbar32" | "sysheader32" | "toolbarwindow32"
+        )
+        || !client_hit(hit_test(child, packed))
+        || (root != child && !client_hit(hit_test(root, packed)))
+    {
+        return None;
+    }
+    (target(root) == frame).then_some(frame)
+}
+
 pub(super) fn foreground_target() -> SelectionTarget {
     target(unsafe { GetForegroundWindow() })
 }
@@ -263,6 +319,35 @@ pub fn popup_work_area(p: IntPoint) -> Option<IntRect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_client_hits_count_and_signed_monitor_coordinates_survive() {
+        for hit in [
+            HTCAPTION,
+            HTSYSMENU,
+            HTMINBUTTON,
+            HTMAXBUTTON,
+            HTCLOSE,
+            HTMENU,
+            HTHSCROLL,
+            HTVSCROLL,
+            HTBORDER,
+            HTNOWHERE,
+        ]
+        .into_iter()
+        .chain(HTLEFT..=HTBOTTOMRIGHT)
+        {
+            assert!(!client_hit(Some(hit as usize)));
+        }
+        assert!(!client_hit(None));
+        assert!(!client_hit(Some(usize::MAX)));
+        assert!(client_hit(Some(HTCLIENT as usize)));
+        assert_eq!(
+            pack_point(IntPoint::new(-2, -3)),
+            Some(0xfffd_fffeu32 as isize)
+        );
+        assert!(pack_point(IntPoint::new(32768, 5)).is_none());
+    }
 
     #[test]
     fn queued_drag_is_stale_as_soon_as_the_next_press_arrives() {

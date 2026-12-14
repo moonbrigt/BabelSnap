@@ -190,6 +190,10 @@ async fn run(
                 let text = result
                     .map_err(|error| {
                         AppError::Message(match error {
+                            #[cfg(windows)]
+                            PlatformError::Unavailable(bs_platform::SELECTION_COPY_MISSED) => {
+                                "selection-copy-missed"
+                            }
                             PlatformError::SelectionProtected => "selection-protected",
                             PlatformError::SelectionKeysHeld => "selection-release",
                             PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE) => {
