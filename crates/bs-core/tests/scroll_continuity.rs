@@ -476,3 +476,525 @@ fn a_conflicting_full_height_center_column_cannot_be_treated_as_a_floating_tile(
         ));
     }
 }
+
+// An opaque toolbar with a faint shadow, changing counters and optional rails.
+// The document coordinates below are independent of the session's seams.
+#[derive(Clone, Copy)]
+struct Browser {
+    top: usize,
+    bottom: usize,
+    rail: usize,
+}
+
+const PORTAL: Browser = Browser {
+    top: 74,
+    bottom: H - 62,
+    rail: 72,
+};
+
+fn photo(x: usize, y: usize) -> [u8; 4] {
+    let n = (y as u32).wrapping_mul(0x9e37_79b9) ^ (x as u32).wrapping_mul(0x85eb_ca6b);
+    [n as u8, (n >> 8) as u8, (n >> 16) as u8, 255]
+}
+
+impl Browser {
+    fn frame(self, offset: usize, tick: u8) -> Vec<u8> {
+        (0..H)
+            .flat_map(|y| {
+                (0..W).flat_map(move |x| {
+                    if y < self.top || y >= self.bottom {
+                        let inset = if y < self.top {
+                            self.top - y
+                        } else {
+                            y - self.bottom + 1
+                        };
+                        if (26..40).contains(&inset) && (148..181).contains(&x) {
+                            return [tick, tick, 50, 255];
+                        }
+                        let shade = if inset <= 4 {
+                            231 + inset as u8 * 2
+                        } else {
+                            241
+                        };
+                        return [shade, shade, if y < self.top { 200 } else { 250 }, 255];
+                    }
+                    if x < self.rail || x >= W - self.rail {
+                        if (104..118).contains(&y) && (16..40).contains(&x) {
+                            return [tick, tick, 90, 255];
+                        }
+                        return photo(x, y);
+                    }
+                    photo(x, y + offset)
+                })
+            })
+            .collect()
+    }
+
+    fn check(self, session: &ScrollSession, end: usize, tick: u8) {
+        let first = self.frame(0, 0);
+        let last = self.frame(end, tick);
+        let rows = session
+            .strips()
+            .iter()
+            .flat_map(|s| s.pixels_rgba.as_chunks::<STRIDE>().0);
+        assert_eq!(session.total_height() as usize, H + end);
+        let mut count = 0;
+        for (y, row) in rows.enumerate() {
+            count += 1;
+            if y < self.top {
+                assert!(row == &first[y * STRIDE..][..STRIDE], "header {y}");
+            } else if y >= self.bottom + end {
+                assert!(row == &last[(y - end) * STRIDE..][..STRIDE], "footer {y}");
+            } else {
+                if y < self.bottom {
+                    let original = &first[y * STRIDE..][..STRIDE];
+                    let left = self.rail * 4;
+                    let right = STRIDE - left;
+                    assert!(
+                        row[..left] == original[..left] && row[right..] == original[right..],
+                        "rail {y}"
+                    );
+                }
+                for x in self.rail..W - self.rail {
+                    assert_eq!(row[x * 4..][..4], photo(x, y), "body ({x}, {y})");
+                }
+            }
+        }
+        assert_eq!(count, H + end);
+    }
+
+    fn capture(self, offsets: &[usize]) -> ScrollSession {
+        let mut session =
+            ScrollSession::new(view(&self.frame(0, 0)), MAX_SCROLL_HEIGHT, false).unwrap();
+        let mut previous = 0usize;
+        let mut end = 0;
+        for (i, &offset) in offsets.iter().enumerate() {
+            let tick = 100 + i as u8;
+            let outcome = session
+                .append_frame(view(&self.frame(offset, tick)))
+                .unwrap();
+            let ScrollMatchOutcome::Matched {
+                seam_in_prev,
+                seam_in_next,
+                shift_px,
+                ..
+            } = outcome
+            else {
+                panic!("offset {previous} -> {offset}: {outcome:?}");
+            };
+            assert_eq!(shift_px as usize, previous.abs_diff(offset));
+            assert_eq!(
+                seam_in_prev as usize + previous,
+                seam_in_next as usize + offset
+            );
+            assert_eq!(
+                session.active_viewport(),
+                Some(IntRect::new(
+                    self.rail as _,
+                    self.top as _,
+                    (W - self.rail * 2) as _,
+                    (self.bottom - self.top) as _
+                ))
+            );
+            assert!(!session.should_auto_stop());
+            previous = offset;
+            end = end.max(offset);
+            self.check(&session, end, tick);
+        }
+        session
+    }
+}
+
+#[test]
+fn sticky_header_with_live_clock_keeps_the_first_header_once() {
+    let browser = Browser {
+        top: 96,
+        bottom: H,
+        rail: 0,
+    };
+    browser.capture(&[57, 108, 209, 210]);
+    browser.capture(&[148, 209, 210]);
+}
+
+#[test]
+fn sticky_footer_with_badge_keeps_the_last_line_and_latest_banner() {
+    let browser = Browser {
+        top: 0,
+        bottom: H - 82,
+        rail: 0,
+    };
+    let mut session = browser.capture(&[59, 183, 207, 208]);
+    browser.capture(&[156, 207, 208]);
+    for i in 1..=3 {
+        assert_eq!(
+            session.append_frame(view(&browser.frame(208, 200 + i))),
+            Ok(ScrollMatchOutcome::Stationary)
+        );
+        assert_eq!(session.should_auto_stop(), i == 3);
+        browser.check(&session, 208, 200 + i);
+    }
+}
+
+#[test]
+fn fixed_rails_and_live_bars_do_not_outvote_the_document() {
+    for rail in [54, 72, 108] {
+        Browser { rail, ..PORTAL }.capture(&[37, 99, 174, 245, 246]);
+    }
+}
+
+#[test]
+fn sticky_overshoot_and_rollback_rejoin_at_the_first_unseen_row() {
+    let mut session = PORTAL.capture(&[65, 146, 212, 295]);
+    let revision = session.content_revision();
+    for offset in [780, 600] {
+        assert_eq!(
+            session.append_frame(view(&PORTAL.frame(offset, 180))),
+            Ok(ScrollMatchOutcome::NoOverlap)
+        );
+        assert_eq!(session.content_revision(), revision);
+    }
+    PORTAL.check(&session, 295, 103);
+    // Beyond the last viewport, then cross the old tail by exactly one row.
+    for offset in [112, 195, 278, 296, 367] {
+        let outcome = session
+            .append_frame(view(&PORTAL.frame(offset, 190)))
+            .unwrap();
+        assert!(
+            matches!(outcome, ScrollMatchOutcome::Matched { .. }),
+            "{offset}: {outcome:?}"
+        );
+        PORTAL.check(&session, offset.max(295), 190);
+    }
+}
+
+#[test]
+fn transient_corner_toast_is_replaced_by_clear_overlap_at_the_seam() {
+    check_toast(Browser {
+        top: 0,
+        bottom: H,
+        rail: 0,
+    });
+    check_toast(PORTAL);
+}
+
+fn check_toast(browser: Browser) {
+    let mut first = browser.frame(0, 0);
+    let right = W - browser.rail;
+    for y in browser.bottom - 44..browser.bottom {
+        let end = y * STRIDE + right * 4;
+        first[end - 38 * 4..end].fill(255);
+    }
+    let mut session = ScrollSession::new(view(&first), 900, false).unwrap();
+    for offset in [42, 118, 197] {
+        let outcome = session
+            .append_frame(view(&browser.frame(offset, 100)))
+            .unwrap();
+        assert!(
+            matches!(outcome, ScrollMatchOutcome::Matched { .. }),
+            "{offset}: {outcome:?}"
+        );
+        browser.check(&session, offset, 100);
+    }
+}
+
+#[test]
+fn spinner_at_rest_does_not_create_a_gap_or_hide_the_next_scroll() {
+    let mut session = PORTAL.capture(&[59, 108]);
+    for tick in 1..=3 {
+        let mut frame = PORTAL.frame(108, tick);
+        for y in 142..156 {
+            let at = y * STRIDE + 112 * 4;
+            frame[at..at + 14 * 4].fill(tick);
+        }
+        assert_eq!(
+            session.append_frame(view(&frame)),
+            Ok(ScrollMatchOutcome::Stationary)
+        );
+        assert_eq!(session.should_auto_stop(), tick == 3);
+    }
+    assert!(matches!(
+        session.append_frame(view(&PORTAL.frame(109, 200))),
+        Ok(ScrollMatchOutcome::Matched { shift_px: 1, .. })
+    ));
+    PORTAL.check(&session, 109, 200);
+}
+
+#[test]
+fn blinking_caret_cannot_hide_exact_low_contrast_motion() {
+    let render = |offset: usize| {
+        (0..H)
+            .flat_map(|y| {
+                (0..W).flat_map(move |x| {
+                    if x == 16 && (120..138).contains(&y) && offset % 2 == 1 {
+                        return [0, 0, 0, 255];
+                    }
+                    let n = photo(x, y + offset);
+                    let shade = 140 + (x / 7 % 2) as u8 * 72 + n[2] % 3;
+                    [shade, shade, shade, 255]
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut session = ScrollSession::new(view(&render(0)), 900, false).unwrap();
+    for offset in [37, 74, 111, 148] {
+        assert!(
+            matches!(
+                session.append_frame(view(&render(offset))),
+                Ok(ScrollMatchOutcome::Matched { shift_px: 37, .. })
+            ),
+            "offset {offset}, stationary {}",
+            session.stationary_streak()
+        );
+    }
+    assert_eq!(session.total_height() as usize, H + 148);
+}
+
+#[test]
+fn sparse_moving_margin_next_to_a_dense_image_is_not_a_rail_badge() {
+    for newly_visible in [false, true] {
+        let doc: Vec<_> = (0..H + 96)
+            .flat_map(|y| {
+                let label = if newly_visible {
+                    (H + 4..H + 13).contains(&y)
+                } else {
+                    y % 133 < 9
+                };
+                (0..W).flat_map(move |x| {
+                    if x >= 90 || ((16..40).contains(&x) && label) {
+                        photo(x, y)
+                    } else {
+                        [246, 246, 246, 255]
+                    }
+                })
+            })
+            .collect();
+        check_plain(&doc, &[52, 96]);
+    }
+}
+
+#[test]
+fn quiet_similar_page_margins_are_real_rows() {
+    let doc: Vec<_> = (0..H + 152)
+        .flat_map(|y| {
+            (0..W).flat_map(move |x| {
+                if !(72..H - 59).contains(&y) {
+                    let shade = 234 + ((x ^ y) % 3) as u8;
+                    [shade, shade, shade, 255]
+                } else {
+                    photo(x, y)
+                }
+            })
+        })
+        .collect();
+    check_plain(&doc, &[32, 94, 152]);
+}
+
+fn check_plain(doc: &[u8], offsets: &[usize]) {
+    let mut session = ScrollSession::new(view(doc), 900, false).unwrap();
+    for &offset in offsets {
+        assert!(matches!(
+            session.append_frame(view(&doc[offset * STRIDE..])),
+            Ok(ScrollMatchOutcome::Matched { .. })
+        ));
+        assert!(
+            session
+                .strips()
+                .iter()
+                .flat_map(|s| &s.pixels_rgba)
+                .eq(&doc[..(H + offset) * STRIDE])
+        );
+    }
+}
+
+#[test]
+fn ambiguous_texture_under_live_bars_cannot_supply_displacement() {
+    let render = |offset, tick| {
+        let mut frame = PORTAL.frame(offset, tick);
+        for y in PORTAL.top..PORTAL.bottom {
+            for x in PORTAL.rail..W - PORTAL.rail {
+                frame[y * STRIDE + x * 4..][..4].copy_from_slice(&photo(x, (y + offset) % 31));
+            }
+        }
+        frame
+    };
+    let mut session = ScrollSession::new(view(&render(0, 0)), 900, false).unwrap();
+    for offset in [8, 26, 79] {
+        assert_eq!(
+            session.append_frame(view(&render(offset, 190))),
+            Ok(ScrollMatchOutcome::NoOverlap)
+        );
+        assert_eq!(session.content_revision(), 0);
+    }
+}
+
+fn document(height: usize, pixel: impl Fn(usize, usize) -> [u8; 4]) -> Vec<u8> {
+    let pixel = &pixel;
+    (0..height)
+        .flat_map(|y| (0..W).flat_map(move |x| pixel(x, y)))
+        .collect()
+}
+
+#[test]
+fn restored_low_contrast_rows_expose_a_reverse_periodic_match() {
+    let doc = document(H + 16, |x, y| {
+        let row = y % 260;
+        let n = photo(x, row);
+        if row < 32 {
+            let v = 100 + (x / 5 % 2) as u8 * 50 + n[2] % 3;
+            [v, v, v, 255]
+        } else {
+            n
+        }
+    });
+    let mut session = ScrollSession::new(view(&doc), 900, false).unwrap();
+    // Both +16 and -244 agree byte for byte. The reverse overlap needs the quiet rows.
+    assert_eq!(
+        session.append_frame(view(&doc[16 * STRIDE..])),
+        Ok(ScrollMatchOutcome::NoOverlap)
+    );
+    assert_eq!(session.content_revision(), 0);
+    assert_eq!(session.total_height() as usize, H);
+}
+
+#[test]
+fn new_overlay_does_not_replace_clean_committed_pixels() {
+    let doc = document(H + 32, photo);
+    for left in [148, 304] {
+        let mut next = doc[32 * STRIDE..].to_vec();
+        for y in 200..238 {
+            let i = y * STRIDE + left * 4;
+            next[i..i + 32 * 4].fill(255);
+        }
+        let mut session = ScrollSession::new(view(&doc), 900, false).unwrap();
+        assert!(matches!(
+            session.append_frame(view(&next)),
+            Ok(ScrollMatchOutcome::Matched { shift_px: 32, .. })
+        ));
+        assert!(
+            session
+                .strips()
+                .iter()
+                .flat_map(|s| &s.pixels_rgba)
+                .eq(&doc),
+            "new overlay at x={left}"
+        );
+    }
+}
+
+#[test]
+fn new_corner_overlay_does_not_replace_a_committed_blank_margin() {
+    let doc = document(H + 32, |x, y| {
+        if x >= 322 && (232..270).contains(&y) {
+            [255; 4]
+        } else {
+            photo(x, y)
+        }
+    });
+    let mut next = doc[32 * STRIDE..].to_vec();
+    for y in 200..238 {
+        let i = y * STRIDE + 322 * 4;
+        next[i..i + 8 * 4]
+            .as_chunks_mut::<4>()
+            .0
+            .fill([0, 0, 0, 255]);
+    }
+    let mut session = ScrollSession::new(view(&doc), 900, false).unwrap();
+    assert!(matches!(
+        session.append_frame(view(&next)),
+        Ok(ScrollMatchOutcome::Matched { shift_px: 32, .. })
+    ));
+    assert!(
+        session
+            .strips()
+            .iter()
+            .flat_map(|s| &s.pixels_rgba)
+            .eq(&doc)
+    );
+}
+
+#[test]
+fn narrow_bottom_motion_survives_edge_noise_and_rollback() {
+    for width in [40, 16] {
+        let doc = document(H + 82, |x, y| {
+            if y < 230 || (160..160 + width).contains(&x) {
+                photo(x, y)
+            } else {
+                [255; 4]
+            }
+        });
+        let mut session = ScrollSession::new(view(&doc), 900, false).unwrap();
+        for (i, offset) in [32, 82, 32].into_iter().enumerate() {
+            let mut frame = doc[offset * STRIDE..][..H * STRIDE].to_vec();
+            if i == 0 {
+                frame[204 * STRIDE..][..3].fill(0);
+            }
+            let outcome = session.append_frame(view(&frame)).unwrap();
+            assert!(
+                matches!(outcome, ScrollMatchOutcome::Matched { .. }),
+                "{offset}: {outcome:?}"
+            );
+            assert_eq!(
+                session.active_viewport(),
+                Some(IntRect::new(0, 0, W as _, H as _))
+            );
+        }
+        assert_eq!(session.total_height() as usize, H + 82);
+        assert!(
+            session
+                .strips()
+                .iter()
+                .flat_map(|s| &s.pixels_rgba)
+                .eq(&doc)
+        );
+    }
+}
+
+#[test]
+fn monochrome_margin_entering_a_blank_gutter_survives() {
+    for alternating in [true, false] {
+        let doc = document(H + 96, |x, y| {
+            if x >= 90 {
+                photo(x, y)
+            } else if (16..40).contains(&x)
+                && (274..283).contains(&y)
+                && (x / 4 + if alternating { y } else { 0 }) % 2 == 0
+            {
+                [0, 0, 0, 255]
+            } else {
+                [255; 4]
+            }
+        });
+        check_plain(&doc, &[52, 96]);
+    }
+}
+
+#[test]
+fn small_moving_block_with_color_drift_beats_indicator_fallback() {
+    let doc = document(H + 75, |x, y| {
+        if y < 60 || ((120..178).contains(&x) && (170..198).contains(&y)) {
+            photo(x, y)
+        } else if x / 5 % 2 == 0 {
+            [200, 200, 200, 255]
+        } else {
+            [255; 4]
+        }
+    });
+    let mut session = ScrollSession::new(view(&doc), 900, false).unwrap();
+    let initial = session.append_frame(view(&doc[60 * STRIDE..])).unwrap();
+    assert!(
+        matches!(initial, ScrollMatchOutcome::Matched { shift_px: 60, .. }),
+        "{initial:?}"
+    );
+    for step in 1..=3 {
+        let offset = 60 + step * 5;
+        let mut frame = doc[offset * STRIDE..][..H * STRIDE].to_vec();
+        frame[(182 - offset) * STRIDE + 150 * 4] ^= step as u8;
+        let outcome = session.append_frame(view(&frame)).unwrap();
+        assert!(
+            matches!(outcome, ScrollMatchOutcome::Matched { shift_px: 5, .. }),
+            "step {step}: {outcome:?}"
+        );
+        assert_eq!(session.stationary_streak(), 0);
+    }
+    assert_eq!(session.total_height() as usize, H + 75);
+}

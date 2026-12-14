@@ -174,6 +174,27 @@ impl ScrollSession {
                 }
             }
         }
+        // A historical anchor can recover the current position with a
+        // nonzero shift relative to itself. Only motion relative to the
+        // last frame takes precedence over a stationary indicator.
+        let unresolved = match alignment {
+            Ok((ScrollMatchOutcome::NoOverlap, _)) => true,
+            Ok((
+                ScrollMatchOutcome::Matched {
+                    seam_in_prev,
+                    seam_in_next,
+                    ..
+                },
+                _,
+            )) => reference + i64::from(seam_in_prev) - i64::from(seam_in_next) == self.position,
+            _ => false,
+        };
+        if unresolved
+            && let Some(r) = self.viewport
+            && ScrollMatcher::only_indicator_changed(self.last.view(), frame, r)
+        {
+            alignment = Ok((ScrollMatchOutcome::Stationary, None));
+        }
         let (outcome, viewport) = alignment.unwrap_or((ScrollMatchOutcome::NoOverlap, None));
         match outcome {
             ScrollMatchOutcome::Matched {
@@ -195,15 +216,16 @@ impl ScrollSession {
                 }
                 if end <= i64::from(self.height) {
                     self.refresh_footer(frame, bottom);
-                } else if viewport.width as u32 != frame.width {
-                    let source = (i64::from(self.height - footer) - position) as u32;
-                    self.replace_tail(footer, frame, source, Some(viewport));
-                } else if reference + i64::from(frame.height) == i64::from(self.height) {
-                    self.replace_tail(frame.height - seam_in_prev, frame, seam_in_next, None);
                 } else {
-                    // The seam is against a rolled-back viewport. Keep already collected rows.
-                    let source = (i64::from(self.height - footer) - position) as u32;
-                    self.replace_tail(footer, frame, source, None);
+                    let inset = (viewport.width as u32 != frame.width).then_some(viewport);
+                    let (remove, source) =
+                        if reference + i64::from(frame.height) == i64::from(self.height) {
+                            (frame.height - seam_in_prev, seam_in_next)
+                        } else {
+                            // A rollback seam is behind the committed tail. Keep collected rows.
+                            (footer, (i64::from(self.height - footer) - position) as u32)
+                        };
+                    self.replace_tail(remove, frame, source, inset);
                 }
                 self.viewport = Some(viewport);
                 self.position = position;
@@ -316,16 +338,7 @@ impl ScrollSession {
         }
     }
 
-    fn replace_tail(
-        &mut self,
-        mut remove: u32,
-        frame: FrameView<'_>,
-        source: u32,
-        inset: Option<IntRect>,
-    ) {
-        if remove != 0 || source < frame.height {
-            self.content_revision += 1;
-        }
+    fn truncate_tail(&mut self, mut remove: u32) {
         while remove > 0 {
             let strip = self
                 .strips
@@ -343,26 +356,41 @@ impl ScrollSession {
                 remove = 0;
             }
         }
-        if source < frame.height {
-            let mut strip = ScrollStrip::copy(frame, source);
-            if let (Some(r), Some(side)) = (inset, &self.side_row) {
-                let stride = frame.width as usize * 4;
-                let left = r.x as usize * 4;
-                let right = r.right() as usize * 4;
-                // Use the usual side colors near the join so a row crossing
-                // sidebar lettering does not stretch its strokes down the image.
-                // The next frame contributes only new middle pixels and its footer.
-                for row in strip
-                    .pixels_rgba
-                    .chunks_exact_mut(stride)
-                    .take((r.bottom() as u32 - source) as usize)
-                {
-                    row[..left].copy_from_slice(&side[..left]);
-                    row[right..].copy_from_slice(&side[right..]);
-                }
+    }
+
+    fn replace_tail(
+        &mut self,
+        remove: u32,
+        frame: FrameView<'_>,
+        source: u32,
+        inset: Option<IntRect>,
+    ) {
+        let mut strip = ScrollStrip::copy(frame, source);
+        if let (Some(r), Some(side)) = (inset, &self.side_row) {
+            let stride = frame.width as usize * 4;
+            let left = r.x as usize * 4;
+            let right = r.right() as usize * 4;
+            let bottom = r.bottom() as u32;
+            // Replacing a floating control in the overlap must not erase the
+            // original sidebar. Extend its background only on genuinely new rows.
+            let footer = (frame.height - bottom) as usize;
+            let overlap = tail_rows(self.strips.iter(), stride, remove as usize).skip(footer);
+            let sides = std::iter::repeat_n(side.as_slice(), (strip.height - remove) as usize)
+                .chain(overlap);
+            for (row, rail) in strip
+                .pixels_rgba
+                .chunks_exact_mut(stride)
+                .rev()
+                .skip(footer)
+                .zip(sides)
+            {
+                row[..left].copy_from_slice(&rail[..left]);
+                row[right..].copy_from_slice(&rail[right..]);
             }
-            self.strips.push(strip);
         }
+        self.truncate_tail(remove);
+        self.strips.push(strip);
+        self.content_revision += 1;
     }
     pub fn width(&self) -> u32 {
         self.last.width
@@ -406,6 +434,39 @@ impl ScrollSession {
     }
     pub fn output_rows(&self) -> std::ops::Range<u32> {
         self.crop.clone().unwrap_or(0..self.height)
+    }
+}
+
+// Newest row first. Reading a seam must never traverse the committed prefix.
+fn tail_rows<'a>(
+    strips: impl DoubleEndedIterator<Item = &'a ScrollStrip>,
+    stride: usize,
+    remove: usize,
+) -> impl Iterator<Item = &'a [u8]> {
+    strips
+        .rev()
+        .flat_map(move |s| s.pixels_rgba.chunks_exact(stride).rev())
+        .take(remove)
+}
+
+#[test]
+fn sidebar_tail_reads_only_the_strips_intersecting_the_seam() {
+    let strip = |ys: &[u8]| ScrollStrip {
+        pixels_rgba: ys.iter().flat_map(|&y| [y, 0, 0, 255]).collect(),
+        width: 1,
+        height: ys.len() as u32,
+    };
+    let prefix = strip(&[0]);
+    let tail = [strip(&[1, 2, 3]), strip(&[4, 5])];
+    for prefix_len in [0, 4096] {
+        let mut visited = 0;
+        let strips = std::iter::repeat_n(&prefix, prefix_len)
+            .chain(&tail)
+            .inspect(|_| visited += 1);
+        // Row 5 is the footer. The previous two side pixels cross strips.
+        let sides: Vec<_> = tail_rows(strips, 4, 3).skip(1).map(|row| row[0]).collect();
+        assert_eq!(sides, [4, 3]);
+        assert_eq!(visited, 2);
     }
 }
 

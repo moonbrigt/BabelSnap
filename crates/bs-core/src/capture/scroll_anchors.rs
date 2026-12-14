@@ -50,6 +50,13 @@ struct Rows<'a> {
     hashes: Vec<u64>,
 }
 
+fn changed_bytes(a: &[u8], b: &[u8]) -> Option<Range<usize>> {
+    let different = |(p, q): (&u8, &u8)| p != q;
+    let first = a.iter().zip(b).position(different)?;
+    let last = a.iter().zip(b).rposition(different)?;
+    Some(first..last + 1)
+}
+
 // The hash proposes candidates only. Verify every byte of the overlapping
 // rows before accepting one. Four independent accumulators avoid serializing
 // the entire width of a high-resolution capture through a general-purpose hash.
@@ -76,6 +83,35 @@ impl<'a> Rows<'a> {
         let hashes = pixels.iter().map(|row| fingerprint(row)).collect();
         Self { pixels, hashes }
     }
+}
+
+// A last resort after both direct and retained-frame matching. Require
+// exact equality outside one small box and independent detail that stayed put.
+pub(super) fn only_indicator_changed(previous: FrameView<'_>, next: FrameView<'_>) -> bool {
+    if previous.format != next.format {
+        return false;
+    }
+    let width = previous.width as usize * 4;
+    let height = previous.height as usize;
+    let (mut left, mut right) = (width, 0);
+    let (mut top, mut bottom) = (height, 0);
+    for (y, (a, b)) in previous.rows().zip(next.rows()).enumerate() {
+        if a == b {
+            continue;
+        }
+        top = top.min(y);
+        bottom = y + 1;
+        if (bottom - top) * 6 > height {
+            return false;
+        }
+        let diff = changed_bytes(a, b).expect("different rows");
+        left = left.min(diff.start);
+        right = right.max(diff.end);
+        if (right - left) * 6 > width {
+            return false;
+        }
+    }
+    has_detail((0..top).chain(bottom..height).map(|y| previous.row(y)))
 }
 
 // Equal full-width rows propose integer shifts. Common whitespace and flat bubble
@@ -230,7 +266,7 @@ fn search(a: &Rows<'_>, b: &Rows<'_>, body: Range<usize>, purpose: Purpose) -> O
 }
 
 /// A floating control or late tile can change a localized part of every
-/// candidate seam. Require independent agreements on both sides, then check
+/// candidate seam. Require independent agreements in unaffected bands, then check
 /// the entire overlap outside a single compact group of changing columns.
 fn stable_columns(
     previous: FrameView<'_>,
@@ -286,9 +322,17 @@ fn stable_columns(
             changed.end = i + 1;
         }
     }
-    if changed.is_empty()
-        || changed.len() > 2
-        || !confirmed[..changed.start].contains(&true)
+    if changed.is_empty() || changed.len() > 2 {
+        return None;
+    }
+    let edge = changed.start == 0 || changed.end == COUNT;
+    if edge {
+        // An edge toast or caret has no second flank. Require a majority
+        // of all bands and bound the actual damage below.
+        if confirmed.iter().filter(|&&v| v).count() <= COUNT / 2 {
+            return None;
+        }
+    } else if !confirmed[..changed.start].contains(&true)
         || !confirmed[changed.end..].contains(&true)
     {
         return None;
@@ -298,29 +342,31 @@ fn stable_columns(
     // bands and share periodic separators with stationary side panels.
     let cols = bands[changed.start].start * 4..bands[changed.end - 1].end * 4;
     let (mut left, mut right) = (cols.len(), 0);
-    let (mut aligned, mut run, mut longest) = (0usize, 0usize, 0usize);
+    let (mut aligned, mut run) = (0usize, 0usize);
+    let mut seam = None;
     for y in common.start..end {
         let a = &above.row(y + dy)[cols.clone()];
         let b = &below.row(y)[cols.clone()];
         if a == b {
             aligned += 1;
             run += 1;
-            longest = longest.max(run);
+            if run >= 4 {
+                seam = Some(y + 1);
+            }
         } else {
             run = 0;
-            let different = |(p, q): (&u8, &u8)| p != q;
-            if let Some(first) = a.iter().zip(b).position(different) {
-                left = left.min(first);
-            }
-            if let Some(last) = a.iter().zip(b).rposition(different) {
-                right = right.max(last + 1);
-            }
+            let diff = changed_bytes(a, b).expect("different rows");
+            left = left.min(diff.start);
+            right = right.max(diff.end);
         }
     }
-    if aligned * 5 < end - common.start || longest < 4 {
-        return Some((ScrollMatchOutcome::NoOverlap, None));
-    }
     let interior = (cols.start + left) / 4..(cols.start + right).div_ceil(4);
+    if edge && (interior.len() * 5 > span.len() || aligned * 2 < end - common.start) {
+        return None;
+    }
+    let Some(seam) = seam.filter(|_| aligned * 5 >= end - common.start) else {
+        return Some((ScrollMatchOutcome::NoOverlap, None));
+    };
     // Even a narrow column can carry its own detailed vertical sequence.
     if !interior.is_empty() {
         let a = Rows::new(previous, &interior);
@@ -332,10 +378,17 @@ fn stable_columns(
             return Some((ScrollMatchOutcome::NoOverlap, None));
         }
     }
-    let (prev, next) = if delta > 0 {
-        (common.end, end)
+    // Preserve committed pixels unless the old corner contains a solid
+    // obstruction and the new frame reveals the surrounding texture.
+    let seam = if edge && cleared_corner(above, below, interior, seam..end, dy) {
+        seam
     } else {
-        (end, common.end)
+        end
+    };
+    let (prev, next) = if delta > 0 {
+        (seam + dy, seam)
+    } else {
+        (seam, seam + dy)
     };
     Some((
         ScrollMatchOutcome::Matched {
@@ -346,4 +399,37 @@ fn stable_columns(
         },
         Some(common),
     ))
+}
+
+fn cleared_corner(
+    above: FrameView<'_>,
+    below: FrameView<'_>,
+    columns: Range<usize>,
+    rows: Range<usize>,
+    dy: usize,
+) -> bool {
+    if rows.len() < 4 || columns.len() < 4 {
+        return false;
+    }
+    // The search band can stop short of the actual screen edge.
+    let width = above.width as usize;
+    let (patch, neighbor) = if columns.start < width - columns.end {
+        (0..columns.end, columns.end)
+    } else {
+        (columns.start..width, columns.start - 1)
+    };
+    let color = above.row(rows.start + dy).as_chunks::<4>().0[patch.start];
+    let mut boundary = 0;
+    let mut revealed = 0;
+    for y in rows.clone() {
+        let old = above.row(y + dy).as_chunks::<4>().0;
+        if old[patch.clone()].iter().any(|&p| p != color) {
+            return false;
+        }
+        boundary += usize::from(old[neighbor] != color);
+        let bytes = patch.start * 4..patch.end * 4;
+        let new = &below.row(y)[bytes.clone()];
+        revealed += usize::from(y > rows.start && new != &below.row(y - 1)[bytes] && detailed(new));
+    }
+    boundary * 2 >= rows.len() && revealed * 2 >= rows.len()
 }

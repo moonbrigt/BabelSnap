@@ -351,14 +351,23 @@ impl Pair {
                 let rows = body.len() - dy.unsigned_abs() as usize - 1;
                 let samples = rows.min(48);
                 let (mut intensity, mut edges) = (Totals::default(), Totals::default());
+                let (start_a, start_b) = (dy.max(0) as usize, (-dy).max(0) as usize);
+                let (mut varied_a, mut varied_b) = (false, false);
                 for i in 0..samples {
                     let y = sample(i, samples, rows);
-                    let p = a[y + dy.max(0) as usize];
-                    let q = b[y + (-dy).max(0) as usize];
+                    let p = a[y + start_a];
+                    let q = b[y + start_b];
+                    varied_a |= p != a[start_a];
+                    varied_b |= q != b[start_b];
                     for j in (0..6).step_by(2) {
                         intensity.add(p[j], q[j]);
                         edges.add(p[j + 1], q[j + 1]);
                     }
+                }
+                // Vertical stripes can score 1 at every offset that excludes
+                // the moving rows, exhausting all refinement slots.
+                if !varied_a || !varied_b {
+                    return f64::NEG_INFINITY;
                 }
                 0.7 * edges.correlation() + 0.3 * intensity.correlation()
             })
@@ -409,12 +418,8 @@ impl Pair {
             .bands()
             .filter(|band| {
                 let varies = |data: &[u8]| {
-                    let base = data[body.start * self.w + band.start];
-                    body.clone().any(|y| {
-                        data[y * self.w + band.start..y * self.w + band.end]
-                            .iter()
-                            .any(|&v| v != base)
-                    })
+                    let row = |y: usize| &data[y * self.w + band.start..y * self.w + band.end];
+                    body.clone().any(|y| row(y) != row(body.start))
                 };
                 varies(&self.a) && varies(&self.b)
             })
@@ -497,6 +502,14 @@ type Alignment<T> = Result<(ScrollMatchOutcome, Option<T>), AnchorConflict>;
 
 pub struct ScrollMatcher;
 impl ScrollMatcher {
+    pub(super) fn only_indicator_changed(
+        previous: FrameView<'_>,
+        next: FrameView<'_>,
+        viewport: IntRect,
+    ) -> bool {
+        anchors::only_indicator_changed(previous.subview(viewport), next.subview(viewport))
+    }
+
     pub fn match_frames(previous: FrameView<'_>, next: FrameView<'_>) -> ScrollMatchOutcome {
         Self::match_regions(previous, next, None).map_or(ScrollMatchOutcome::NoOverlap, |m| m.0)
     }
@@ -558,7 +571,7 @@ impl ScrollMatcher {
         if let Some(r) = viewport::detect(previous, next)
             && (r.x as usize > span.start
                 || (r.right() as usize) < span.end
-                || (r.height as usize) < (h * 3).div_ceil(5))
+                || (r.height as usize) < h)
         {
             let result = Self::match_viewport(previous, next, r, false)?;
             if matches!(result.0, Matched { .. }) {
@@ -601,6 +614,22 @@ impl ScrollMatcher {
         } else {
             viewport::extend(above, below, rect, shift_px as usize)
         };
+        if !locked && viewport != rect {
+            // A cropped search may have excluded an entire reverse overlap.
+            // Require the same unique signed displacement in the restored view.
+            let (verified, _) = Self::match_band(
+                previous.subview(viewport),
+                next.subview(viewport),
+                0..viewport.width as usize,
+                Some(0..viewport.height as usize),
+            )?;
+            if !matches!(verified, Matched { seam_in_prev: a, seam_in_next: b, .. }
+                if a as i64 - b as i64 == seam_in_prev as i64 - seam_in_next as i64)
+            {
+                return Ok((NoOverlap, None));
+            }
+            return Ok(Self::translate(verified, viewport.y as u32, viewport));
+        }
         Ok(Self::translate(result, rect.y as u32, viewport))
     }
 
