@@ -36,7 +36,7 @@ unsafe extern "system" fn wheel_hook(code: i32, message: usize, data: isize) -> 
 /// Dropped before opening a dialog, returning to manual mode or closing the host.
 pub struct WheelTakeover {
     hook: HHOOK,
-    foreground: HWND,
+    foreground: Cell<HWND>,
 }
 impl WheelTakeover {
     pub fn watch(region: IntRect) -> Option<Self> {
@@ -58,11 +58,30 @@ impl WheelTakeover {
         LISTENING.set(Some(region));
         Some(Self {
             hook,
-            foreground: unsafe { GetForegroundWindow() },
+            foreground: Cell::new(foreground_root()),
         })
     }
     pub fn requested(&self) -> bool {
-        TAKEN_OVER.get() || unsafe { GetForegroundWindow() } != self.foreground
+        TAKEN_OVER.get() || foreground_root() != self.foreground.get()
+    }
+
+    /// Focus may settle back on the selected pane after the overlay closes.
+    /// Once it does, switching away (even to the original app) interrupts.
+    pub fn requested_for(&self, target: ScrollTarget) -> bool {
+        TAKEN_OVER.get() || target.switched_away(&self.foreground, foreground_root())
+    }
+
+    /// Use the same foreground history for polling and the final SendInput gate.
+    pub fn inject_wheel(
+        &self,
+        target: ScrollTarget,
+        point: IntPoint,
+        delta: i32,
+    ) -> Result<(), ScrollWheelError> {
+        if TAKEN_OVER.get() {
+            return Err(ScrollWheelError::TargetChanged);
+        }
+        target.inject_with_focus(point, delta, &self.foreground)
     }
 }
 impl Drop for WheelTakeover {
@@ -114,7 +133,22 @@ pub enum ScrollWheelError {
 
 /// The root window originally selected for long capture.
 #[derive(Clone, Copy)]
-pub struct ScrollTarget(HWND);
+pub struct ScrollTarget {
+    window: HWND,
+    initial_foreground: HWND,
+}
+
+fn foreground_root() -> HWND {
+    root(unsafe { GetForegroundWindow() })
+}
+
+fn wheel_follows_pointer() -> bool {
+    let mut routing = MOUSEWHEEL_ROUTING_FOCUS;
+    unsafe {
+        SystemParametersInfoW(SPI_GETMOUSEWHEELROUTING, 0, (&raw mut routing).cast(), 0) != 0
+            && routing == MOUSEWHEEL_ROUTING_MOUSE_POS
+    }
+}
 
 fn hit_window(target: IntPoint) -> HWND {
     unsafe {
@@ -132,7 +166,36 @@ fn root(window: HWND) -> HWND {
 impl ScrollTarget {
     pub fn at(point: IntPoint) -> Option<Self> {
         let root = root(hit_window(point));
-        (!root.is_null()).then_some(Self(root))
+        (!root.is_null()).then(|| Self {
+            window: root,
+            initial_foreground: foreground_root(),
+        })
+    }
+
+    fn switched_away(self, previous: &Cell<HWND>, current: HWND) -> bool {
+        if current == self.window {
+            previous.set(current);
+        }
+        previous.get() != current || (current != self.window && current != self.initial_foreground)
+    }
+
+    // Never relax hit testing. Only an unchanged foreground from the original
+    // capture is safe when Windows explicitly routes wheels by pointer.
+    fn required_focus(
+        self,
+        foreground: &Cell<HWND>,
+        current: HWND,
+        follows_pointer: impl FnOnce() -> bool,
+    ) -> Option<HWND> {
+        if !self.switched_away(foreground, current)
+            && current != self.window
+            && !current.is_null()
+            && follows_pointer()
+        {
+            None
+        } else {
+            Some(current)
+        }
     }
 
     fn send(
@@ -141,7 +204,7 @@ impl ScrollTarget {
         foreground_root: Option<HWND>,
         wheel: impl FnOnce() -> bool,
     ) -> Result<(), ScrollWheelError> {
-        if hit_root != self.0 || foreground_root.is_some_and(|window| window != self.0) {
+        if hit_root != self.window || foreground_root.is_some_and(|window| window != self.window) {
             return Err(ScrollWheelError::TargetChanged);
         }
         if wheel() {
@@ -167,12 +230,21 @@ impl ScrollTarget {
 
     /// Batch move, wheel and restore so user input cannot interleave.
     pub fn inject_wheel(self, target: IntPoint, delta: i32) -> Result<(), ScrollWheelError> {
+        self.inject_with_focus(target, delta, &Cell::new(self.initial_foreground))
+    }
+
+    fn inject_with_focus(
+        self,
+        target: IntPoint,
+        delta: i32,
+        foreground: &Cell<HWND>,
+    ) -> Result<(), ScrollWheelError> {
         let start = cursor_position().ok_or(ScrollWheelError::Unavailable)?;
         let send = |inputs: &[INPUT]| {
             // Windows can route wheel input to either the hovered or focused window.
             self.send(
                 root(hit_window(target)),
-                Some(root(unsafe { GetForegroundWindow() })),
+                self.required_focus(foreground, foreground_root(), wheel_follows_pointer),
                 || send_mouse(inputs),
             )
         };
@@ -236,11 +308,60 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_focus_can_settle_on_target_but_foreground_switch_interrupts() {
+        let pane = std::ptr::without_provenance_mut(1);
+        let initial = std::ptr::without_provenance_mut(2);
+        let other = std::ptr::without_provenance_mut(3);
+        let target = ScrollTarget {
+            window: pane,
+            initial_foreground: initial,
+        };
+        let watch = Cell::new(initial);
+        assert!(target.switched_away(&Cell::new(other), other));
+        assert!(!target.switched_away(&watch, initial));
+        let send = |hit, focus, hover| {
+            target.send(hit, target.required_focus(&watch, focus, || hover), || true)
+        };
+        assert_eq!(send(pane, initial, true), Ok(()));
+        for result in [
+            send(pane, initial, false),
+            send(other, initial, true),
+            send(pane, other, true),
+            send(pane, null_mut(), true),
+        ] {
+            assert_eq!(result, Err(ScrollWheelError::TargetChanged));
+        }
+        assert!(!target.switched_away(&watch, pane));
+        assert_eq!(send(pane, pane, false), Ok(()));
+        assert!(target.switched_away(&watch, initial));
+        assert!(target.switched_away(&watch, other));
+    }
+
+    #[test]
+    fn returning_to_initial_foreground_between_poll_and_injection_sends_nothing() {
+        let pane = std::ptr::without_provenance_mut(1);
+        let initial = std::ptr::without_provenance_mut(2);
+        let target = ScrollTarget {
+            window: pane,
+            initial_foreground: initial,
+        };
+        let watch = Cell::new(initial);
+        assert!(!target.switched_away(&watch, pane));
+        // The final foreground sample differs from the immediately preceding poll.
+        let focus = target.required_focus(&watch, initial, || true);
+        let result = target.send(pane, focus, || panic!("sent after a foreground switch"));
+        assert_eq!(result, Err(ScrollWheelError::TargetChanged));
+    }
+
+    #[test]
     fn changed_hit_or_foreground_sends_zero_wheel_inputs() {
         // Window identity is compared here. The fake handles never reach Win32.
         let selected = std::ptr::without_provenance_mut(1);
         let other = std::ptr::without_provenance_mut(2);
-        let target = ScrollTarget(selected);
+        let target = ScrollTarget {
+            window: selected,
+            initial_foreground: selected,
+        };
         let inputs = Cell::new(0);
         let wheel = || {
             inputs.set(inputs.get() + 1);

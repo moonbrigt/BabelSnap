@@ -283,15 +283,44 @@ struct Layers {
     confirmed_height: u32,
 }
 
+// Keep the underlying pane active even when Windows sends WM_MOUSEACTIVATE
+// for a layered toolbar. MA_NOACTIVATE still delivers the button press.
+unsafe extern "system" fn bar_proc(
+    hwnd: HWND,
+    message: u32,
+    w: usize,
+    l: isize,
+    id: usize,
+    _: usize,
+) -> isize {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    if message == WM_MOUSEACTIVATE {
+        return MA_NOACTIVATE as isize;
+    }
+    unsafe {
+        if message == WM_NCDESTROY {
+            RemoveWindowSubclass(hwnd, Some(bar_proc), id);
+        }
+        DefSubclassProc(hwnd, message, w, l)
+    }
+}
+
 impl Layers {
     fn new(desktop: IntRect, screen: IntRect, region: IntRect, scale: f32) -> Result<Self> {
         let layout = ScrollBar::new(region, screen, scale);
+        let bar = CardWindow::toolbar(layout.bounds)?;
+        if unsafe {
+            windows_sys::Win32::UI::Shell::SetWindowSubclass(bar.window.0, Some(bar_proc), 0, 0)
+        } == 0
+        {
+            return Err("无法设置长截图工具栏".into());
+        }
         Ok(Self {
             english: false,
             masks: masks(desktop, region, px(2., scale))?,
             hint: CardWindow::new(layout.bounds, true)?,
             preview: CardWindow::new(layout.bounds, true)?,
-            bar: CardWindow::toolbar(layout.bounds)?,
+            bar,
             preview_cache: ScrollPreviewCache::new(region, screen, layout.bounds, scale),
             layout,
             region,
@@ -464,11 +493,11 @@ fn drive_wheel(
     pointer: Option<IntPoint>,
     layers: &Layers,
     observed: Observation,
-    target: Option<ScrollTarget>,
+    target: Option<(ScrollTarget, &WheelTakeover)>,
     gap: bool,
     guard: SessionGuard,
 ) -> Mode {
-    let Some(target) = target else {
+    let Some((target, watch)) = target else {
         return Mode::Unavailable;
     };
     let blocked = [
@@ -497,7 +526,7 @@ fn drive_wheel(
                 if area.contains(point) && !blocked.iter().flatten().any(|r| r.contains(point)) {
                     let result = match method {
                         wheel::Method::Posted => target.post_wheel(point, delta),
-                        wheel::Method::System => target.inject_wheel(point, delta),
+                        wheel::Method::System => watch.inject_wheel(target, point, delta),
                     };
                     if let Some(mode) = Mode::after_wheel(result, gap) {
                         return mode;
@@ -777,7 +806,11 @@ fn run_session(
                 },
             }
         }
-        if mode.automatic() && takeover.as_ref().is_some_and(WheelTakeover::requested) {
+        if mode.automatic()
+            && takeover
+                .as_ref()
+                .is_some_and(|watch| target.is_some_and(|t| watch.requested_for(t)))
+        {
             mode = if matches!(mode, Mode::Automatic { gap: true }) {
                 Mode::NoOverlap
             } else {
@@ -945,7 +978,11 @@ fn run_session(
         }
         drop(preview);
         if mode.automatic() && latest.at.elapsed() > Duration::from_secs(1) {
-            mode.toggle();
+            mode = if matches!(mode, Mode::Automatic { gap: true }) {
+                Mode::NoOverlap
+            } else {
+                Mode::Unavailable
+            };
             takeover.take();
             cycle = None;
         }
@@ -953,14 +990,15 @@ fn run_session(
             && guard.is_current()
             && sampling.as_ref().is_some_and(Sampling::caught_up)
             && latest.at.elapsed() <= WHEEL_INTERVAL
-            && takeover.as_ref().is_some_and(|watch| !watch.requested())
+            && let Some(watch) = takeover.as_ref()
+            && target.is_none_or(|t| !watch.requested_for(t))
         {
             mode = drive_wheel(
                 &mut cycle,
                 auto_pointer,
                 &layers,
                 latest,
-                target,
+                target.map(|t| (t, watch)),
                 gap,
                 guard,
             );
@@ -978,6 +1016,49 @@ fn run_session(
 #[cfg(test)]
 #[path = "win_scroll_review.rs"]
 mod review;
+
+#[cfg(test)]
+#[test]
+fn auto_button_keeps_target_focus_and_delivers_the_click() {
+    let screen = IntRect::new(-20000, -20000, 1280, 800);
+    let area = IntRect::new(-19800, -19800, 640, 360);
+    let layers = Layers::new(screen, screen, area, 1.).unwrap();
+    let hwnd = layers.bar.window.0;
+    assert_ne!(
+        unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE,
+        0
+    );
+    assert_eq!(
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_MOUSEACTIVATE,
+                0,
+                ((WM_LBUTTONDOWN as isize) << 16) | HTCLIENT as isize,
+            )
+        },
+        MA_NOACTIVATE as isize
+    );
+    let y = layers.layout.bounds.height / 2;
+    let x = (0..layers.layout.bounds.width)
+        .find(|&x| layers.layout.hit(IntPoint::new(x, y)) == Some(ScrollButton::Toggle))
+        .unwrap();
+    let mut pressed = None;
+    let foreground = unsafe { GetForegroundWindow() };
+    for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+        let msg = MSG {
+            hwnd,
+            message,
+            lParam: ((y << 16) | x) as isize,
+            ..Default::default()
+        };
+        assert_eq!(
+            bar_click(&mut pressed, &msg, &layers.layout),
+            (message == WM_LBUTTONUP).then_some(ScrollButton::Toggle)
+        );
+    }
+    assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+}
 
 #[cfg(test)]
 #[test]

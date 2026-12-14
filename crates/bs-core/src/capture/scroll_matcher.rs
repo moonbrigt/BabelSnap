@@ -142,6 +142,9 @@ impl Score {
         self.correlation + self.inliers * 0.18 - self.error.min(64.) / 320.
     }
 }
+const MIN_OVERLAP: usize = 16;
+const SHORT_OVERLAP_END: usize = 24;
+
 struct Pair {
     a: Vec<u8>,
     b: Vec<u8>,
@@ -189,6 +192,7 @@ impl Pair {
             return false;
         }
         let overlap = body.len() - shift;
+        let pixels = (overlap * self.span.len()) as u64;
         let mut error = 0u64;
         let mut edge_error = 0u64;
         let mut energy = 0u64;
@@ -209,14 +213,14 @@ impl Pair {
                     edge_error += u64::from(ga.abs_diff(gb));
                 }
             }
+            if error > pixels * 8 {
+                return false;
+            }
             conflicting_rows += usize::from(conflict > 1);
         }
-        let pixels = (overlap * self.span.len()) as u64;
         // Sparse text: even a handful of conflicting glyph rows disqualifies
         // the offset. A dense feed can have an independently animated sidebar.
-        error <= pixels * 8
-            && edge_error <= energy / 3 + pixels / 3
-            && (energy > pixels * 6 || conflicting_rows <= 2)
+        edge_error <= energy / 3 + pixels / 3 && (energy > pixels * 6 || conflicting_rows <= 2)
     }
     // Luminance error, horizontal edge error, horizontal edge energy and strongest edge.
     fn row_difference(&self, ay: usize, by: usize) -> [f64; 4] {
@@ -412,7 +416,7 @@ impl Pair {
         Some((dy, best))
     }
     fn displacement(&self, body: &Range<usize>) -> Option<(i32, f32)> {
-        let minimum = (body.len() / 6).clamp(24, 96);
+        let minimum = (body.len() / 6).clamp(MIN_OVERLAP, 96);
         let max = body.len().checked_sub(minimum)? as i32;
         let bands: Vec<_> = self
             .bands()
@@ -476,6 +480,79 @@ impl Pair {
         }
         (verified >= needed && shifted < needed).then_some((dy, (sum / verified as f64) as f32))
     }
+    // A short overlap leaves less support for the band vote. Require dense,
+    // independently aligned detail on both sides, including vertical variation.
+    fn strong_halves(&self, body: &Range<usize>, dy: usize) -> bool {
+        let mid = self.span.start + self.span.len() / 2;
+        [self.span.start..mid, mid..self.span.end]
+            .into_iter()
+            .all(|band| {
+                band.len() >= 16
+                    && self
+                        .score(&band, body, dy as i32, 0, (96, 96))
+                        .is_some_and(|s| !s.smooth && s.correlation >= 0.92 && s.error <= 16.)
+                    && (body.start..body.end - dy - 1)
+                        .filter(|&y| {
+                            let row = y * self.w;
+                            band.clone()
+                                .filter(|&x| {
+                                    self.b[row + x].abs_diff(self.b[row + x + self.w]) >= 12
+                                })
+                                .take(4)
+                                .count()
+                                == 4
+                        })
+                        .take(8)
+                        .count()
+                        == 8
+            })
+    }
+
+    // At a fractional scroll position a renderer may blend two adjacent
+    // scanlines. A single shared blend must explain the entire overlap, not
+    // just a few matching edges. Never interpolate pixels into the output.
+    fn fractional_overlap(&self, body: &Range<usize>, dy: i32) -> bool {
+        let start = body.start;
+        let end = body.end - dy.unsigned_abs() as usize;
+        let matches = |a: &[u8], b: &[u8], offset_a: usize, offset_b: usize| {
+            [-1isize, 1].into_iter().any(|step| {
+                (0..=8).any(|weight| {
+                    (start..end).all(|y| {
+                        let row = (y + offset_a) * self.w;
+                        let other = (y + offset_b) * self.w;
+                        let adjacent = (y + offset_a)
+                            .checked_add_signed(step)
+                            .filter(|&n| n < self.h)
+                            .map(|n| n * self.w);
+                        self.span.clone().all(|x| {
+                            let p = i32::from(a[row + x]);
+                            let q = i32::from(b[other + x]);
+                            let residual = q * 32 - (32 - weight) * p;
+                            // Even at the boundary an unseen neighbour is
+                            // limited to a luminance in 0..=255.
+                            let contribution = adjacent.map_or_else(
+                                || residual.clamp(0, 255 * weight),
+                                |i| i32::from(a[i + x]) * weight,
+                            );
+                            (residual - contribution).abs() <= 32 * 6
+                        })
+                    })
+                })
+            })
+        };
+        let (a, b) = (dy.max(0) as usize, (-dy).max(0) as usize);
+        matches(&self.a, &self.b, a, b) || matches(&self.b, &self.a, b, a)
+    }
+
+    // A sharper 16–23 row peak cannot rule out a longer, softer rollback.
+    // Check both signs independently of the band ranking, including zero.
+    fn competing_overlap(&self, body: &Range<usize>, chosen: i32) -> bool {
+        let limit = (body.len() - MIN_OVERLAP) as i32;
+        (-limit..=limit).any(|dy| {
+            dy != chosen && (self.verifies_overlap(body, dy) || self.fractional_overlap(body, dy))
+        })
+    }
+
     fn seam(&self, body: Range<usize>, dy: usize) -> usize {
         let end = body.end - dy;
         let start = (body.start + 1).max(end.saturating_sub(36));
@@ -666,19 +743,37 @@ impl ScrollMatcher {
         known: Option<Range<usize>>,
     ) -> Alignment<Range<usize>> {
         use ScrollMatchOutcome::*;
+        let luminance_pair = || Pair {
+            a: previous.luminance(),
+            b: next.luminance(),
+            w: previous.width as usize,
+            h: previous.height as usize,
+            span: span.clone(),
+        };
         if let Some(result) = anchors::exact(previous, next, &span, known.as_ref())? {
+            // Exact row hashes cannot disprove a longer, antialiased match.
+            // Keep the normal exact path free of luminance allocations.
+            if let (
+                Matched {
+                    shift_px,
+                    seam_in_prev,
+                    seam_in_next,
+                    ..
+                },
+                Some(body),
+            ) = &result
+                && body.len() - (*shift_px as usize) < SHORT_OVERLAP_END
+                && luminance_pair()
+                    .competing_overlap(body, *seam_in_prev as i32 - *seam_in_next as i32)
+            {
+                return Err(AnchorConflict::MultipleOffsets);
+            }
             return match result {
                 (NoOverlap, _) => Err(AnchorConflict::DisputedColumns),
                 _ => Ok(result),
             };
         }
-        let mut pair = Pair {
-            a: previous.luminance(),
-            b: next.luminance(),
-            w: previous.width as usize,
-            h: previous.height as usize,
-            span,
-        };
+        let mut pair = luminance_pair();
         if pair.stationary(known.as_ref().unwrap_or(&(0..pair.h))) {
             return Ok((Stationary, None));
         }
@@ -705,8 +800,16 @@ impl ScrollMatcher {
                 body.end += 1;
             }
         }
-        if !pair.verifies_overlap(&body, dy as i32) {
+        // The frames have been ordered above, so the winning shift is positive.
+        // Short overlaps must explain every row, even if the mean error is low.
+        let short = body.len() - dy < SHORT_OVERLAP_END;
+        if (short || !pair.verifies_overlap(&body, dy as i32))
+            && (!pair.strong_halves(&body, dy) || !pair.fractional_overlap(&body, dy as i32))
+        {
             return Ok((NoOverlap, None));
+        }
+        if short && pair.competing_overlap(&body, dy as i32) {
+            return Err(AnchorConflict::MultipleOffsets);
         }
         let aligned = if displacement > 0 { next } else { previous };
         let columns = pair.span.start * 4..pair.span.end * 4;

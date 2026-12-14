@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 // A late initial render must not get a second impulse just because several
 // unchanged frames have been sampled since the first dispatch.
-pub(super) const FIRST_RESPONSE: Duration = Duration::from_millis(400);
+pub(super) const FIRST_RESPONSE: Duration = Duration::from_millis(320);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Method {
@@ -164,12 +164,14 @@ impl WheelCycle {
             } else if sent.observation.matched {
                 let fraction = u64::from(advance.min(viewport)) * 120 / u64::from(viewport.max(1));
                 Duration::from_millis(72 + fraction)
-            } else if self.target > 0 && !self.successful {
-                Duration::from_millis(125)
-            } else if !self.successful {
+            } else if self.successful {
+                WHEEL_INTERVAL
+            } else if self.target == 0 {
+                // Both delivery methods can start a delayed render. Do not
+                // attribute it to another pane before this window expires.
                 FIRST_RESPONSE
             } else {
-                WHEEL_INTERVAL
+                Duration::from_millis(112)
             };
             if now < sent.at + delay
                 || (now < sent.at + Duration::from_millis(600)
@@ -270,6 +272,58 @@ mod tests {
     }
     fn wheel(delta: i32) -> Action {
         Action::Wheel(POINT, Method::Posted, delta)
+    }
+
+    #[test]
+    fn delayed_first_system_response_stays_on_the_original_target() {
+        let other = IntPoint::new(20, 120);
+        let mut driver = WheelCycle::new(vec![POINT, other]);
+        let start = Instant::now();
+        assert_eq!(driver.advance(start, 400, 400, false), wheel(-120));
+        driver.observe(start + SAMPLE_INTERVAL, Sample::Unchanged);
+        let sent = start + FIRST_RESPONSE;
+        let system = Action::Wheel(POINT, Method::System, -120);
+        assert_eq!(driver.advance(sent, 400, 400, false), system);
+        driver.observe(at(sent, 16), Sample::Unchanged);
+        assert_eq!(driver.advance(at(sent, 128), 400, 400, false), Action::Wait);
+        driver.observe(at(sent, 160), progress(80));
+        assert_eq!(driver.advance(at(sent, 175), 480, 400, false), Action::Wait);
+        assert_eq!(driver.advance(at(sent, 220), 480, 400, false), system);
+    }
+
+    #[test]
+    fn ignored_post_and_dead_sidebar_reach_system_scroll_then_keep_the_working_point() {
+        let sidebar = IntPoint::new(20, 120);
+        let mut driver = WheelCycle::new(vec![sidebar, POINT]);
+        let start = Instant::now();
+        for (ms, point, method) in [
+            (0, sidebar, Method::Posted),
+            (320, sidebar, Method::System),
+            (640, POINT, Method::Posted),
+            (752, POINT, Method::System),
+        ] {
+            if ms > 0 {
+                assert_eq!(
+                    driver.advance(at(start, ms - 1), 400, 400, false),
+                    Action::Wait
+                );
+            }
+            assert_eq!(
+                driver.advance(at(start, ms), 400, 400, false),
+                Action::Wheel(point, method, -120)
+            );
+            driver.observe(at(start, ms + 16), Sample::Unchanged);
+        }
+        driver.observe(at(start, 788), progress(40));
+        driver.observe(at(start, 832), progress(40));
+        assert_eq!(
+            driver.advance(at(start, 858), 480, 400, false),
+            Action::Wait
+        );
+        assert_eq!(
+            driver.advance(at(start, 888), 480, 400, false),
+            Action::Wheel(POINT, Method::System, -120)
+        );
     }
 
     #[test]

@@ -348,7 +348,15 @@ fn activate_fixture(hwnd: HWND, region: IntRect) {
     }
 }
 
-fn drive(region: IntRect, screen: IntRect, automatic: bool, fixture: &Fixture) -> ScrollSession {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    Manual,
+    Hotkey,
+    Button,
+}
+
+fn drive(region: IntRect, screen: IntRect, start: Start, fixture: &Fixture) -> ScrollSession {
+    let automatic = start != Start::Manual;
     let center = IntPoint::new(region.x + region.width / 2, region.y + region.height / 2);
     let scale = monitor_scale(POINT {
         x: center.x,
@@ -359,6 +367,10 @@ fn drive(region: IntRect, screen: IntRect, automatic: bool, fixture: &Fixture) -
     let x = (0..toolbar.bounds.width)
         .find(|&x| toolbar.hit(IntPoint::new(x, y)) == Some(ScrollButton::Done))
         .unwrap();
+    let toggle = (0..toolbar.bounds.width)
+        .find(|&x| toolbar.hit(IntPoint::new(x, y)) == Some(ScrollButton::Toggle))
+        .unwrap();
+    let button = IntPoint::new(toolbar.bounds.x + toggle, toolbar.bounds.y + y);
     let point = POINT {
         x: toolbar.bounds.x + x,
         y: toolbar.bounds.y + y,
@@ -382,7 +394,17 @@ fn drive(region: IntRect, screen: IntRect, automatic: bool, fixture: &Fixture) -
             }
             thread::sleep(Duration::from_millis(20));
         };
-        if automatic {
+        let prior = cursor_position();
+        let mut positioned = true;
+        if start == Start::Button {
+            // Direct messages only to the test-owned bar. No system click.
+            unsafe {
+                positioned =
+                    SetCursorPos(button.x, button.y) != 0 && cursor_position() == Some(button);
+                PostMessageW(bar, WM_LBUTTONDOWN, 0, ((y << 16) | toggle) as isize);
+                PostMessageW(bar, WM_LBUTTONUP, 0, ((y << 16) | toggle) as isize);
+            }
+        } else if start == Start::Hotkey {
             unsafe { PostMessageW(bar, WM_HOTKEY, SPACE_HOTKEY as usize, 0) };
         }
         while wheels.offset.load(Relaxed) < ADVANCE && Instant::now() < deadline {
@@ -403,6 +425,13 @@ fn drive(region: IntRect, screen: IntRect, automatic: bool, fixture: &Fixture) -
             PostMessageW(bar, WM_LBUTTONDOWN, 0, ((y << 16) | x) as isize);
             PostMessageW(bar, WM_LBUTTONUP, 0, ((y << 16) | x) as isize);
         }
+        if start == Start::Button
+            && cursor_position() == Some(button)
+            && let Some(p) = prior
+        {
+            unsafe { SetCursorPos(p.x, p.y) };
+        }
+        assert!(positioned, "pointer did not reach the auto-scroll button");
         assert!(settled, "wheel kept firing after bottom");
     });
     // The input worker lives only for this test fixture and joins after capture.
@@ -445,15 +474,17 @@ fn native_modal_manual_and_auto_scroll() {
         WIDTH as i32,
         HEIGHT as i32,
     );
-    for (automatic, name) in [
-        (false, "02-inner-modal-manual-long-capture.png"),
-        (true, "01-inner-modal-long-capture.png"),
+    for (start, name) in [
+        (Start::Manual, "02-inner-modal-manual-long-capture.png"),
+        (Start::Hotkey, "01-inner-modal-long-capture.png"),
+        (Start::Button, "03-inner-modal-button-long-capture.png"),
     ] {
+        let automatic = start != Start::Manual;
         let fixture = make_fixture(region);
         assert_eq!(unsafe { GetForegroundWindow() }, fixture.window.0);
         let prior = cursor_position().unwrap();
         let sidebar = IntPoint::new(region.x + 85, region.y + 210);
-        if automatic {
+        if start == Start::Hotkey {
             assert_ne!(unsafe { SetCursorPos(sidebar.x, sidebar.y) }, 0);
         }
         let initial = capture(region).unwrap();
@@ -464,21 +495,25 @@ fn native_modal_manual_and_auto_scroll() {
             )
             .unwrap();
         }
-        let session = drive(region, screen, automatic, &fixture);
-        if automatic && cursor_position() == Some(sidebar) {
+        let session = drive(region, screen, start, &fixture);
+        if start == Start::Hotkey && cursor_position() == Some(sidebar) {
             unsafe { SetCursorPos(prior.x, prior.y) };
         }
         let final_frame = materialize(&session);
         assert_eq!(fixture.wheels.offset.load(Relaxed), ADVANCE);
         assert!(fixture.wheels.system.load(Relaxed) > 0);
-        if automatic {
+        if start == Start::Button {
+            assert_eq!(unsafe { GetForegroundWindow() }, fixture.window.0);
+            assert!(fixture.wheels.posted.load(Relaxed) >= 1);
+        }
+        if start == Start::Hotkey {
             assert!(
                 fixture.wheels.posted.load(Relaxed) >= 2,
                 "sidebar and viewport were not probed"
             );
         }
         eprintln!(
-            "automatic={automatic} posted={} system={}",
+            "start={start:?} posted={} system={}",
             fixture.wheels.posted.load(Relaxed),
             fixture.wheels.system.load(Relaxed)
         );
