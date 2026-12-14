@@ -57,70 +57,80 @@ impl InPlaceImageRenderer {
         Self::overlay(original, lines, &CancellationToken::new())
     }
 
-    pub(crate) fn overlay(
-        mut image: RgbaImage,
+    fn overlay(
+        image: RgbaImage,
         lines: &[(OcrLine, String)],
         stop: &CancellationToken,
     ) -> Result<RenderedImage, DocsError> {
-        // Sample all backgrounds before painting, including when OCR boxes overlap.
-        let mut boxes: Vec<_> = lines
+        let blocks: Vec<_> = lines
             .iter()
-            .map(|(line, _)| Rect::for_line(line, &image))
+            .map(|(line, text)| reflow::Block {
+                lines: std::slice::from_ref(line),
+                text: (!bs_core::image_literal(&line.text)).then_some(text.as_str()),
+            })
             .collect();
-        let mut fonts = Fonts::default();
-        let mut work = Vec::new();
-        for (index, (_, text)) in lines.iter().enumerate() {
-            check_cancel(stop)?;
-            let Some(rect) = boxes[index] else { continue };
-            if text.trim().is_empty() {
-                continue;
-            }
-            let background = rect.background(&image);
-            let glyphs: Vec<_> = text.chars().map(|ch| fonts.glyph(ch)).collect();
-            let ink_ratio = Layout::ink_ratio(&glyphs);
-            let height = rect.source_ink_height(&image, background);
-            let natural = height / ink_ratio;
-            let needed = RowWidth::measure(&glyphs, natural).width().ceil() as u32;
-            let mut area = rect.extend_right(&image, background, needed, &boxes, index);
-            // Prefer a small single-line adjustment over wrapping a trailing glyph.
-            // When width would cost more than 12% of the ink height, try a second row.
-            if (area.right - area.left) as f32 / (needed.max(1) as f32) < 0.88
-                || text.contains('\n')
-            {
-                area = area.extend_down(&image, background, height, &boxes, index);
-            }
-            // Later lines must avoid the space reserved by this translation too.
-            boxes[index] = Some(area);
-            let layout = Layout::fit_height(&glyphs, area, ink_ratio, height);
-            work.push((rect, background, area, glyphs, layout));
+        reflow::paint(image, &blocks, stop).and_then(|(pixels, _)| encode(pixels))
+    }
+
+    /// Reconstruct a locally translated page using the exact same paragraph
+    /// boundaries and collision checks as the live translation pipeline.
+    pub fn render_paragraphs(
+        bytes: &[u8],
+        lines: &[OcrLine],
+        translations: &[String],
+    ) -> Result<(RenderedImage, usize), DocsError> {
+        Self::overlay_paragraphs(
+            decode(bytes)?,
+            lines,
+            &bs_core::image_paragraphs(lines),
+            translations,
+            &CancellationToken::new(),
+        )
+        .map(|(image, omitted)| (image, omitted.len()))
+    }
+
+    pub(crate) fn overlay_paragraphs(
+        image: RgbaImage,
+        lines: &[OcrLine],
+        paragraphs: &[bs_core::OcrParagraph],
+        translations: &[String],
+        stop: &CancellationToken,
+    ) -> Result<(RenderedImage, Vec<String>), DocsError> {
+        let (pixels, omitted) =
+            Self::overlay_pixels(image, lines, paragraphs, translations, &[], stop)?;
+        Ok((encode(pixels)?, omitted))
+    }
+
+    pub(crate) fn overlay_pixels(
+        image: RgbaImage,
+        lines: &[OcrLine],
+        paragraphs: &[bs_core::OcrParagraph],
+        translations: &[String],
+        protected: &[OcrLine],
+        stop: &CancellationToken,
+    ) -> Result<(RgbaImage, Vec<String>), DocsError> {
+        if translations.len() != paragraphs.len() {
+            return Err(bs_core::CoreError::InvalidBinding.into());
         }
-        // Erase source edges before drawing so adjacent masks never erase new ink.
-        for (rect, background, ..) in &work {
-            check_cancel(stop)?;
-            let clear = rect.erase_bounds(&image);
-            for y in clear.top..clear.bottom {
-                for x in clear.left..clear.right {
-                    image.put_pixel(x, y, *background);
-                }
-            }
-        }
-        for (_, background, rect, glyphs, layout) in work {
-            check_cancel(stop)?;
-            let lum = luminance(background);
-            let dark = Rgba([17, 24, 39, 255]);
-            let light = Rgba([249, 250, 251, 255]);
-            let ink =
-                if (lum + 0.05).powi(2) >= (luminance(dark) + 0.05) * (luminance(light) + 0.05) {
-                    dark
-                } else {
-                    light
-                };
-            layout.draw(&glyphs, &mut image, rect, ink);
-        }
-        check_cancel(stop)?;
-        encode(image)
+        let blocks: Vec<_> = paragraphs
+            .iter()
+            .zip(translations)
+            .map(|(block, text)| reflow::Block {
+                lines: &lines[block.lines.clone()],
+                text: (!block.verbatim).then_some(text.as_str()),
+            })
+            // Keep excluded symbols in the same collision checks as verbatim
+            // blocks, including when neighboring translations need more room.
+            .chain(protected.iter().map(|mark| reflow::Block {
+                lines: std::slice::from_ref(mark),
+                text: None,
+            }))
+            .collect();
+        reflow::paint(image, &blocks, stop)
     }
 }
+
+mod reflow;
 
 pub(crate) fn decode(bytes: &[u8]) -> Result<RgbaImage, DocsError> {
     let meta = validate_image_payload(bytes)?;
@@ -158,6 +168,44 @@ struct Rect {
     bottom: u32,
 }
 
+#[derive(Clone, Copy)]
+struct SourceInk {
+    rect: Rect,
+    background: Rgba<u8>,
+    height: f32,
+    emphasized: bool,
+    line_count: usize,
+}
+
+impl SourceInk {
+    fn body_height(self, neighbors: &[Option<Self>]) -> f32 {
+        // Descenders can make two lines of the same font appear several
+        // pixels apart in size. Only borrow from a nearby aligned peer.
+        let own = self.rect;
+        let h = own.bottom - own.top;
+        let mut preferred = self.height;
+        for neighbor in neighbors.iter().flatten() {
+            let other = neighbor.rect;
+            let other_h = other.bottom - other.top;
+            let shorter = h.min(other_h);
+            let gap = own
+                .top
+                .max(other.top)
+                .checked_sub(own.bottom.min(other.bottom));
+            if self.background == neighbor.background
+                && self.emphasized == neighbor.emphasized
+                && self.line_count == neighbor.line_count
+                && h.abs_diff(other_h) <= shorter / 4
+                && own.left.abs_diff(other.left) <= shorter / 4
+                && gap.is_some_and(|gap| gap <= h.max(other_h))
+            {
+                preferred = preferred.max(neighbor.height.min(h as f32));
+            }
+        }
+        preferred
+    }
+}
+
 impl Rect {
     fn for_line(line: &OcrLine, image: &RgbaImage) -> Option<Self> {
         let (x, y, w, h) = line.bounds.bounding_rect();
@@ -178,16 +226,6 @@ impl Rect {
             bottom: ((y + h).ceil() as u32).min(image.height()),
         };
         (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
-    }
-
-    fn erase_bounds(self, image: &RgbaImage) -> Self {
-        let pad = if self.bottom - self.top >= 18 { 2 } else { 1 };
-        Self {
-            left: self.left.saturating_sub(pad),
-            top: self.top.saturating_sub(pad),
-            right: self.right.saturating_add(pad).min(image.width()),
-            bottom: self.bottom.saturating_add(pad).min(image.height()),
-        }
     }
 
     fn source_ink_height(self, image: &RgbaImage, background: Rgba<u8>) -> f32 {
@@ -222,9 +260,7 @@ impl Rect {
         }
         // Keep the source line's column. Borrow at most four character widths
         // and stop before any other OCR region, including untranslated ones.
-        let extra = (needed - width)
-            .min(4 * (self.bottom - self.top))
-            .min(width);
+        let extra = (needed - width).min(4 * (self.bottom - self.top));
         let gutter = self.left.min((self.bottom - self.top) / 2);
         let mut limit = (self.right + extra).min(image.width().saturating_sub(gutter));
         for (i, other) in boxes.iter().enumerate() {
@@ -256,10 +292,13 @@ impl Rect {
         image: &RgbaImage,
         bg: Rgba<u8>,
         ink_height: f32,
+        rows: usize,
         boxes: &[Option<Self>],
         index: usize,
     ) -> Self {
-        let required = self.top + (ink_height.ceil() + (1.2 * ink_height).ceil()) as u32;
+        let required = self.top
+            + (ink_height.ceil() + (rows.saturating_sub(1) as f32 * (1.2 * ink_height).ceil()))
+                as u32;
         let mut limit = required.min(image.height());
         for (i, other) in boxes.iter().enumerate() {
             if let Some(other) = other
@@ -279,7 +318,12 @@ impl Rect {
                 })
             })
             .unwrap_or(limit);
-        if bottom >= required && bottom > self.bottom {
+        // A partial strip of margin must not move single-line ink. It is
+        // usable only when it admits at least one additional complete row.
+        let step = (1.2 * ink_height).ceil() as u32;
+        let first = self.top + ink_height.ceil() as u32;
+        let available = |end: u32| end.checked_sub(first).map_or(0, |extra| 1 + extra / step);
+        if available(bottom) > available(self.bottom) {
             Self { bottom, ..self }
         } else {
             self
@@ -362,6 +406,7 @@ fn luminance(color: Rgba<u8>) -> f32 {
 struct Fonts {
     chars: HashMap<char, Option<(FontArc, GlyphId)>>,
     loaded: HashMap<fontdb::ID, FontArc>,
+    emphasized: bool,
 }
 
 struct Character {
@@ -412,7 +457,13 @@ impl Fonts {
         } else if let Some(cached) = self.chars.get(&ch) {
             cached.clone()
         } else {
-            let (db, ids) = system_fonts();
+            let catalog = system_fonts();
+            let db = &catalog.db;
+            let ids = if self.emphasized {
+                &catalog.bold
+            } else {
+                &catalog.regular
+            };
             let outline = ids.iter().find_map(|id| {
                 if let Some(font) = self.loaded.get(id) {
                     let glyph = font.glyph_id(ch);
@@ -440,8 +491,14 @@ impl Fonts {
     }
 }
 
-fn system_fonts() -> &'static (fontdb::Database, Vec<fontdb::ID>) {
-    static FONTS: OnceLock<(fontdb::Database, Vec<fontdb::ID>)> = OnceLock::new();
+struct SystemFonts {
+    db: fontdb::Database,
+    regular: Vec<fontdb::ID>,
+    bold: Vec<fontdb::ID>,
+}
+
+fn system_fonts() -> &'static SystemFonts {
+    static FONTS: OnceLock<SystemFonts> = OnceLock::new();
     FONTS.get_or_init(|| {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
@@ -467,15 +524,18 @@ fn system_fonts() -> &'static (fontdb::Database, Vec<fontdb::ID>) {
                     .iter()
                     .filter_map(|(name, _)| preferred.iter().position(|family| *family == name))
                     .min();
-                (
-                    rank.unwrap_or(preferred.len()),
-                    face.weight.0.abs_diff(400),
-                    face.id,
-                )
+                (rank.unwrap_or(preferred.len()), face.weight.0, face.id)
             })
             .collect();
-        ids.sort_by_key(|&(rank, weight, _)| (rank, weight));
-        (db, ids.into_iter().map(|(_, _, id)| id).collect())
+        let mut ordered = |target| {
+            ids.sort_by_key(|&(rank, weight, _)| (rank, weight.abs_diff(target)));
+            ids.iter().map(|&(_, _, id)| id).collect()
+        };
+        SystemFonts {
+            regular: ordered(400),
+            bold: ordered(700),
+            db,
+        }
     })
 }
 
@@ -545,7 +605,7 @@ impl Layout {
             let line_step = (ink_height * 1.20).ceil();
             let capacity = 1 + ((height - ink_height).max(0.) / line_step) as usize;
             let (rows, complete) = Self::wrap(text, width, size, capacity);
-            if complete || size == 1. {
+            if (complete && ink_height <= height + 0.01) || size == 1. {
                 return Self {
                     size,
                     rows,
@@ -581,12 +641,19 @@ impl Layout {
                     if end == start {
                         return (rows, false);
                     }
-                    end = boundary.unwrap_or(end);
+                    // At the minimum scale, a word break can leave enough
+                    // unused pixels to lose a suffix that would otherwise fit.
+                    if size > 1. {
+                        end = boundary.unwrap_or(end);
+                    }
                     break;
                 }
                 end += 1;
                 // CJK letters can break between glyphs. Latin words wrap at spaces.
                 if matches!(glyph.ch, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}')
+                    && !text
+                        .get(end)
+                        .is_some_and(|next| "。！？，：；、）》」』】”.!?,:%％".contains(next.ch))
                 {
                     boundary = Some(end);
                 }
@@ -606,7 +673,40 @@ impl Layout {
         (rows, start == text.len())
     }
 
-    fn draw(self, text: &[Character], image: &mut RgbaImage, rect: Rect, ink: Rgba<u8>) {
+    fn balance_short_tail(&mut self, glyphs: &[Character], width: f32) {
+        if self.rows.len() < 2 || self.rows.len() > 4 || glyphs.iter().any(|g| g.ch == '\n') {
+            return;
+        }
+        let Some(tail) = self.rows.last() else {
+            return;
+        };
+        if RowWidth::measure(&glyphs[tail.clone()], self.size).width() > width * 0.47 {
+            return;
+        }
+        // Avoid a last line consisting of a single word or punctuation.
+        // Re-wrap at the same scale, preserving every glyph and row count.
+        let mut max_width = width;
+        let mut min_width = width / 2.;
+        for _ in 0..6 {
+            let candidate = f32::midpoint(min_width, max_width);
+            let (rows, complete) = Self::wrap(glyphs, candidate, self.size, self.rows.len());
+            if complete && rows.len() == self.rows.len() {
+                self.rows = rows;
+                max_width = candidate;
+            } else {
+                min_width = candidate;
+            }
+        }
+    }
+
+    fn draw(
+        self,
+        text: &[Character],
+        image: &mut RgbaImage,
+        rect: Rect,
+        background: Rgba<u8>,
+        masks: &[Rect],
+    ) -> bool {
         enum GlyphInk {
             Outline(ab_glyph::OutlinedGlyph),
             Bitmap { ch: char, x: i32, y: i32, side: i32 },
@@ -614,8 +714,11 @@ impl Layout {
         let size = self.size;
         let mut placed = Vec::new();
         let (mut top, mut bottom) = (i32::MAX, i32::MIN);
+        // Align the *ink* to the pixel grid. Rounding the baseline instead
+        // adds a spurious row when ascent and descent are both fractional.
+        let ascent = text.iter().map(|g| -g.ink.min.y * size).fold(0., f32::max);
         for (row, range) in self.rows.into_iter().enumerate() {
-            let baseline = row as f32 * self.line_step;
+            let baseline = ascent.fract() + row as f32 * self.line_step;
             let row_text = &text[range];
             let mut x = rect.left as f32 - RowWidth::measure(row_text, size).left.floor();
             for g in row_text {
@@ -625,12 +728,20 @@ impl Layout {
                             font.outline_glyph(id.with_scale_and_position(size, point(x, baseline)))
                         {
                             let bounds = glyph.px_bounds();
+                            if bounds.min.x < rect.left as f32 || bounds.max.x > rect.right as f32 {
+                                return false;
+                            }
                             top = top.min(bounds.min.y as i32);
                             bottom = bottom.max(bounds.max.y as i32);
                             placed.push(GlyphInk::Outline(glyph));
+                        } else {
+                            return false;
                         }
                     } else {
                         let side = (size * 0.75).max(1.) as i32;
+                        if BASIC_FONTS.get(g.ch).is_none() || x as i32 + side > rect.right as i32 {
+                            return false;
+                        }
                         let y = baseline.round() as i32 - side;
                         top = top.min(y);
                         bottom = bottom.max(y + side);
@@ -645,10 +756,31 @@ impl Layout {
                 x += g.advance(size);
             }
         }
-        if placed.is_empty() {
-            return;
+        // Pixel bounds are rounded by the font rasterizer. Check the actual
+        // fit before touching even one original pixel, including on failure
+        // to find the glyph for the final character.
+        if placed.is_empty() || bottom - top > (rect.bottom - rect.top) as i32 {
+            return false;
         }
         let shift = (rect.top as i32 + rect.bottom as i32 - top - bottom) / 2;
+        // Erase only the source boxes. A paragraph's gaps and margins are
+        // reserved for new ink and never receive a solid mask.
+        for mask in masks {
+            for y in mask.top..mask.bottom {
+                for x in mask.left..mask.right {
+                    image.put_pixel(x, y, background);
+                }
+            }
+        }
+        let dark = Rgba([17, 24, 39, 255]);
+        let light = Rgba([249, 250, 251, 255]);
+        let ink = if (luminance(background) + 0.05).powi(2)
+            >= (luminance(dark) + 0.05) * (luminance(light) + 0.05)
+        {
+            dark
+        } else {
+            light
+        };
         for glyph in placed {
             match glyph {
                 GlyphInk::Outline(glyph) => {
@@ -683,6 +815,7 @@ impl Layout {
                 }
             }
         }
+        true
     }
 }
 
@@ -690,6 +823,43 @@ impl Layout {
 mod tests {
     use super::*;
     use bs_core::OcrQuad;
+
+    #[test]
+    fn aligned_body_lines_do_not_shrink_just_because_one_lacks_descenders() {
+        let mut source = RgbaImage::from_pixel(550, 126, Rgba([250, 250, 250, 255]));
+        for (top, height) in [(33, 15), (80, 20)] {
+            for y in top..top + height {
+                for x in 25..260 {
+                    source.put_pixel(x, y, Rgba([30, 30, 30, 255]));
+                }
+            }
+        }
+        let overlays = [
+            ("Do not disconnect the cable", 22., 29., 248., 24.),
+            ("until the update is complete.", 20., 76., 254., 28.),
+        ]
+        .map(|(label, x, y, w, h)| {
+            (
+                OcrLine {
+                    text: label.into(),
+                    bounds: OcrQuad::from_rect(x, y, w, h),
+                    confidence: None,
+                },
+                "Updated text".to_owned(),
+            )
+        });
+        let output =
+            InPlaceImageRenderer::overlay(source, &overlays, &CancellationToken::new()).unwrap();
+        let image = decode(&output.png_bytes).unwrap();
+        let heights = [29..53, 76..104].map(|rows| {
+            rows.filter(|&y| (25..260).any(|x| image.get_pixel(x, y)[0] < 180))
+                .count()
+        });
+        assert!(
+            heights[0] >= 18 && heights[0].abs_diff(heights[1]) <= 1,
+            "{heights:?}"
+        );
+    }
 
     #[test]
     fn translated_ink_matches_heading_body_and_legend_at_native_resolution() {
@@ -793,6 +963,26 @@ mod tests {
             "ink rows: {rows:?}"
         );
         assert!(rows.windows(2).any(|r| r[1] > r[0] + 1));
+    }
+
+    #[test]
+    fn last_resort_wrap_uses_the_remaining_width_without_claiming_an_impossible_fit() {
+        let glyphs: Vec<_> = "A oversizedword"
+            .chars()
+            .map(|ch| Character::new(ch, None))
+            .collect();
+        let layout = Layout::fit(
+            &glyphs,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 8,
+                bottom: 2,
+            },
+        );
+        assert_eq!(layout.rows.last().unwrap().end, glyphs.len());
+        let (_, complete) = Layout::wrap(&glyphs, 1., 1., 1);
+        assert!(!complete);
     }
 
     #[test]

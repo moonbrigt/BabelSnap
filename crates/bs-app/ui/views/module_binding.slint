@@ -1,39 +1,69 @@
 import { ActiveBindingInfo, PoolKind } from "../types.slint";
-import { SettingPicker, I18n, SettingCard, SettingRow, Badge, ActionButton, Divider } from "../theme.slint";
+import { TabStrip, SegmentedTab, ChoiceField, I18n, SettingCard, SettingRow, Badge, ActionButton, Divider } from "../theme.slint";
 
 export component ModuleBindingView inherits SettingCard {
     in property <bool> capture;
     in property <ActiveBindingInfo> binding;
+    in property <bool> editable: true;
     callback pool(PoolKind);
+    callback vision(bool);
     callback target(int);
     title: I18n.t("模型与语言", "Models and language");
+    if root.capture: SettingRow {
+        label: I18n.t("翻译方式", "Translate using");
+        details: root.binding.vision ? I18n.t("本机模型直接读图，单独显示译文", "Local image input · text result")
+            : I18n.t("先识别文字，再原位翻译", "Recognize text, then translate in place");
+        TabStrip {
+            SegmentedTab {
+                compact: true;
+                label: I18n.t("OCR 翻译", "OCR translation");
+                selected: !root.binding.vision;
+                enabled: root.editable;
+                activated => { if root.binding.vision { root.vision(false); } }
+            }
+            SegmentedTab {
+                compact: true;
+                label: I18n.t("视觉翻译", "Vision translation");
+                selected: root.binding.vision;
+                enabled: root.editable;
+                activated => { if !root.binding.vision { root.vision(true); } }
+            }
+        }
+    }
+    if root.capture: Divider {}
     SettingRow {
-        label: I18n.t("翻译模型", "Translation model");
+        label: root.binding.vision ? I18n.t("视觉翻译模型", "Vision model") : I18n.t("翻译模型", "Translation model");
+        details: root.binding.scope;
         Badge {
             max-width: 300px;
             label: root.binding.unconfirmed ? I18n.t("待确认", "Needs confirmation")
                 : root.binding.translation == "" ? I18n.t("未绑定", "Unassigned") : root.binding.translation;
         }
         ActionButton {
-            label: root.binding.unconfirmed ? I18n.t("重新确认", "Reconfirm") : I18n.t("更换模型", "Switch model");
+            enabled: root.editable;
+            label: root.binding.unconfirmed ? I18n.t("重新确认", "Reconfirm")
+                : root.binding.translation == "" ? I18n.t("选择模型", "Choose model") : I18n.t("更换模型", "Switch model");
             activated => { root.pool(PoolKind.translation); }
         }
     }
     if root.capture: Divider {}
     if root.capture: SettingRow {
-        label: I18n.t("OCR 模型", "OCR model");
+        label: root.binding.vision ? I18n.t("仅提取文字时使用", "Text extraction only") : I18n.t("OCR 模型", "OCR model");
+        details: root.binding.ocr-scope == root.binding.ocr ? "" : root.binding.ocr-scope;
         Badge { max-width: 300px; label: root.binding.ocr == "" ? I18n.t("未绑定", "Unassigned") : root.binding.ocr; }
-        ActionButton { label: I18n.t("更换 OCR", "Switch OCR"); activated => { root.pool(PoolKind.ocr); } }
+        ActionButton { enabled: root.editable; label: I18n.t("更换 OCR", "Switch OCR"); activated => { root.pool(PoolKind.ocr); } }
     }
     Divider {}
     SettingRow {
         label: I18n.t("目标语言", "Target language");
-        SettingPicker {
+        details: root.binding.language-note;
+        ChoiceField {
+            enabled: root.editable;
             width: 156px;
             field-label: I18n.t("目标语言", "Target language");
             model: I18n.target-languages;
-            current-index: root.binding.target-index;
-            selected => { root.target(self.current-index); }
+            index: root.binding.target-index;
+            chosen(i) => { root.target(i); }
         }
     }
 }

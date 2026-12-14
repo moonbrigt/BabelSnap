@@ -28,10 +28,13 @@ pub(super) struct Surface {
 }
 impl Surface {
     pub(super) fn new(width: i32, height: i32) -> Result<Self> {
-        let len = usize::try_from(width)
-            .ok()
-            .and_then(|w| w.checked_mul(height as usize))
+        if width <= 0 || height <= 0 {
+            return Err("输入画布尺寸无效".into());
+        }
+        let len = (width as usize)
+            .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
+            .filter(|&n| n <= isize::MAX as usize)
             .ok_or("输入画布尺寸无效")?;
         let dc = unsafe { CreateCompatibleDC(null_mut()) };
         if dc.is_null() {
@@ -51,13 +54,20 @@ impl Surface {
         let mut bits = null_mut();
         let bitmap =
             unsafe { CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
-        if bitmap.is_null() {
+        let previous = if bitmap.is_null() || bits.is_null() {
+            null_mut()
+        } else {
+            unsafe { SelectObject(dc, bitmap) }
+        };
+        if previous.is_null() || previous as isize == -1 {
             unsafe {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
                 DeleteDC(dc);
             }
             return Err("无法创建输入位图".into());
         }
-        let previous = unsafe { SelectObject(dc, bitmap) };
         Ok(Self {
             dc,
             bitmap,
@@ -279,7 +289,9 @@ pub(super) fn layout(e: &mut Editor, restyle: bool) -> Result<()> {
             let visible = clip.clamp_to(edit_viewport);
             let visible = IntRect::new(visible.x - x, visible.y - y, visible.width, visible.height);
             clip_edit(child, visible, width, height)?;
-            SetPropW(child, w!("BS.Pattern"), brush.0);
+            if SetPropW(child, w!("BS.Pattern"), brush.0) == 0 {
+                return Err("无法更新文字背景".into());
+            }
             SendMessageW(child, EM_SCROLLCARET, 0, 0);
         }
         e.pattern = Some(brush);
@@ -412,4 +424,23 @@ pub(super) fn committed(
         mask_size: (width as _, height as _),
         coverage: mask.into(),
     }))
+}
+
+#[test]
+fn surface_validates_layout_and_owns_the_selected_bitmap() {
+    for (w, h) in [
+        (0, 12),
+        (12, 0),
+        (-1, 2),
+        (2, i32::MIN),
+        (i32::MAX, i32::MAX),
+    ] {
+        assert!(Surface::new(w, h).is_err());
+    }
+    let mut surface = Surface::new(17, 23).unwrap();
+    assert_eq!(surface.pixels().len(), 17 * 23 * 4);
+    assert_eq!(
+        unsafe { GetCurrentObject(surface.dc, OBJ_BITMAP as _) },
+        surface.bitmap
+    );
 }

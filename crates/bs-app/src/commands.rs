@@ -1,10 +1,13 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
 
+use crate::history_work::{Queue, Work};
 use bs_core::{
     HistoryEntry, HistoryQuery, HistorySourceKind, ModelInstallState, ModelKind, ModuleId,
     NewHistoryEntry,
 };
 use bs_ocr::RapidOcrStatus;
+use bs_platform::diagnostics::{Stage, Trace};
 use bs_providers::{
     LocalRuntimeStatus, ModelDownloadError, ModelTestResult, RemoteModelsResult, TranslationRequest,
 };
@@ -23,7 +26,7 @@ use crate::{
 use crate::selection::{Coordinator, Display, MODULE as SELECTION, Operation, Status};
 use crate::{
     capture::Mode as CaptureMode,
-    shortcuts::{Config as ShortcutConfig, Registrations, Shortcut, Warning},
+    shortcuts::{Config as ShortcutConfig, InputFocus, Registrations, Shortcut, Warning},
 };
 
 pub enum Command {
@@ -31,14 +34,17 @@ pub enum Command {
     Stop,
     Capture(crate::capture::CaptureChange),
     CaptureWork(crate::capture::CaptureWork),
-    LaunchCapture(CaptureMode),
+    LaunchCapture(CaptureMode, crate::capture::Launch),
     SetShortcut(Shortcut, String),
+    ResetOverlayShortcuts,
     InvalidShortcut(Shortcut),
     RecordShortcut(bool),
+    #[cfg(windows)]
+    AnnotationFocus(bool, std::sync::mpsc::Sender<bool>),
     Lab(ModuleId, bool),
     General(GeneralChange),
     Bind(ModuleId, BindingChange),
-    GlobalDefault(ModelKind, String),
+    TestImage(i32, String),
     Translate(i32, TranslationRequest),
     CancelTranslation,
     Io(IoCommand),
@@ -48,7 +54,7 @@ pub enum Command {
     Discover(i32, String, Zeroizing<String>),
     CancelLookup,
     SaveModel(ModelDraft),
-    RegisterLocal(String, String, Zeroizing<String>, ModelKind),
+    RegisterLocal(String, String, Zeroizing<String>, ModelKind, bool),
     RemoveModel(String),
     Download(String, bool),
     CancelDownload,
@@ -66,21 +72,26 @@ pub enum Command {
 
 pub enum BindingChange {
     Languages(String, String),
+    CaptureMode(bs_core::CaptureTranslationMode),
+    VisionModel(String),
     Model(ModelKind, Option<String>),
 }
 
 #[derive(Clone)]
 pub struct TranslationOutcome {
+    pub trace: Trace,
     pub entry: NewHistoryEntry,
     pub history_id: Option<String>,
 }
 
 pub enum Event {
     Selection(Display),
-    TriggerCapture(CaptureMode),
+    TriggerCapture(CaptureMode, crate::capture::Launch),
     ShortcutStatus(Shortcut, Option<bool>, Option<Warning>),
     Snapshot(Box<AppSnapshot>),
+    SnapshotUnavailable,
     Translation(i32, AppResult<TranslationOutcome>),
+    RestoreIoLanguages(String, String),
     Io(IoEvent),
     Test(i32, AppResult<ModelTestResult>),
     Models(i32, AppResult<RemoteModelsResult>),
@@ -90,6 +101,7 @@ pub enum Event {
     Download(String, Option<u8>),
     ModelFilesChanged(&'static str),
     ModelSaved,
+    ModelChosen(ModuleId, AppResult<()>),
     Exported(PathBuf),
     Notice(&'static str),
     LocalRuntimeUnloaded(AppResult<()>),
@@ -98,7 +110,7 @@ pub enum Event {
 }
 
 enum Completion {
-    Translation(u64, i32, AppResult<NewHistoryEntry>),
+    Translation(u64, i32, Trace, AppResult<NewHistoryEntry>),
     Test(u64, i32, AppResult<ModelTestResult>),
     Models(u64, i32, AppResult<RemoteModelsResult>),
     DownloadDone(AppResult<PathBuf>),
@@ -111,6 +123,8 @@ pub struct AppController<F> {
     completed: UnboundedSender<Completion>,
     io_completed: UnboundedSender<IoUpdate>,
     io: IoWork,
+    capture_scopes: BTreeMap<ModuleId, CancellationToken>,
+    capture_changed: BTreeMap<ModuleId, std::time::Instant>,
     selection: Coordinator,
     shortcuts: Registrations,
     shortcut_sender: UnboundedSender<Command>,
@@ -123,6 +137,8 @@ pub struct AppController<F> {
     history: Option<(i32, HistoryQuery)>,
     last_runtime: Option<LocalRuntimeStatus>,
     last_model_files: Option<ModelFiles>,
+    snapshot_unavailable: bool,
+    routes: BTreeMap<ModuleId, crate::controller::ModuleRoute>,
     updates: Updates,
 }
 
@@ -164,6 +180,7 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
         let (selection_tx, mut selection_rx) = mpsc::unbounded_channel();
         let (shortcut_sender, mut shortcut_rx) = mpsc::unbounded_channel();
         let (update_tx, mut update_rx) = mpsc::unbounded_channel();
+        let (mut history_updates, writer) = Queue::start(&service);
         let mut controller = Self {
             selection: Coordinator::new(selection_tx, listen),
             shortcuts: Registrations::new(listen),
@@ -174,6 +191,8 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             completed,
             io_completed,
             io: IoWork::default(),
+            capture_scopes: BTreeMap::new(),
+            capture_changed: BTreeMap::new(),
             translation: LatestJob::default(),
             test: LatestJob::default(),
             lookup: LatestJob::default(),
@@ -182,6 +201,8 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             history: None,
             last_runtime: None,
             last_model_files: None,
+            snapshot_unavailable: false,
+            routes: BTreeMap::new(),
             updates: Updates::new(update_tx),
         };
         if let Err(error) = controller
@@ -233,11 +254,21 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                     }
                 }
                 Some(update) = selection_rx.recv() => {
+                    if controller.routes.is_empty() { continue; }
                     let emit=|d|(controller.publish)(Event::Selection(d));
-                    match controller.selection.update(update,&controller.service,&emit){
-                        Ok(true)=>controller.refresh_history(),
-                        Err(_)=>emit(Display::Failed(controller.selection.session_id(),"selection-service-failed",false)),
-                        _=>{}
+                    if controller.selection.update(update,&controller.service,&emit).is_err() {
+                        emit(Display::Failed(controller.selection.session_id(),"selection-service-failed",false));
+                    }
+                }
+                Some(update) = history_updates.recv() => {
+                    match update {
+                        Ok(event) => {
+                            if !matches!(event, Some(Event::History(..))) {
+                                controller.refresh_history();
+                            }
+                            if let Some(event) = event { (controller.publish)(event); }
+                        }
+                        Err(error) => (controller.publish)(Event::Error(error)),
                     }
                 }
                 Some(completion) = completions.recv() => controller.complete(completion),
@@ -260,8 +291,8 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                 Ok(()) = rapid.changed() => (controller.publish)(Event::RapidRuntime(rapid.borrow_and_update().clone())),
                 _ = ticker.tick() => {
                     controller.publish_runtime();
-                    if let Ok(current) = controller.service.model_files()
-                        && controller.last_model_files.as_ref() != Some(&current)
+                    if controller.routes.is_empty() || controller.service.model_files().is_ok_and(|current|
+                        controller.last_model_files.as_ref() != Some(&current))
                     {
                         controller.refresh();
                     }
@@ -269,9 +300,18 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             }
         }
         controller.updates.shutdown().await;
+        crate::capture::invalidate_silent_ocr();
+        #[cfg(windows)]
+        for module in [ModuleId::Capture, ModuleId::SilentOcr] {
+            crate::capture::cancel_session(module);
+        }
+        for scope in controller.capture_scopes.values() {
+            scope.cancel();
+        }
         controller.selection.shutdown().await;
         controller.translation.cancel();
         controller.io.shutdown().await;
+        controller.service.history_queue().shutdown(writer).await;
         controller.test.cancel();
         if let Some(id) = &controller.downloading {
             controller.service.downloads.cancel_and_wait(id).await;
@@ -303,12 +343,12 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
         Ok(())
     }
 
-    fn record_shortcut(&mut self, recording: bool) -> AppResult<()> {
-        if recording == self.shortcuts.recording {
+    fn shortcut_focus(&mut self, focus: InputFocus) -> AppResult<()> {
+        if !self.shortcuts.set_focus(focus) {
             return Ok(());
         }
+        let recording = self.shortcuts.suspended();
         let config = ShortcutConfig::load(&self.service.settings)?;
-        self.shortcuts.set_recording(recording);
         if recording {
             self.sync_shortcuts()?;
         } else {
@@ -348,9 +388,15 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                 config.capture.hotkey = key;
                 store.save_capture(&config.capture)?;
             }
-            Shortcut::QuickPin => {
-                config.capture.quick_pin_hotkey = (!key.is_empty()).then_some(key);
+            Shortcut::Overlay(i) => {
+                config
+                    .capture
+                    .overlay_shortcuts
+                    .insert(bs_capture::overlay_ui::COMMANDS[i].id.into(), key);
                 store.save_capture(&config.capture)?;
+                (self.publish)(Event::ShortcutStatus(shortcut, None, None));
+                self.refresh();
+                return Ok(());
             }
             Shortcut::SilentOcr => {
                 config.general.silent_ocr_hotkey = (!key.is_empty()).then_some(key);
@@ -370,7 +416,7 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
     }
 
     fn reject_shortcut(&mut self, shortcut: Shortcut, warning: Warning) {
-        if self.shortcuts.recording {
+        if self.shortcuts.suspended() {
             self.rejected_shortcut = Some((shortcut, warning));
         } else {
             (self.publish)(Event::ShortcutStatus(shortcut, None, Some(warning)));
@@ -380,36 +426,107 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
         let service = &self.service;
         match command {
             Command::Stop => unreachable!("stop commands are handled by the command loop"),
+            Command::Selection(_) if self.routes.is_empty() => {
+                return Err(AppError::Message("settings-unavailable"));
+            }
             Command::Selection(op) => {
+                let popup_switch = matches!(op, Operation::Retry(_, _, Some(_)));
                 if self
                     .selection
                     .operation(op, service, &|d| (self.publish)(Event::Selection(d)))?
                 {
+                    // A successful explicit popup switch already started a new
+                    // generation of this session against the requested model.
+                    if popup_switch {
+                        self.routes.remove(&ModuleId::SelectionTranslate);
+                    }
                     self.refresh();
                 }
             }
             Command::Capture(crate::capture::CaptureChange::TriggerNow) => {
                 if service.settings.labs()?.is_enabled(ModuleId::Capture) {
-                    (self.publish)(Event::TriggerCapture(CaptureMode::Normal));
+                    (self.publish)(Event::TriggerCapture(
+                        CaptureMode::Normal,
+                        crate::capture::Launch::default(),
+                    ));
                 }
             }
-            Command::LaunchCapture(mode) => {
-                if !self.shortcuts.recording && service.settings.labs()?.is_enabled(mode.module()) {
-                    (self.publish)(Event::TriggerCapture(mode));
+            Command::LaunchCapture(mode, trace) => {
+                if !self.shortcuts.suspended() && service.settings.labs()?.is_enabled(mode.module())
+                {
+                    (self.publish)(Event::TriggerCapture(mode, trace));
                 }
             }
             Command::SetShortcut(shortcut, key) => self.set_shortcut(shortcut, key)?,
+            Command::ResetOverlayShortcuts => {
+                let mut capture = service.settings.capture()?;
+                for cmd in bs_capture::overlay_ui::COMMANDS.iter() {
+                    capture.overlay_shortcuts.remove(cmd.id);
+                }
+                // Explicit default wins over the read-only legacy pin value on every restart.
+                if capture.quick_pin_hotkey.is_some() {
+                    let pin = bs_capture::overlay_ui::COMMANDS
+                        .iter()
+                        .find(|cmd| cmd.id == "pin")
+                        .expect("pin action");
+                    capture
+                        .overlay_shortcuts
+                        .insert(pin.id.into(), pin.default.into());
+                }
+                service.settings.save_capture(&capture)?;
+                (self.publish)(Event::ShortcutStatus(Shortcut::Overlay(0), None, None));
+                self.refresh();
+            }
             Command::InvalidShortcut(shortcut) => self.reject_shortcut(shortcut, Warning::Invalid),
-            Command::RecordShortcut(recording) => self.record_shortcut(recording)?,
+            Command::RecordShortcut(recording) => {
+                self.shortcut_focus(InputFocus::Recorder(recording))?
+            }
+            #[cfg(windows)]
+            Command::AnnotationFocus(active, reply) => {
+                let result = self.shortcut_focus(InputFocus::Annotation(active));
+                let _ = reply.send(result.is_ok());
+                result?;
+            }
             Command::Capture(change) => {
                 service.update_capture(change)?;
                 self.refresh();
             }
-            Command::CaptureWork(work) => work.start(service.clone()),
+            Command::CaptureWork(work) => {
+                if !work.is_current() {
+                    return Ok(());
+                }
+                let module = work.module();
+                if self.routes.is_empty() {
+                    work.changed();
+                } else if !service.settings.labs()?.is_enabled(module) {
+                    work.disabled();
+                } else if work.expired(self.capture_changed.get(&module)) {
+                    work.changed();
+                } else {
+                    // All silent captures share the clipboard. Other windows can
+                    // operate independently until their parent feature is disabled.
+                    if module == ModuleId::SilentOcr
+                        && let Some(previous) = self.capture_scopes.remove(&module)
+                    {
+                        previous.cancel();
+                    }
+                    let scope = self.capture_scopes.entry(module).or_default();
+                    work.start(service.clone(), scope.clone());
+                }
+            }
             Command::Lab(module, enabled) => {
                 let result = service.set_lab(module, enabled);
+                if result.is_ok() && !enabled {
+                    #[cfg(windows)]
+                    crate::capture::cancel_session(module);
+                    self.invalidate_capture(module);
+                }
                 if matches!(module, ModuleId::Capture | ModuleId::SilentOcr) && result.is_ok() {
                     self.sync_shortcuts()?;
+                }
+                if module == ModuleId::IoTranslate && !enabled && result.is_ok() {
+                    self.translation.cancel();
+                    self.io.cancel_all();
                 }
                 if module == SELECTION && result.is_ok() {
                     self.sync_selection();
@@ -418,46 +535,60 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                 result?;
             }
             Command::General(change) => {
-                let retention = matches!(change, GeneralChange::Retention(_));
                 let update_preference = matches!(change, GeneralChange::AutoCheckUpdates(_));
                 let result = service.update_general(change).await;
                 self.refresh();
-                if retention {
-                    self.refresh_history();
-                }
                 result?;
                 if update_preference {
                     self.updates.badge(&self.service, &self.publish);
                 }
             }
             Command::Bind(module, change) => {
-                let mut binding = service.binding(module)?;
-                let confirm = match change {
-                    BindingChange::Languages(source, target) => {
-                        binding.source_language = source;
-                        binding.target_language = target;
-                        None
+                let choosing = matches!(
+                    change,
+                    BindingChange::Model(..) | BindingChange::VisionModel(_)
+                );
+                let result = self.bind(module, change).and_then(|_| {
+                    if self.routes.is_empty() {
+                        Err(AppError::Message("settings-unavailable"))
+                    } else {
+                        Ok(())
                     }
-                    BindingChange::Model(ModelKind::Translation, id) => {
-                        binding.translation_model_id = id;
-                        Some(ModelKind::Translation)
-                    }
-                    BindingChange::Model(ModelKind::Ocr, id) => {
-                        binding.ocr_model_id = id;
-                        Some(ModelKind::Ocr)
-                    }
-                };
-                service.select_module_binding_confirming(binding, confirm)?;
-                self.refresh();
-            }
-            Command::GlobalDefault(kind, id) => {
-                service.set_global_default(kind, &id)?;
-                self.refresh();
+                });
+                if choosing {
+                    (self.publish)(Event::ModelChosen(module, result));
+                } else {
+                    result?;
+                }
             }
             Command::Translate(ticket, request) => self.translate(ticket, request),
             Command::CancelTranslation => self.translation.cancel(),
-            Command::Io(command) => self.io.handle(command, service, self.io_completed.clone()),
-            Command::Test(ticket, id) => self.test(ticket, id),
+            Command::Io(command) => {
+                if matches!(
+                    command,
+                    IoCommand::TranslateImage(..) | IoCommand::SubmitDocument(..)
+                ) && (self.routes.is_empty()
+                    || !service.settings.labs()?.is_enabled(ModuleId::IoTranslate))
+                {
+                    let error = AppError::Message(if self.routes.is_empty() {
+                        "settings-unavailable"
+                    } else {
+                        "module-disabled"
+                    });
+                    let event = match command {
+                        IoCommand::TranslateImage(ticket, ..) => IoEvent::Image(ticket, Err(error)),
+                        IoCommand::SubmitDocument(ticket, ..) => {
+                            IoEvent::Document(ticket, Err(error))
+                        }
+                        _ => unreachable!(),
+                    };
+                    (self.publish)(Event::Io(event));
+                } else {
+                    self.io.handle(command, service, self.io_completed.clone());
+                }
+            }
+            Command::Test(ticket, id) => self.test(ticket, id, false),
+            Command::TestImage(ticket, id) => self.test(ticket, id, true),
             Command::CancelTest => self.test.cancel(),
             Command::Fetch(ticket, draft) => {
                 let service = service.clone();
@@ -481,8 +612,8 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                 self.refresh();
                 (self.publish)(Event::ModelSaved);
             }
-            Command::RegisterLocal(base, name, key, kind) => {
-                service.register_local_model(&base, &name, key, kind)?;
+            Command::RegisterLocal(base, name, key, kind, image) => {
+                service.register_local_model(&base, &name, key, kind, image)?;
                 self.refresh();
                 (self.publish)(Event::ModelSaved);
             }
@@ -502,8 +633,8 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                     return Err(AppError::Message("download-busy"));
                 }
                 let result = if let Some(path) = path {
-                    service.set_model_file(&id, &path).await.map(|switched| {
-                        if switched {
+                    service.set_model_file(&id, &path).await.map(|ready| {
+                        if ready {
                             "rapid-activated"
                         } else {
                             "model-saved"
@@ -516,10 +647,10 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                 (self.publish)(Event::ModelFilesChanged(result?));
             }
             Command::ImportModel(kind, path) => {
-                let switched = service.import_model_file(kind, &path).await?;
+                let ready = service.import_model_file(kind, &path).await?;
                 self.refresh();
                 (self.publish)(Event::ModelSaved);
-                if switched {
+                if ready {
                     (self.publish)(Event::Notice("rapid-activated"));
                 }
             }
@@ -542,21 +673,12 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                 self.history = Some((ticket, query));
                 self.refresh_history();
             }
-            Command::DeleteHistory(id) => {
-                service.delete_history(&id)?;
-                self.refresh_history();
-            }
-            Command::ClearHistory => {
-                service.clear_history()?;
-                self.refresh_history();
-                (self.publish)(Event::Notice("history-cleared"));
-            }
-            Command::SaveText(outcome) => {
-                let path =
-                    service.save_text_markdown(outcome.entry, outcome.history_id.as_deref())?;
-                self.refresh_history();
-                (self.publish)(Event::Exported(path));
-            }
+            Command::DeleteHistory(id) => service.history_queue().submit(Work::Delete(id))?,
+            Command::ClearHistory => service.history_queue().submit(Work::Clear)?,
+            Command::SaveText(outcome) => service.history_queue().submit(Work::Export(
+                outcome,
+                service.settings.general()?.results_directory,
+            ))?,
             Command::OpenResults => service.open_results_directory()?,
             Command::OpenPath(path) => AppService::open_path_in_os(&path)?,
             Command::Update(action) => self.updates.action(action, service, &self.publish)?,
@@ -564,20 +686,96 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
         Ok(())
     }
 
+    fn bind(&mut self, module: ModuleId, change: BindingChange) -> AppResult<()> {
+        let service = &self.service;
+        let mut binding = service.binding(module)?;
+        let confirm = match change {
+            BindingChange::Languages(source, target) => {
+                binding.source_language = source;
+                binding.target_language = target;
+                None
+            }
+            BindingChange::CaptureMode(mode) if module == ModuleId::Capture => {
+                binding.capture_mode = mode;
+                None
+            }
+            BindingChange::VisionModel(id)
+                if module == ModuleId::Capture
+                    && binding.capture_mode == bs_core::CaptureTranslationMode::Vision =>
+            {
+                let snapshot = service.snapshot()?;
+                let asset = snapshot.pool.asset(&id)?;
+                if !snapshot.model_ready(asset)
+                    || bs_core::ProviderRegistry::vision_support(asset).is_err()
+                    || snapshot.unconfirmed_translation_modules.contains(&module)
+                {
+                    return Err(AppError::Message("vision-unavailable"));
+                }
+                binding.vision_model_id = Some(id);
+                None
+            }
+            BindingChange::CaptureMode(_)
+            | BindingChange::VisionModel(_)
+            | BindingChange::Model(_, None) => {
+                return Err(bs_core::CoreError::InvalidBinding.into());
+            }
+            BindingChange::Model(ModelKind::Translation, id) => {
+                if binding.capture_mode == bs_core::CaptureTranslationMode::Vision {
+                    return Err(bs_core::CoreError::InvalidBinding.into());
+                }
+                binding.translation_model_id = id;
+                Some(ModelKind::Translation)
+            }
+            BindingChange::Model(ModelKind::Ocr, id) => {
+                binding.ocr_model_id = id;
+                binding.allow_native_fallback = false;
+                Some(ModelKind::Ocr)
+            }
+        };
+        let languages = (module == ModuleId::IoTranslate && confirm.is_none()).then(|| {
+            (
+                binding.source_language.clone(),
+                binding.target_language.clone(),
+            )
+        });
+        let result = service.select_module_binding_confirming(binding, confirm);
+        self.refresh();
+        if result.is_err()
+            && let Some((source, target)) = languages
+        {
+            (self.publish)(Event::RestoreIoLanguages(source, target));
+        }
+        result
+    }
+
     fn translate(&self, ticket: i32, request: TranslationRequest) {
         let service = self.service.clone();
         let completed = self.completed.clone();
+        let module = request.module_id.unwrap_or(ModuleId::IoTranslate);
+        let submitted = if self.routes.is_empty() {
+            Err(AppError::Message("settings-unavailable"))
+        } else {
+            service.submitted_text(module, request.model_id.as_deref())
+        };
         self.translation.start(move |generation| async move {
-            let result = translate(&service, request).await;
-            let _ = completed.send(Completion::Translation(generation, ticket, result));
+            let trace = Trace::start();
+            let result = match submitted {
+                Ok((model, _)) => translate(&service, request, trace, &model).await,
+                Err(error) => Err(error),
+            };
+            let _ = completed.send(Completion::Translation(generation, ticket, trace, result));
         });
     }
 
-    fn test(&self, ticket: i32, id: String) {
+    fn test(&self, ticket: i32, id: String, image: bool) {
         let service = self.service.clone();
         let completed = self.completed.clone();
         self.test.start(move |generation| async move {
-            let result = service.test_connection(&id).await;
+            let result = if image {
+                service.test_image_input(&id).await
+            } else {
+                service.test_connection(&id).await
+            };
             let _ = completed.send(Completion::Test(generation, ticket, result));
         });
     }
@@ -604,38 +802,36 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
 
     fn complete(&mut self, completion: Completion) {
         let event = match completion {
-            Completion::Translation(generation, ticket, result)
+            Completion::Translation(generation, ticket, trace, result)
                 if self.translation.accepts(generation) =>
             {
                 let result = result.map(|entry| {
-                    let history_id = match self.service.record_translation(&entry) {
-                        Ok(id) => id,
-                        Err(error) => {
-                            (self.publish)(Event::Error(error));
-                            None
-                        }
-                    };
-                    TranslationOutcome { entry, history_id }
+                    let history_id = self.service.enqueue_history_traced(entry.clone(), trace);
+                    TranslationOutcome {
+                        entry,
+                        history_id,
+                        trace,
+                    }
                 });
                 (self.publish)(Event::Translation(ticket, result));
-                self.refresh_history();
                 return;
             }
             Completion::Test(generation, ticket, result) if self.test.accepts(generation) => {
+                self.refresh();
                 Event::Test(ticket, result)
             }
             Completion::Models(generation, ticket, result) if self.lookup.accepts(generation) => {
                 Event::Models(ticket, result)
             }
             Completion::DownloadDone(result) => {
-                let switched = result.and_then(|_| {
-                    self.service
-                        .activate_installed_rapid(self.downloading.as_deref().unwrap_or_default())
+                let id = self.downloading.take();
+                let ready = result.map(|_| {
+                    id.as_deref()
+                        .is_some_and(|id| self.service.rapid_package_ready(id))
                 });
-                self.downloading = None;
                 (self.publish)(Event::Download(String::new(), None));
                 self.refresh();
-                match switched {
+                match ready {
                     Ok(true) => Event::Notice("rapid-activated"),
                     Ok(false) => Event::Notice("model-downloaded"),
                     Err(AppError::Download(ModelDownloadError::Cancelled)) => {
@@ -653,14 +849,80 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
         (self.publish)(event);
     }
 
+    fn invalidate_capture(&mut self, module: ModuleId) {
+        self.capture_changed
+            .insert(module, std::time::Instant::now());
+        // The crop may still be materializing or its response may already
+        // be in the UI queue. Cancelling a running worker alone misses both.
+        if module == ModuleId::SilentOcr {
+            crate::capture::invalidate_silent_ocr();
+        }
+        if let Some(scope) = self.capture_scopes.remove(&module) {
+            scope.cancel();
+        }
+    }
+
     fn refresh(&mut self) {
-        (self.publish)(match self.service.snapshot() {
+        let event = match self.service.snapshot() {
             Ok(snapshot) => {
+                if std::mem::take(&mut self.snapshot_unavailable) {
+                    // A pin or overlay may have started preparing pixels during
+                    // the outage, before the restored recipient became known.
+                    self.invalidate_pending_routes();
+                }
+                for module in [
+                    ModuleId::IoTranslate,
+                    ModuleId::Capture,
+                    ModuleId::SilentOcr,
+                    ModuleId::SelectionTranslate,
+                ] {
+                    let route = snapshot.module_route(module);
+                    if let Some(old) = self.routes.get(&module)
+                        && *old != route
+                    {
+                        let text_changed = old.text != route.text;
+                        self.invalidate_capture(module);
+                        if module == ModuleId::SelectionTranslate && text_changed {
+                            self.selection.route_changed();
+                            (self.publish)(Event::Selection(Display::Close));
+                        }
+                        if module == ModuleId::IoTranslate {
+                            if text_changed {
+                                self.translation.cancel();
+                            }
+                            self.io.route_changed();
+                        }
+                    }
+                    self.routes.insert(module, route);
+                }
                 self.last_model_files = Some(snapshot.model_files.clone());
                 Event::Snapshot(Box::new(snapshot))
             }
-            Err(error) => Event::Error(error),
-        });
+            Err(error) => {
+                if std::mem::replace(&mut self.snapshot_unavailable, true) {
+                    return;
+                }
+                self.routes.clear();
+                (self.publish)(Event::SnapshotUnavailable);
+                self.invalidate_pending_routes();
+                Event::Error(error)
+            }
+        };
+        (self.publish)(event);
+    }
+
+    fn invalidate_pending_routes(&mut self) {
+        for module in [
+            ModuleId::Capture,
+            ModuleId::IoTranslate,
+            ModuleId::SilentOcr,
+        ] {
+            self.invalidate_capture(module);
+        }
+        self.translation.cancel();
+        self.io.route_changed();
+        self.selection.route_changed();
+        (self.publish)(Event::Selection(Display::Close));
     }
 
     fn complete_io(&mut self, update: IoUpdate) {
@@ -669,7 +931,6 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                 let result =
                     result.map(|result| Box::new(self.service.finish_image(*result, target, stem)));
                 (self.publish)(Event::Io(IoEvent::Image(ticket, result)));
-                self.refresh_history();
             }
             IoUpdate::Image(..) => {}
             IoUpdate::Document(ticket, state) => {
@@ -690,8 +951,10 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
     }
 
     fn refresh_history(&self) {
-        if let Some((ticket, query)) = &self.history {
-            (self.publish)(Event::History(*ticket, self.service.search_history(query)));
+        if let Some((ticket, query)) = &self.history
+            && let Err(error) = self.service.enqueue_search(*ticket, query.clone())
+        {
+            (self.publish)(Event::History(*ticket, Err(error)));
         }
     }
 
@@ -709,6 +972,8 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
 async fn translate(
     service: &AppService,
     request: TranslationRequest,
+    trace: Trace,
+    model: &bs_core::ModelAsset,
 ) -> AppResult<NewHistoryEntry> {
     let module = request.module_id.unwrap_or(ModuleId::IoTranslate);
     if !service.settings.labs()?.is_enabled(module) {
@@ -716,7 +981,12 @@ async fn translate(
     }
     // Fail locally on recovery before initializing a network client, then let the router check again.
     service.settings.pool_for_translation(module)?;
-    let result = service.network()?.router.translate(&request).await?;
+    let network = service.network()?;
+    trace.step(Stage::WindowRequest);
+    let result =
+        bs_providers::with_trace(trace, network.router.translate_with_model(&request, model)).await;
+    trace.step(Stage::WindowResponse);
+    let result = result?;
     Ok(NewHistoryEntry {
         source_kind: HistorySourceKind::IoText,
         source_app: None,

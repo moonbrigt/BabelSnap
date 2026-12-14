@@ -329,6 +329,9 @@ fn original_resolution_editor_exports() {
                     for unit in "你好世界 Hello\r第二行测试".encode_utf16() {
                         PostMessageW(edit, WM_CHAR, unit as _, 1);
                     }
+                    // The completion button can only act after its toolbar was
+                    // actually painted with the selected text tool.
+                    PostMessageW(hwnd, WM_PAINT, 0, 0);
                     click(done.x + done.width / 2, done.y + done.height / 2);
                     // Close only this test window if the completion button fails.
                     while IsWindow(hwnd) != 0 && Instant::now() < until {
@@ -347,12 +350,30 @@ fn original_resolution_editor_exports() {
             false
         });
         let directory = tempfile::tempdir().unwrap();
+        let mut copies = 0;
         let result = if scroll {
-            edit_scroll(frame, area, directory.path())
+            edit_scroll(
+                frame,
+                area,
+                directory.path(),
+                false,
+                Default::default(),
+                |frame| {
+                    assert_eq!((frame.width, frame.height), (2400, 1600));
+                    copies += 1;
+                    Ok(())
+                },
+            )
         } else {
-            edit_pinned(Source::Pinned(Arc::new(frame)), area, directory.path())
+            edit_pinned(
+                Source::Pinned(Arc::new(frame)),
+                area,
+                directory.path(),
+                false,
+            )
         };
         assert!(input.join().unwrap(), "editor did not complete");
+        assert_eq!(copies, usize::from(scroll));
         let (action, image) = result.unwrap().unwrap();
         assert_eq!(action, Action::Copy);
         let AnnotationKind::LaidOutText {

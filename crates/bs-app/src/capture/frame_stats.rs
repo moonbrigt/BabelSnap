@@ -1,11 +1,12 @@
 use std::time::Instant;
 
-use bs_platform::diagnostics::{self, Event};
+use bs_platform::diagnostics::{self, Event, Trace};
 
 // One-millisecond buckets keep memory and paint-time work bounded for long sessions.
 const OVERFLOW: usize = 2_001;
 
 pub(super) struct FrameStats {
+    trace: Trace,
     count: u64,
     sum_us: u128,
     max_us: u64,
@@ -13,12 +14,13 @@ pub(super) struct FrameStats {
 }
 
 impl FrameStats {
-    pub(super) fn start() -> Option<Box<Self>> {
-        diagnostics::enabled().then(|| Box::new(Self::new()))
+    pub(super) fn start(trace: Trace) -> Option<Box<Self>> {
+        diagnostics::enabled().then(|| Box::new(Self::new(trace)))
     }
 
-    fn new() -> Self {
+    fn new(trace: Trace) -> Self {
         Self {
+            trace,
             count: 0,
             sum_us: 0,
             max_us: 0,
@@ -41,8 +43,8 @@ impl FrameStats {
         self.histogram[bucket] += 1;
     }
 
-    fn p95_us(&self) -> Result<u64, u64> {
-        let rank = self.count - self.count / 20;
+    fn percentile_us(&self, percentile: u64) -> Result<u64, u64> {
+        let rank = (u128::from(self.count) * u128::from(percentile)).div_ceil(100) as u64;
         let mut seen = 0;
         for (ms, count) in self.histogram[..OVERFLOW].iter().enumerate() {
             seen += count;
@@ -59,9 +61,11 @@ impl Drop for FrameStats {
         if self.count > 0 {
             diagnostics::record(|| {
                 Event::frames(
+                    self.trace,
                     self.count,
                     (self.sum_us / u128::from(self.count)) as u64,
-                    self.p95_us(),
+                    self.percentile_us(50),
+                    self.percentile_us(95),
                     self.max_us,
                 )
             });
@@ -75,7 +79,7 @@ mod tests {
 
     #[test]
     fn p95_distinguishes_slow_frames_from_a_single_outlier() {
-        let mut stats = FrameStats::new();
+        let mut stats = FrameStats::new(Trace::default());
         for us in [16_000; 94]
             .into_iter()
             .chain([1_100_000; 5])
@@ -83,17 +87,19 @@ mod tests {
         {
             stats.observe(us);
         }
-        assert_eq!(stats.p95_us(), Ok(1_100_000));
+        assert_eq!(stats.percentile_us(50), Ok(16_000));
+        assert_eq!(stats.percentile_us(95), Ok(1_100_000));
         assert_eq!(stats.max_us, 10_000_000);
     }
 
     #[test]
     fn p95_reports_a_lower_bound_for_overflow() {
-        let mut stats = FrameStats::new();
+        let mut stats = FrameStats::new(Trace::default());
         for us in [3_000_000; 5].into_iter().chain([10_000_000]) {
             stats.observe(us);
         }
-        assert_eq!(stats.p95_us(), Err(2_000_000));
+        assert_eq!(stats.percentile_us(50), Err(2_000_000));
+        assert_eq!(stats.percentile_us(95), Err(2_000_000));
         assert_eq!(stats.max_us, 10_000_000);
     }
 }

@@ -40,7 +40,13 @@ struct Review {
 }
 
 static REVIEW: OnceLock<Review> = OnceLock::new();
-const VERSION: &str = "v0.1.3";
+fn next_version() -> &'static str {
+    static TAG: OnceLock<String> = OnceLock::new();
+    TAG.get_or_init(|| {
+        let current = bs_core::parse_semver(bs_core::APP_VERSION).unwrap();
+        format!("v{}.{}.{}", current.major, current.minor, current.patch + 1)
+    })
+}
 
 pub(crate) fn active(root: &Path) -> bool {
     REVIEW.get().is_some_and(|review| review.root == root)
@@ -67,7 +73,10 @@ pub(crate) fn test_backend(backend: BackendSelector) -> BackendSelector {
 #[ignore = "opens an isolated window on the existing Windows desktop"]
 fn existing_desktop_update_flow() {
     bs_platform::enable_per_monitor_dpi_awareness();
-    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/verify-081");
+    let output = std::env::var_os("BABELSNAP_DESKTOP_REVIEW_DIR").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/verify-081"),
+        PathBuf::from,
+    );
     fs::create_dir_all(&output).unwrap();
     let isolated = tempfile::tempdir_in(&output).unwrap();
     let paths = AppDataPaths::resolve(&StartupOptions {
@@ -115,7 +124,10 @@ fn existing_desktop_update_flow() {
     assert!(review.done.load(Ordering::Acquire));
     let settings = JsonSettingsStore::open(&paths).unwrap().general().unwrap();
     assert!(!settings.auto_check_updates);
-    assert_eq!(settings.ignored_update_version.as_deref(), Some(VERSION));
+    assert_eq!(
+        settings.ignored_update_version.as_deref(),
+        Some(next_version())
+    );
 }
 
 pub(crate) fn attach(window: &MainWindow, root: &Path) -> Option<Timer> {
@@ -152,7 +164,7 @@ fn interact(ui: &MainWindow, review: &Review, step: usize) -> bool {
             ui.invoke_show_update();
         }
         2 if ui.get_update_open() => {
-            assert_eq!(ui.get_update_version().as_str(), VERSION);
+            assert_eq!(ui.get_update_version().as_str(), next_version());
             assert!(ui.get_update_notes().contains("下载进度"));
             screenshot(ui, review, "03-update-modal-ready.png");
             ui.window().dispatch_event(WindowEvent::KeyPressed {
@@ -238,11 +250,12 @@ fn serve(mut socket: TcpStream, review: &Review) {
             break;
         }
     }
-    let asset = InstallKind::Portable.asset_name(VERSION);
-    let url = format!("{}/download/{VERSION}", bs_core::UPDATE_RELEASES_PAGE_URL);
+    let version = next_version();
+    let asset = InstallKind::Portable.asset_name(version);
+    let url = format!("{}/download/{version}", bs_core::UPDATE_RELEASES_PAGE_URL);
     if path.ends_with("/latest") {
         let body = format!(
-            r###"{{"tag_name":"{VERSION}","body":"## 更新内容\n- 新增便携版与安装版一键更新\n- 下载进度支持取消\n- 使用 SHA-256 核对更新文件\n\n## 细节改进\n- 后台静默检查并在侧栏提示\n- 可在通用设置关闭自动检查\n- 支持忽略当前版本提示\n- 便携版更新保留隔离数据目录\n- 错误时可打开发布页面\n- 关闭窗口时继续在托盘运行","assets":[{{"name":"{asset}","browser_download_url":"{url}/{asset}"}},{{"name":"{MANIFEST_NAME}","browser_download_url":"{url}/{MANIFEST_NAME}"}}]}}"###
+            r###"{{"tag_name":"{version}","body":"## 更新内容\n- 新增便携版与安装版一键更新\n- 下载进度支持取消\n- 使用 SHA-256 核对更新文件\n\n## 细节改进\n- 后台静默检查并在侧栏提示\n- 可在通用设置关闭自动检查\n- 支持忽略当前版本提示\n- 便携版更新保留隔离数据目录\n- 错误时可打开发布页面\n- 关闭窗口时继续在托盘运行","assets":[{{"name":"{asset}","browser_download_url":"{url}/{asset}"}},{{"name":"{MANIFEST_NAME}","browser_download_url":"{url}/{MANIFEST_NAME}"}}]}}"###
         );
         reply(&mut socket, body.as_bytes());
     } else if path.ends_with(MANIFEST_NAME) {

@@ -6,6 +6,7 @@ mod controller;
 mod desktop;
 mod developer;
 mod feedback;
+mod history_work;
 mod hotkey_recorder;
 mod io_ui;
 mod io_work;

@@ -1,71 +1,62 @@
 import { ScrollView } from "std-widgets.slint";
-import { LabCardItem, LabCardPair, UiPage } from "../types.slint";
+import { LabCardItem, UiPage } from "../types.slint";
 import { PageIcon } from "../page_icon.slint";
-import { SettingInput, I18n, Palette, Card, Metrics, TabStrip, SegmentedTab, ToggleSwitch, PageHeader, SectionTitle, Hint, Divider, SettingRow, ActionButton } from "../theme.slint";
+import { SearchField, I18n, Palette, Metrics, TabStrip, SegmentedTab, ToggleSwitch, PageHeader, SectionTitle, Hint, Divider, SettingRow, ActionButton, ChoiceButton } from "../theme.slint";
 import { HotkeyRecorder } from "hotkey_recorder.slint";
 
-component FeatureCard inherits Card {
+component FeatureRow inherits VerticalLayout {
     in property <LabCardItem> item;
-    callback toggled(UiPage, bool);
-    private property <color> icon-ink: self.item.enabled ? Palette.ink : Palette.muted;
-    animate icon-ink { duration: 100ms; easing: ease-out; }
-    horizontal-stretch: 1;
-    border-color: hover.has-hover ? Palette.line-strong : Palette.line;
-    drop-shadow-color: hover.has-hover ? #10182814 : #1018280A;
-    animate border-color, drop-shadow-color { duration: 110ms; easing: ease-out; }
-    hover := TouchArea {}
-    preferred-width: 0px;
-    min-width: 0px;
-    VerticalLayout {
-        padding: Metrics.card-inset;
-        spacing: 8px;
-        alignment: start;
-        HorizontalLayout {
+    in property <string> warning;
+    in property <bool> paused;
+    callback toggled(bool);
+    callback open();
+    private property <bool> navigable: item.has-settings || (item.enabled && item.page != UiPage.silent-ocr);
+    spacing: 6px;
+    padding-top: 14px; padding-bottom: 14px;
+    HorizontalLayout {
         spacing: 12px;
-        VerticalLayout {
-            alignment: start;
-            Rectangle {
-                width: 34px;
-                height: 34px;
-                border-radius: 8px;
-                background: Palette.shell;
-                PageIcon {
-                    page: root.item.page;
-                    ink: root.icon-ink;
-                }
-            }
-        }
+        cross-axis-alignment: center;
+        PageIcon { page: root.item.page; ink: root.item.enabled ? Palette.ink : Palette.muted; }
         VerticalLayout {
             horizontal-stretch: 1;
             spacing: 4px;
-            HorizontalLayout {
-                spacing: 8px;
-                SectionTitle {
-                    text: root.item.title;
-                    vertical-alignment: center;
-                    wrap: word-wrap;
-                    horizontal-stretch: 1;
-                }
-                VerticalLayout {
-                    alignment: center;
-                    ToggleSwitch {
-                        label: root.item.title;
-                        checked: root.item.enabled;
-                        toggled(value) => { root.toggled(root.item.page, value); }
-                    }
-                }
+            SectionTitle {
+                text: root.item.title;
+                wrap: word-wrap;
             }
-            Hint { text: root.item.description; min-height: 30px; }
+            Hint {
+                text: root.item.enabled && root.paused
+                    ? I18n.t("划词监听已暂停。在设置中打开监听后即可继续取词。",
+                        "Selection monitoring is paused. Resume it in Settings to translate selected text.")
+                    : root.item.description;
+            }
+            if root.item.enabled && root.warning != "": Hint {
+                text: root.warning;
+                color: Palette.warning;
+            }
         }
+        if root.navigable: ChoiceButton {
+            label: root.item.has-settings ? I18n.t("查看设置", "Settings") : I18n.t("打开", "Open");
+            accessible-label: self.label + " · " + root.item.title;
+            activated => { root.open(); }
         }
-        @children
+        Hint {
+            text: root.item.enabled ? I18n.t("已启用", "On") : I18n.t("已关闭", "Off");
+            horizontal-alignment: right;
+            width: I18n.english ? 48px : 40px;
+        }
+        ToggleSwitch {
+            label: root.item.title;
+            checked: root.item.enabled;
+            toggled(value) => { root.toggled(value); }
+        }
     }
+    @children
 }
 
 component SilentOcrFields inherits VerticalLayout {
     in property <string> hotkey;
     in property <bool> registered;
-    in property <string> warning;
     in-out property <bool> recording;
     in property <string> binding;
     callback record(string);
@@ -82,7 +73,6 @@ component SilentOcrFields inherits VerticalLayout {
             recorded(key) => { root.record(key); }
         }
     }
-    if root.warning != "": Hint { text: root.warning; }
     SettingRow {
         label: I18n.t("OCR 服务", "OCR service");
         details: root.binding;
@@ -94,9 +84,13 @@ component SilentOcrFields inherits VerticalLayout {
 }
 
 export component LabsView inherits VerticalLayout {
-    in property <[LabCardPair]> cards;
+    in property <[LabCardItem]> cards;
+    in property <[string]> categories;
     in-out property <string> search;
     in-out property <int> category;
+    in property <string> capture-warning;
+    in property <string> selection-warning;
+    in property <bool> selection-paused;
     in property <string> silent-hotkey;
     in property <bool> silent-registered;
     in property <string> silent-warning;
@@ -106,51 +100,72 @@ export component LabsView inherits VerticalLayout {
     callback change-engine();
     callback filter(string, int);
     callback toggle(UiPage, bool);
+    callback open(UiPage);
+    callback inspect(UiPage);
+    function show(item: LabCardItem) {
+        if item.enabled && item.page != UiPage.silent-ocr { root.open(item.page); }
+        else if item.has-settings { root.inspect(item.page); }
+    }
     spacing: Metrics.group-gap;
-
     PageHeader {
-        title: I18n.t("实验室", "Labs");
-        SettingInput {
-            width: 225px;
+        title: I18n.t("功能中心", "Features");
+        search := SearchField {
+            width: 240px;
             text <=> root.search;
-            placeholder-text: I18n.t("搜索功能", "Search features");
-            field-label: self.placeholder-text;
-            edited(text) => { root.filter(text, root.category); }
+            edited(value) => { list.content-y = 0px; root.filter(value, root.category); }
+            accepted => { if root.cards.length > 0 { root.show(root.cards[0]); } }
         }
     }
     HorizontalLayout {
         alignment: start;
         TabStrip {
-            for label[index] in [I18n.t("全部", "All"), I18n.t("翻译", "Translation"), I18n.t("历史记录", "History"), I18n.t("诊断", "Diagnostics")]: SegmentedTab {
+            for label[index] in root.categories: SegmentedTab {
                 label: label;
                 selected: root.category == index;
-                activated => { root.category = index; root.filter(root.search, index); }
+                activated => {
+                    list.content-y = 0px;
+                    root.category = index;
+                    root.filter(root.search, index);
+                }
             }
         }
     }
-    ScrollView {
+    list := ScrollView {
         vertical-stretch: 1;
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width - 10px;
         VerticalLayout {
             alignment: start;
-            spacing: 12px;
-            if root.cards.length == 0: Hint { text: I18n.t("没有匹配的功能。", "No matching features."); }
-            for pair in root.cards: HorizontalLayout {
-                spacing: 12px;
-                cross-axis-alignment: start;
-                for item in pair.has-second ? [pair.first, pair.second] : [pair.first]: FeatureCard {
+            if root.cards.length == 0: HorizontalLayout {
+                padding-top: 32px;
+                cross-axis-alignment: center;
+                alignment: center;
+                spacing: 16px;
+                Hint { text: I18n.t("没有匹配的功能。", "No matching features."); }
+                ActionButton {
+                    label: I18n.t("查看全部", "Show all");
+                    activated => { root.category = 0; search.clear(); }
+                }
+            }
+            for item[i] in root.cards: VerticalLayout {
+                if i > 0: Divider {}
+                FeatureRow {
                     item: item;
-                    toggled(page, value) => { root.toggle(page, value); }
+                    warning: item.page == UiPage.capture ? root.capture-warning
+                        : item.page == UiPage.selection ? root.selection-warning
+                        : item.page == UiPage.silent-ocr ? root.silent-warning : "";
+                    paused: item.page == UiPage.selection && root.selection-paused;
+                    toggled(value) => { root.toggle(item.page, value); }
+                    open => { root.show(item); }
                     if item.page == UiPage.silent-ocr && item.enabled: SilentOcrFields {
                         hotkey: root.silent-hotkey;
                         registered: root.silent-registered;
-                        warning: root.silent-warning;
                         recording <=> root.silent-recording;
                         binding: root.silent-binding;
                         record(key) => { root.record-silent(key); }
                         change => { root.change-engine(); }
                     }
                 }
-                if !pair.has-second: Rectangle { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; }
             }
         }
     }

@@ -405,23 +405,29 @@ impl Pair {
     fn displacement(&self, body: &Range<usize>) -> Option<(i32, f32)> {
         let minimum = (body.len() / 6).clamp(24, 96);
         let max = body.len().checked_sub(minimum)? as i32;
-        let mut active = 0;
+        let bands: Vec<_> = self
+            .bands()
+            .filter(|band| {
+                let varies = |data: &[u8]| {
+                    let base = data[body.start * self.w + band.start];
+                    body.clone().any(|y| {
+                        data[y * self.w + band.start..y * self.w + band.end]
+                            .iter()
+                            .any(|&v| v != base)
+                    })
+                };
+                varies(&self.a) && varies(&self.b)
+            })
+            .collect();
+        let needed = votes(bands.len());
         let mut peaks = Vec::new();
-        for band in self.bands() {
-            let varies = |data: &[u8]| {
-                let base = data[body.start * self.w + band.start];
-                body.clone().any(|y| {
-                    data[y * self.w + band.start..y * self.w + band.end]
-                        .iter()
-                        .any(|&v| v != base)
-                })
-            };
-            if !varies(&self.a) || !varies(&self.b) {
-                continue;
-            }
-            active += 1;
+        let mut remaining = bands.into_iter();
+        while let Some(band) = remaining.next() {
             if let Some((dy, s)) = self.band_peak(&band, body, max) {
                 peaks.push((dy, s, band))
+            }
+            if peaks.len() + remaining.len() < needed {
+                return None;
             }
         }
         let &(dy, _, _) = peaks.iter().max_by(|a, b| {
@@ -463,8 +469,7 @@ impl Pair {
                 }
             }
         }
-        (verified >= votes(active) && shifted < votes(active))
-            .then_some((dy, (sum / verified as f64) as f32))
+        (verified >= needed && shifted < needed).then_some((dy, (sum / verified as f64) as f32))
     }
     fn seam(&self, body: Range<usize>, dy: usize) -> usize {
         let end = body.end - dy;
@@ -482,26 +487,34 @@ impl Pair {
             .unwrap_or(start)
     }
 }
+// A missing correspondence can be retried against a retained frame. Multiple
+// verified offsets or incompatible columns must instead end this attempt.
+pub(super) enum AnchorConflict {
+    MultipleOffsets,
+    DisputedColumns,
+}
+type Alignment<T> = Result<(ScrollMatchOutcome, Option<T>), AnchorConflict>;
+
 pub struct ScrollMatcher;
 impl ScrollMatcher {
     pub fn match_frames(previous: FrameView<'_>, next: FrameView<'_>) -> ScrollMatchOutcome {
-        Self::match_regions(previous, next, None).0
+        Self::match_regions(previous, next, None).map_or(ScrollMatchOutcome::NoOverlap, |m| m.0)
     }
     pub(super) fn match_regions(
         previous: FrameView<'_>,
         next: FrameView<'_>,
         known: Option<IntRect>,
-    ) -> (ScrollMatchOutcome, Option<IntRect>) {
+    ) -> Alignment<IntRect> {
         use ScrollMatchOutcome::*;
         if previous.width != next.width
             || previous.height != next.height
             || !previous.is_valid()
             || !next.is_valid()
         {
-            return (NoOverlap, None);
+            return Ok((NoOverlap, None));
         }
         if previous.format == next.format && previous.rows().eq(next.rows()) {
-            return (Stationary, None);
+            return Ok((Stationary, None));
         }
         let w = previous.width as usize;
         let h = previous.height as usize;
@@ -511,9 +524,9 @@ impl ScrollMatcher {
             (w / 25).clamp(4, 8)..w - (w / 8).clamp(16, 26)
         };
         if let Some(r) = known {
-            let result = Self::match_viewport(previous, next, r, true);
+            let result = Self::match_viewport(previous, next, r, true)?;
             if result.0 != NoOverlap {
-                return result;
+                return Ok(result);
             }
             if r.width as usize == w {
                 // Retain the established page gutters for full-width feeds
@@ -523,8 +536,8 @@ impl ScrollMatcher {
                     next.subview(r),
                     span,
                     Some(0..r.height as usize),
-                );
-                return Self::translate(result, r.y as u32, r);
+                )?;
+                return Ok(Self::translate(result, r.y as u32, r));
             }
             if let Some(evidence) = viewport::detect(previous, next) {
                 // Keep established vertical boundaries and only grow the
@@ -540,20 +553,20 @@ impl ScrollMatcher {
                     );
                 }
             }
-            return result;
+            return Ok(result);
         }
         if let Some(r) = viewport::detect(previous, next)
             && (r.x as usize > span.start
                 || (r.right() as usize) < span.end
                 || (r.height as usize) < (h * 3).div_ceil(5))
         {
-            let result = Self::match_viewport(previous, next, r, false);
+            let result = Self::match_viewport(previous, next, r, false)?;
             if matches!(result.0, Matched { .. }) {
-                return result;
+                return Ok(result);
             }
         }
-        let (result, body) = Self::match_band(previous, next, span, None);
-        (result, body.map(|body| viewport::rect(0..w, body)))
+        let (result, body) = Self::match_band(previous, next, span, None)?;
+        Ok((result, body.map(|body| viewport::rect(0..w, body))))
     }
 
     fn match_viewport(
@@ -561,14 +574,14 @@ impl ScrollMatcher {
         next: FrameView<'_>,
         rect: IntRect,
         locked: bool,
-    ) -> (ScrollMatchOutcome, Option<IntRect>) {
+    ) -> Alignment<IntRect> {
         use ScrollMatchOutcome::*;
         let (result, _) = Self::match_band(
             previous.subview(rect),
             next.subview(rect),
             0..rect.width as usize,
             Some(0..rect.height as usize),
-        );
+        )?;
         let Matched {
             shift_px,
             seam_in_prev,
@@ -576,7 +589,7 @@ impl ScrollMatcher {
             ..
         } = result
         else {
-            return (result, None);
+            return Ok((result, None));
         };
         let (above, below) = if seam_in_prev > seam_in_next {
             (previous, next)
@@ -588,7 +601,7 @@ impl ScrollMatcher {
         } else {
             viewport::extend(above, below, rect, shift_px as usize)
         };
-        Self::translate(result, rect.y as u32, viewport)
+        Ok(Self::translate(result, rect.y as u32, viewport))
     }
 
     fn translate(
@@ -622,10 +635,13 @@ impl ScrollMatcher {
         next: FrameView<'_>,
         span: Range<usize>,
         known: Option<Range<usize>>,
-    ) -> (ScrollMatchOutcome, Option<Range<usize>>) {
+    ) -> Alignment<Range<usize>> {
         use ScrollMatchOutcome::*;
-        if let Some(result) = anchors::exact(previous, next, &span, known.as_ref()) {
-            return result;
+        if let Some(result) = anchors::exact(previous, next, &span, known.as_ref())? {
+            return match result {
+                (NoOverlap, _) => Err(AnchorConflict::DisputedColumns),
+                _ => Ok(result),
+            };
         }
         let mut pair = Pair {
             a: previous.luminance(),
@@ -635,11 +651,11 @@ impl ScrollMatcher {
             span,
         };
         if pair.stationary(known.as_ref().unwrap_or(&(0..pair.h))) {
-            return (Stationary, None);
+            return Ok((Stationary, None));
         }
         let mut body = known.clone().unwrap_or_else(|| pair.body());
         let Some((displacement, score)) = pair.displacement(&body) else {
-            return (NoOverlap, None);
+            return Ok((NoOverlap, None));
         };
         let dy = displacement.unsigned_abs() as usize;
         if displacement < 0 {
@@ -661,7 +677,7 @@ impl ScrollMatcher {
             }
         }
         if !pair.verifies_overlap(&body, dy as i32) {
-            return (NoOverlap, None);
+            return Ok((NoOverlap, None));
         }
         let aligned = if displacement > 0 { next } else { previous };
         let columns = pair.span.start * 4..pair.span.end * 4;
@@ -672,7 +688,7 @@ impl ScrollMatcher {
                 .take(body.len() - dy)
                 .map(|row| &row[columns.clone()]),
         ) {
-            return (NoOverlap, None);
+            return Ok((NoOverlap, None));
         }
         let seam = pair.seam(body.clone(), dy) as u32;
         let shift_px = displacement.unsigned_abs();
@@ -681,7 +697,7 @@ impl ScrollMatcher {
         } else {
             (seam, seam + shift_px)
         };
-        (
+        Ok((
             Matched {
                 shift_px,
                 seam_in_prev,
@@ -689,6 +705,6 @@ impl ScrollMatcher {
                 score,
             },
             Some(body),
-        )
+        ))
     }
 }

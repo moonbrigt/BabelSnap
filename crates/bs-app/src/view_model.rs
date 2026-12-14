@@ -1,17 +1,15 @@
 use bs_core::{
-    GeneralSettings, HistoryEntry, HistoryRetention, HistorySourceKind, LabsCatalog, ModelAsset,
-    ModelInstallState, ModelKind, ModelSource, ModuleId, ProviderRegistry,
+    FeatureCategory, GeneralSettings, HistoryEntry, HistoryRetention, HistorySourceKind,
+    LabsCatalog, ModelAsset, ModelInstallState, ModelKind, ModelSource, ModuleId, ProviderRegistry,
 };
 use slint::{ModelRc, SharedString, VecModel};
 
 use crate::{
-    ActiveBindingInfo, GeneralState, HistoryDetail, HistoryRowItem, LabCardItem, LabCardPair,
-    ModelGroup, ModelRowItem, PoolKind, UiPage, controller::AppSnapshot, labels,
+    ActiveBindingInfo, GeneralState, HistoryDetail, HistoryRowItem, LabCardItem, ModelGroup,
+    ModelRowItem, PoolKind, UiPage, controller::AppSnapshot, labels,
 };
 
-pub(crate) const LANGUAGE_CODES: [&str; 10] = [
-    "auto", "zh-Hans", "zh-Hant", "en", "ja", "ko", "fr", "de", "es", "ru",
-];
+pub(crate) use bs_core::registry::TRANSLATION_LANGUAGES as LANGUAGE_CODES;
 
 const RETENTION: [HistoryRetention; 5] = [
     HistoryRetention::Off,
@@ -67,6 +65,11 @@ pub(crate) fn kind(kind: PoolKind) -> ModelKind {
     }
 }
 
+pub(crate) fn valid_languages(source: i32, target: i32) -> bool {
+    (0..LANGUAGE_CODES.len() as i32).contains(&source)
+        && (0..LANGUAGE_CODES.len() as i32 - 1).contains(&target)
+}
+
 pub(crate) fn language(index: i32) -> &'static str {
     LANGUAGE_CODES
         .get(index as usize)
@@ -109,26 +112,31 @@ pub(crate) fn general(settings: &GeneralSettings) -> GeneralState {
     }
 }
 
+pub(crate) fn lab_categories(english: bool) -> ModelRc<SharedString> {
+    list(
+        std::iter::once(tr(english, "全部", "All").into()).chain(FeatureCategory::ALL.map(
+            |category| {
+                let (zh, en) = category.names();
+                tr(english, zh, en).into()
+            },
+        )),
+    )
+}
+
 pub(crate) fn labs(
     snapshot: &AppSnapshot,
     english: bool,
     search: &str,
     category: i32,
-) -> (ModelRc<LabCardItem>, ModelRc<LabCardPair>) {
+) -> (ModelRc<LabCardItem>, ModelRc<LabCardItem>) {
     let mut navigation = Vec::new();
     let mut matches = Vec::new();
     let search = search.trim().to_lowercase();
     for feature in LabsCatalog::all() {
-        let (group, category_zh, category_en) = match feature.id {
-            ModuleId::Capture
-            | ModuleId::SilentOcr
-            | ModuleId::IoTranslate
-            | ModuleId::SelectionTranslate => (1, "翻译", "Translation"),
-            ModuleId::History => (2, "历史记录", "History"),
-            ModuleId::Developer => (3, feature.category_zh, feature.category_en),
-        };
+        let (category_zh, category_en) = feature.category.names();
         let item = LabCardItem {
             page: page(feature.id),
+            has_settings: feature.has_settings(),
             title: tr(english, feature.title_zh, feature.title_en).into(),
             description: tr(english, feature.description_zh, feature.description_en).into(),
             category: tr(english, category_zh, category_en).into(),
@@ -137,7 +145,9 @@ pub(crate) fn labs(
         if item.enabled && feature.shows_in_sidebar() {
             navigation.push(item.clone());
         }
-        if (category == 0 || category == group)
+        if (category == 0
+            || category > 0
+                && FeatureCategory::ALL.get((category - 1) as usize) == Some(&feature.category))
             && [
                 feature.title_zh,
                 feature.title_en,
@@ -153,14 +163,7 @@ pub(crate) fn labs(
         }
     }
 
-    (
-        list(navigation),
-        list(matches.chunks(2).map(|pair| LabCardPair {
-            first: pair[0].clone(),
-            second: pair.get(1).cloned().unwrap_or_default(),
-            has_second: pair.len() == 2,
-        })),
-    )
+    (list(navigation), list(matches))
 }
 
 pub(crate) fn binding(
@@ -174,22 +177,111 @@ pub(crate) fn binding(
     let Some(binding) = snapshot.pool.bindings().get(&module) else {
         return ActiveBindingInfo::default();
     };
-    ActiveBindingInfo {
-        translation: snapshot
+    let unconfirmed = snapshot.unconfirmed_translation_modules.contains(&module);
+    let vision = !unconfirmed && binding.capture_mode == bs_core::CaptureTranslationMode::Vision;
+    let model = if vision {
+        snapshot.pool.capture_vision_model()
+    } else {
+        snapshot
             .pool
             .resolve_module_translation(module)
-            .map_or_else(SharedString::default, |resolved| {
-                binding_label(
-                    labels::model_name(resolved.asset, english),
-                    resolved.follows_default,
-                    english,
-                )
-            }),
+            .map(|b| b.asset)
+    };
+    ActiveBindingInfo {
+        vision,
+        language_note: language_note(
+            model.map(|a| a.provider_key.as_str()),
+            &binding.source_language,
+            &binding.target_language,
+            english,
+        ),
+        scope: model
+            .map_or_else(
+                || {
+                    if vision {
+                        tr(
+                            english,
+                            "请先选择支持图片输入的专用模型",
+                            "Choose a local image translation model",
+                        )
+                    } else {
+                        ""
+                    }
+                },
+                |a| scope(a, english),
+            )
+            .into(),
+        ocr_scope: ocr_scope(snapshot, module, english).into(),
+        translation: model.map_or_else(SharedString::default, |asset| {
+            labels::model_name(asset, english).into()
+        }),
         ocr: ocr_binding_label(snapshot, module, english),
         source_index: source_index(&binding.source_language),
         target_index: target_index(&binding.target_language),
         unconfirmed: snapshot.unconfirmed_translation_modules.contains(&module),
     }
+}
+
+pub(crate) fn language_note(
+    provider: Option<&str>,
+    source: &str,
+    target: &str,
+    english: bool,
+) -> SharedString {
+    use bs_core::registry::LanguageLimit;
+    match provider.and_then(|p| ProviderRegistry::language_limit(p, source, target)) {
+        Some(LanguageLimit::SharedChineseCode) => tr(
+            english,
+            "此服务的简繁请求码相同，字形未验证",
+            "Shared Chinese code. Output script unverified.",
+        ),
+        Some(LanguageLimit::AssumesChinese) => tr(
+            english,
+            "此方向的自动识别按中文原文处理",
+            "Auto assumes Chinese input for this target.",
+        ),
+        Some(LanguageLimit::SimplifiedOnly) => tr(
+            english,
+            "此服务只支持译到简体中文",
+            "Only Simplified Chinese output is supported.",
+        ),
+        Some(LanguageLimit::UnsupportedPair) => tr(
+            english,
+            "不支持此语言组合，请更换语言或模型",
+            "Unsupported pair. Change languages or model.",
+        ),
+        None => "",
+    }
+    .into()
+}
+
+fn scope(asset: &ModelAsset, english: bool) -> &'static str {
+    if is_local_endpoint(asset) {
+        return tr(english, "本机服务", "Local server");
+    }
+    match asset.source {
+        ModelSource::LocalManaged => tr(english, "本机", "On device"),
+        ModelSource::LocalExternal if asset.id == bs_core::catalog::WINDOWS_NATIVE_OCR => {
+            tr(english, "本机", "On device")
+        }
+        ModelSource::LocalExternal => tr(english, "本机服务", "Local server"),
+        ModelSource::Free | ModelSource::Cloud => tr(english, "在线", "Online"),
+    }
+}
+
+pub(crate) fn ocr_scope(snapshot: &AppSnapshot, module: ModuleId, english: bool) -> &'static str {
+    if snapshot.pool.unconfirmed_ocr_modules().contains(&module) {
+        return tr(english, "待确认", "Needs confirmation");
+    }
+    snapshot
+        .ocr_engine(module)
+        .map_or("", |ocr| match ocr.fallback {
+            Some((id, _)) => snapshot
+                .pool
+                .asset(id)
+                .map_or(tr(english, "未知", "Unknown"), |a| scope(a, english)),
+            None => scope(ocr.binding.asset, english),
+        })
 }
 
 pub(crate) fn ocr_binding_label(
@@ -212,26 +304,59 @@ pub(crate) fn ocr_binding_label(
                         .map_or(fallback, |asset| labels::model_name(asset, english))
                 },
             );
-            binding_label(name, ocr.binding.follows_default, english)
+            let label: SharedString = name.into();
+            if module == ModuleId::SilentOcr {
+                format!("{} · {label}", ocr_scope(snapshot, module, english)).into()
+            } else {
+                label
+            }
         })
 }
 
-fn binding_label(name: &str, follows: bool, english: bool) -> SharedString {
-    if follows {
-        format!("{} · {name}", tr(english, "跟随默认", "Follows default")).into()
-    } else {
-        name.into()
+fn vision_note(snapshot: &AppSnapshot, asset: &ModelAsset, english: bool) -> &'static str {
+    use bs_core::VisionIssue::*;
+    match ProviderRegistry::vision_support(asset) {
+        Err(OcrOnly) => tr(
+            english,
+            "只识别文字，不能直接翻译图片",
+            "OCR only. Cannot translate an image directly.",
+        ),
+        Err(TextOnly) => tr(
+            english,
+            "仅支持文字，请切换到 OCR 翻译",
+            "Text only. Switch to OCR translation.",
+        ),
+        Err(Undeclared) => tr(
+            english,
+            "尚未声明图片输入能力，请在配置中确认",
+            "Image support unknown. Confirm it in Settings.",
+        ),
+        Err(UnsupportedBackend) => tr(
+            english,
+            "当前接口未接入图片翻译",
+            "This backend has no image translation adapter.",
+        ),
+        Err(RemoteEndpoint) => tr(
+            english,
+            "视觉翻译仅接入本机服务",
+            "Vision translation requires a local endpoint.",
+        ),
+        Ok(_) if !snapshot.model_ready(asset) => tr(
+            english,
+            "请先完成模型配置",
+            "Finish setting up this model first.",
+        ),
+        Ok(_) if snapshot.verified_images.contains(&asset.id) => tr(
+            english,
+            "本次启动已读对样图文字 · 仅输出文字",
+            "Sample text matched this session · text output only",
+        ),
+        Ok(_) => tr(
+            english,
+            "已声明图片输入，尚未验证 · 仅输出文字",
+            "Image input declared, unverified · text output only",
+        ),
     }
-}
-
-pub(crate) fn default_name(snapshot: &AppSnapshot, kind: ModelKind, english: bool) -> SharedString {
-    snapshot
-        .pool
-        .asset(snapshot.pool.defaults().binding(kind))
-        .map_or_else(
-            |_| SharedString::default(),
-            |asset| labels::model_name(asset, english).into(),
-        )
 }
 
 pub(crate) fn pool_groups(
@@ -241,14 +366,26 @@ pub(crate) fn pool_groups(
     english: bool,
 ) -> ModelRc<ModelGroup> {
     let binding = module.and_then(|id| snapshot.pool.bindings().get(&id));
-    let active_id = binding.map_or_else(
-        || Some(snapshot.pool.defaults().binding(selected_kind)),
-        |binding| match selected_kind {
-            ModelKind::Translation => binding.translation_model_id.as_deref(),
-            ModelKind::Ocr => binding.ocr_model_id.as_deref(),
-        },
-    );
+    let vision = module == Some(ModuleId::Capture)
+        && selected_kind == ModelKind::Translation
+        && binding.is_some_and(|b| b.capture_mode == bs_core::CaptureTranslationMode::Vision)
+        && !snapshot
+            .unconfirmed_translation_modules
+            .contains(&ModuleId::Capture);
+    let active_id = binding.and_then(|b| {
+        if vision {
+            b.vision_model_id.as_deref()
+        } else {
+            b.model_id(selected_kind)
+        }
+    });
     let categories: &[(&str, &str)] = match selected_kind {
+        ModelKind::Translation if vision => &[
+            ("本地模型", "Local models"),
+            ("云端服务", "Cloud services"),
+            ("免费引擎", "Free engines"),
+            ("仅识别文字", "OCR only"),
+        ],
         ModelKind::Translation => &[
             ("免费引擎", "Free engines"),
             ("本地模型", "Local models"),
@@ -265,21 +402,49 @@ pub(crate) fn pool_groups(
             .iter()
             .enumerate()
             .filter_map(|(group, (zh, en))| {
-                let rows = snapshot
+                let mut rows = snapshot
                     .pool
                     .assets()
                     .iter()
-                    .filter(|asset| asset.kind == selected_kind && category(asset) == group)
+                    .filter(|asset| {
+                        if vision {
+                            if asset.kind == ModelKind::Ocr {
+                                group == 3
+                            } else {
+                                (category(asset) + 2) % 3 == group
+                            }
+                        } else {
+                            asset.kind == selected_kind && category(asset) == group
+                        }
+                    })
                     .filter(|asset| cfg!(windows) || asset.provider_key != "windows-native-ocr")
                     .map(|asset| {
                         let mut row =
                             model_row(snapshot, asset, active_id, needs_confirmation, english);
-                        if module.is_none() && Some(asset.id.as_str()) == active_id {
-                            row.current = true;
+                        if vision {
+                            row.reason = vision_note(snapshot, asset, english).into();
+                            row.selectable =
+                                row.ready && ProviderRegistry::vision_support(asset).is_ok();
+                            row.current &= row.selectable;
+                            row.image_test = row.selectable;
+                            row.testable = row.image_test;
+                            row.summary = SharedString::default();
+                            if !row.selectable {
+                                row.badge = SharedString::default();
+                                row.downloadable = false;
+                            }
+                            if asset.kind == ModelKind::Ocr {
+                                row.configurable = false;
+                                row.removable = false;
+                                row.downloadable = false;
+                            }
                         }
                         row
                     })
                     .collect::<Vec<_>>();
+                if vision {
+                    rows.sort_by_key(|row| (!row.current, !row.selectable, !row.removable));
+                }
                 (!rows.is_empty()).then(|| ModelGroup {
                     title: tr(english, zh, en).into(),
                     rows: list(rows),
@@ -288,7 +453,18 @@ pub(crate) fn pool_groups(
     )
 }
 
+fn is_local_endpoint(asset: &ModelAsset) -> bool {
+    ProviderRegistry::find(&asset.provider_key).is_some_and(|d| d.requires_endpoint)
+        && asset
+            .endpoint
+            .as_deref()
+            .is_some_and(|url| bs_core::validate_endpoint_url(url, true).is_ok())
+}
+
 fn category(asset: &ModelAsset) -> usize {
+    if !asset.is_built_in && is_local_endpoint(asset) {
+        return usize::from(asset.kind == ModelKind::Translation);
+    }
     match (asset.kind, asset.source) {
         (ModelKind::Translation, ModelSource::Free) => 0,
         (ModelKind::Translation, ModelSource::Cloud) => 2,
@@ -347,6 +523,8 @@ fn model_row(
         status: status.into(),
         ready,
         selectable: ready,
+        reason: SharedString::default(),
+        image_test: false,
         current: ready && Some(asset.id.as_str()) == active_id,
         needs_confirmation,
         configurable: descriptor.is_some_and(|_| ProviderRegistry::is_configurable(asset)),

@@ -38,6 +38,22 @@ pub(crate) fn show(message: &str, selection: IntRect) {
     }
 }
 
+/// Independent of the timed result toast. Releasing Ctrl immediately closes just this hint.
+pub(crate) struct ReleaseHint {
+    _window: NativeWindow,
+}
+
+impl ReleaseHint {
+    pub(crate) fn show(point: bs_core::IntPoint, english: bool) -> Result<Self> {
+        let message = crate::view_model::tr(
+            english,
+            "松开 Ctrl 完成取词",
+            "Release Ctrl to finish selecting",
+        );
+        open(message, IntRect::new(point.x, point.y, 1, 1)).map(|window| Self { _window: window })
+    }
+}
+
 fn open(message: &str, selection: IntRect) -> Result<NativeWindow> {
     let scale = monitor_scale(POINT {
         x: selection.x,
@@ -98,10 +114,11 @@ unsafe extern "system" fn paint(
             let dc = BeginPaint(hwnd, &mut ps);
             let mut area = RECT::default();
             GetClientRect(hwnd, &mut area);
+            let [r, g, b, _] = bs_capture::overlay_ui::palette::INK;
             fill(
                 dc,
                 IntRect::new(0, 0, area.right, area.bottom),
-                rgb(32, 39, 48),
+                rgb(r, g, b),
             );
             let font = GdiObject(CreateFontW(
                 -(font_size as i32),

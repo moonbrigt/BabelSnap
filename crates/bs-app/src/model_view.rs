@@ -198,6 +198,11 @@ pub(crate) fn editor(
         )
     });
     EditorState {
+        offer_image: descriptor.kind == ModelKind::Translation
+            && descriptor.supports_custom_instance
+            && asset.is_none_or(|a| !a.is_built_in),
+        image_known: asset.is_none_or(|a| a.image_input.is_some()),
+        image_input: asset.is_some_and(|a| a.image_input == Some(true)),
         id: asset.map_or("", |asset| &asset.id).into(),
         provider: provider.into(),
         name: asset

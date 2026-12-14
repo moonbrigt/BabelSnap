@@ -1,20 +1,21 @@
 use super::{
+    coordinator::SessionGuard,
+    image::{self, SelectionImage, Source},
     native::*,
     win_overlay::{self, Action},
 };
 use bs_capture::overlay_ui::{
-    OverlayPainter, ScrollBar, ScrollButton, px, scroll_hint, scroll_preview,
+    OverlayPainter, ScrollBar, ScrollButton, ScrollPreviewCache, px, scroll_hint,
 };
 use bs_core::{
     FrameView, IntPoint, IntRect, MAX_SCROLL_HEIGHT, ScrollError, ScrollMatchOutcome, ScrollSession,
 };
 use bs_platform::{
-    CapturedFrame, PlatformBundle, ScreenCapturer, ScrollTarget, ScrollWheelError,
+    CapturedFrame, PlatformBundle, ScreenCapturer, ScrollTarget, ScrollWheelError, WheelTakeover,
     compute_dim_mask_rects, cursor_position,
 };
 use std::{
     ptr::{null, null_mut},
-    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -25,6 +26,12 @@ use windows_sys::Win32::{
 #[path = "win_scroll_wheel.rs"]
 mod wheel;
 use wheel::WheelCycle;
+#[path = "win_scroll_sampling.rs"]
+mod sampling;
+use sampling::SAMPLE_INTERVAL;
+use sampling::{Observation, Sampling};
+#[cfg(test)]
+use std::sync::Arc;
 
 struct Panel {
     window: NativeWindow,
@@ -82,15 +89,13 @@ fn masks(desktop: IntRect, r: IntRect, edge: i32) -> Result<Vec<Panel>> {
 const SPACE_HOTKEY: i32 = 1;
 const ESCAPE_HOTKEY: i32 = 2;
 const SAVE_HOTKEY: i32 = 3;
-const SAMPLE_INTERVAL: Duration = Duration::from_millis(40);
 const WHEEL_INTERVAL: Duration = Duration::from_millis(270);
 
 pub enum Outcome {
     Cancelled,
+    Notice(String),
+    #[cfg(test)]
     Complete(ScrollSession),
-    Save(ScrollSession, std::path::PathBuf),
-    Saved,
-    Edited(CapturedFrame),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,20 +104,45 @@ enum Mode {
     Automatic { gap: bool },
     Paused,
     Unavailable,
+    Interrupted,
     Bottom,
     Limit,
     NoOverlap,
+    CopyFailed,
+    SaveFailed,
+    EditFailed,
+    KeysUnavailable,
 }
 
 impl Mode {
+    fn stopped(self) -> bool {
+        matches!(
+            self,
+            Self::Limit
+                | Self::Interrupted
+                | Self::CopyFailed
+                | Self::SaveFailed
+                | Self::EditFailed
+                | Self::KeysUnavailable
+        )
+    }
+    fn partial(self) -> bool {
+        self.stopped() || self == Self::NoOverlap
+    }
+
+    fn can_finish(self, confirmed: Option<(Self, u32)>, height: u32) -> bool {
+        !self.partial() || confirmed == Some((self, height))
+    }
+
     fn automatic(self) -> bool {
         matches!(self, Self::Automatic { .. })
     }
 
     fn toggle(&mut self) {
         *self = match self {
+            Self::Automatic { gap: true } => Self::NoOverlap,
             Self::Automatic { .. } => Self::Paused,
-            Self::Limit => Self::Limit,
+            _ if self.partial() => *self,
             _ => Self::Automatic { gap: false },
         };
     }
@@ -120,7 +150,7 @@ impl Mode {
     fn accepted(&mut self, sample: Sample, same_run: bool) {
         match sample {
             Sample::Limit => *self = Self::Limit,
-            Sample::AlreadyCaptured if same_run => match self {
+            Sample::Reverse | Sample::AlreadyCaptured if same_run => match self {
                 Self::Automatic { gap } => *gap = false,
                 Self::NoOverlap | Self::Bottom | Self::Unavailable => *self = Self::Manual,
                 _ => {}
@@ -143,29 +173,52 @@ impl Mode {
     fn after_wheel(result: std::result::Result<(), ScrollWheelError>, gap: bool) -> Option<Self> {
         match result {
             Ok(()) => Some(Self::Automatic { gap }),
+            Err(ScrollWheelError::TargetChanged) if gap => Some(Self::NoOverlap),
             Err(ScrollWheelError::TargetChanged) => Some(Self::Paused),
             Err(ScrollWheelError::Unavailable) => None,
         }
     }
 
-    fn hint(self) -> &'static str {
+    fn hint(self, english: bool) -> &'static str {
+        if english {
+            return match self {
+                Self::Manual => "Scroll over the content or press Space for auto-scroll",
+                Self::Automatic { gap: false } => "Auto-scrolling · Space to pause",
+                Self::Automatic { gap: true } => "Finding overlap · Scroll to take over",
+                Self::NoOverlap => "Scroll back slightly. Only the connected part will be saved.",
+                Self::Paused => "Paused. Scroll manually or press Space to resume.",
+                Self::Unavailable => "Auto-scroll unavailable. Scroll manually to continue.",
+                Self::Interrupted => "Capture stopped. Save the connected part or cancel.",
+                Self::Bottom => "Scrolling stopped. Scroll manually or choose Done.",
+                Self::Limit => "Height limit reached. Choose Save or Done.",
+                Self::CopyFailed => "Copy failed. Try Done again or save the image.",
+                Self::SaveFailed => "Save failed. Try another folder or choose Done.",
+                Self::EditFailed => "Editor unavailable. Retry or save the captured image.",
+                Self::KeysUnavailable => "Shortcuts unavailable. Use the buttons to finish.",
+            };
+        }
         match self {
             Self::Manual => "鼠标移到可滚动区域，滚动或按空格自动截取",
             Self::Automatic { gap: false } => "正在自动滚动 · 按空格暂停",
-            Self::Automatic { gap: true } | Self::NoOverlap => {
-                "滚动过快未衔接，请往回轻滚一点即可继续"
-            }
+            Self::Automatic { gap: true } => "正在找回衔接点 · 滚动可接管",
+            Self::NoOverlap => "请往回轻滚一点，当前只会保存已衔接的部分",
             Self::Paused => "自动滚动已暂停，可手动滚动",
             Self::Unavailable => "未能自动滚动，请直接手动滚动滚轮",
-            Self::Bottom => "已滚到底部，可点击「完成」「保存」或「编辑」",
+            Self::Interrupted => "无法继续采集，可保存已衔接的部分或取消",
+            Self::Bottom => "页面已停止滚动，可手动继续或点击「完成」",
             Self::Limit => "已达长图上限，可保存或完成",
+            Self::CopyFailed => "复制失败，请重试「完成」或点击「保存」",
+            Self::SaveFailed => "保存失败，请改选文件夹或点击「完成」",
+            Self::EditFailed => "编辑失败，可重试或保存已截图像",
+            Self::KeysUnavailable => "快捷键被占用，请用工具栏保存或完成",
         }
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Sample {
     AlreadyCaptured,
+    Reverse,
     Frame(ScrollMatchOutcome),
     Limit,
     Unchanged,
@@ -211,6 +264,7 @@ impl Drop for Hotkeys {
 }
 
 struct Layers {
+    english: bool,
     masks: Vec<Panel>,
     hint: CardWindow,
     preview: CardWindow,
@@ -221,20 +275,24 @@ struct Layers {
     scale: f32,
     painter: OverlayPainter,
     bar_state: Option<(bool, Option<ScrollButton>)>,
-    hint_state: Option<Mode>,
+    hint_state: Option<(Mode, u32)>,
     hint_bounds: Option<IntRect>,
     preview_revision: Option<u64>,
+    preview_cache: ScrollPreviewCache,
     preview_bounds: Option<IntRect>,
+    confirmed_height: u32,
 }
 
 impl Layers {
     fn new(desktop: IntRect, screen: IntRect, region: IntRect, scale: f32) -> Result<Self> {
         let layout = ScrollBar::new(region, screen, scale);
         Ok(Self {
+            english: false,
             masks: masks(desktop, region, px(2., scale))?,
             hint: CardWindow::new(layout.bounds, true)?,
             preview: CardWindow::new(layout.bounds, true)?,
             bar: CardWindow::toolbar(layout.bounds)?,
+            preview_cache: ScrollPreviewCache::new(region, screen, layout.bounds, scale),
             layout,
             region,
             screen,
@@ -245,6 +303,7 @@ impl Layers {
             hint_bounds: None,
             preview_revision: None,
             preview_bounds: None,
+            confirmed_height: region.height as u32,
         })
     }
 
@@ -292,26 +351,43 @@ impl Layers {
     ) -> Result<()> {
         let mut place = false;
         let bar_state = (mode.automatic(), hover);
-        if self.bar_state != Some(bar_state) {
+        let blocked = mode.partial();
+        if self.layout.set_auto_available(!blocked) || self.bar_state != Some(bar_state) {
             let pm = self
                 .layout
-                .render(&mut self.painter, bar_state.0, hover)
+                .render_localized(&mut self.painter, bar_state.0, hover, self.english)
                 .ok_or("长截图控制条绘制失败")?;
             place |= self.bar.update_toolbar(self.layout.bounds, pm.data())?;
             self.bar_state = Some(bar_state);
         }
         // Automatic tick counters never change the status copy.
-        let hint_changed = self
-            .hint_state
-            .is_none_or(|shown| shown.hint() != mode.hint());
+        let hint_changed = self.hint_state.is_none_or(|(shown, height)| {
+            shown != mode || (blocked && height != self.confirmed_height)
+        });
         if hint_changed {
+            let partial;
+            let message = if blocked {
+                let label = if self.english {
+                    "Captured"
+                } else {
+                    "已截到"
+                };
+                partial = format!(
+                    "{label} {} px · {}",
+                    self.confirmed_height,
+                    mode.hint(self.english)
+                );
+                partial.as_str()
+            } else {
+                mode.hint(self.english)
+            };
             let layer = scroll_hint(
                 &mut self.painter,
                 self.region,
                 self.screen,
                 self.layout.bounds,
                 self.scale,
-                mode.hint(),
+                message,
             );
             self.hint_bounds = layer.as_ref().map(|(r, _)| *r);
             if let Some((bounds, pm)) = layer {
@@ -319,19 +395,16 @@ impl Layers {
             } else {
                 self.hint.hide();
             }
-            self.hint_state = Some(mode);
+            self.hint_state = Some((mode, self.confirmed_height));
         }
         if let Some(stitched) = stitched
             && (hint_changed || self.preview_revision != Some(stitched.content_revision()))
         {
-            let layer = scroll_preview(
+            let layer = self.preview_cache.render(
                 &mut self.painter,
                 stitched,
-                self.region,
-                self.screen,
-                self.layout.bounds,
                 self.hint_bounds,
-                self.scale,
+                self.english,
             );
             self.preview_bounds = layer.as_ref().map(|(r, _)| *r);
             if let Some((bounds, pm)) = layer {
@@ -386,129 +459,14 @@ fn capture(region: IntRect) -> Result<CapturedFrame> {
         .map_err(|e| e.to_string())
 }
 
-struct SampleRequest {
-    session: ScrollSession,
-    epoch: u64,
-}
-
-type Observation = (Instant, Sample);
-type CapturedSample = Result<(Instant, Option<Arc<CapturedFrame>>)>;
-
-struct Sampling {
-    request: mpsc::Sender<SampleRequest>,
-    reply: mpsc::Receiver<Result<(SampleRequest, Vec<Observation>)>>,
-    stop: Option<mpsc::Sender<()>>,
-}
-
-impl Sampling {
-    fn new(region: IntRect, bar: HWND) -> Result<Self> {
-        let bar = bar as usize;
-        let (request, jobs) = mpsc::channel::<SampleRequest>();
-        let (results, reply) = mpsc::channel();
-        let (stop, stopped) = mpsc::channel();
-        // Keep enough intermediate frames for a wheel animation, without
-        // growing memory with document height or a slow preview repaint.
-        let bytes = region.width as usize * region.height as usize * 4;
-        let capacity = (24_000_000 / bytes).clamp(1, 6);
-        let (captured, frames) = mpsc::sync_channel::<CapturedSample>(capacity);
-        std::thread::Builder::new()
-            .name("scroll-capture".into())
-            .spawn(move || {
-                let mut last_sent = None::<Arc<CapturedFrame>>;
-                loop {
-                    let started = Instant::now();
-                    let frame = match capture(region) {
-                        Ok(frame) => frame,
-                        Err(error) => {
-                            let _ = captured.send(Err(error));
-                            break;
-                        }
-                    };
-                    let changed = last_sent.as_ref().is_none_or(|old| old.rgba != frame.rgba);
-                    let sample = changed.then(|| Arc::new(frame));
-                    match captured.try_send(Ok((started, sample.clone()))) {
-                        Ok(()) if changed => last_sent = sample,
-                        Err(mpsc::TrySendError::Disconnected(_)) => break,
-                        _ => {}
-                    }
-                    let wait = SAMPLE_INTERVAL.saturating_sub(started.elapsed());
-                    if stopped.recv_timeout(wait) != Err(mpsc::RecvTimeoutError::Timeout) {
-                        break;
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        std::thread::Builder::new()
-            .name("scroll-stitch".into())
-            .spawn(move || {
-                #[cfg(test)]
-                let mut last_sample = None::<Instant>;
-                while let Ok(mut job) = jobs.recv() {
-                    let result = (|| {
-                        let first = frames.recv().map_err(|_| "长截图采集线程已停止")?;
-                        let mut observed = Vec::new();
-                        for result in std::iter::once(first).chain(frames.try_iter().take(capacity))
-                        {
-                            let (at, frame) = result?;
-                            let sample = if let Some(frame) = &frame {
-                                let before = job.session.total_height();
-                                match job.session.append_frame(view(frame)) {
-                                    Ok(_) if job.session.at_limit() => Sample::Limit,
-                                    Ok(ScrollMatchOutcome::Matched { .. })
-                                        if job.session.total_height() == before =>
-                                    {
-                                        Sample::AlreadyCaptured
-                                    }
-                                    Ok(outcome) => Sample::Frame(outcome),
-                                    Err(ScrollError::Limit) => Sample::Limit,
-                                    Err(e) => return Err(e.to_string()),
-                                }
-                            } else {
-                                Sample::Unchanged
-                            };
-                            #[cfg(test)]
-                            if !job.session.debug_entries().is_empty()
-                                && let Some(previous) = last_sample.replace(at)
-                            {
-                                eprintln!(
-                                    "sample_interval_us={}",
-                                    at.duration_since(previous).as_micros()
-                                );
-                            }
-                            observed.push((at, sample));
-                            if matches!(sample, Sample::Limit) {
-                                break;
-                            }
-                        }
-                        Ok((job, observed))
-                    })();
-                    if results.send(result).is_err() {
-                        break;
-                    }
-                    unsafe {
-                        PostMessageW(bar as HWND, WM_NULL, 0, 0);
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(Self {
-            request,
-            reply,
-            stop: Some(stop),
-        })
-    }
-    fn stop(&mut self) {
-        self.stop.take();
-    }
-}
-
 fn drive_wheel(
     cycle: &mut Option<WheelCycle>,
     pointer: Option<IntPoint>,
     layers: &Layers,
-    session: &ScrollSession,
+    observed: Observation,
     target: Option<ScrollTarget>,
     gap: bool,
+    guard: SessionGuard,
 ) -> Mode {
     let Some(target) = target else {
         return Mode::Unavailable;
@@ -518,20 +476,25 @@ fn drive_wheel(
         layers.hint_bounds,
         layers.preview_bounds,
     ];
-    let viewport = session.active_viewport();
+    let area = wheel::target_area(layers.region, observed.viewport);
     let cycle = cycle.get_or_insert_with(|| {
         let blocked: Vec<_> = blocked.into_iter().flatten().collect();
-        WheelCycle::new(wheel::targets(layers.region, pointer, viewport, &blocked))
+        WheelCycle::new(wheel::targets(area, pointer, &blocked))
     });
-    let height = viewport.map_or(layers.region.height, |r| r.height);
     loop {
-        match cycle.advance(Instant::now(), session.total_height(), height as u32, gap) {
+        match cycle.advance(Instant::now(), observed.height, area.height as u32, gap) {
             wheel::Action::Wait => return Mode::Automatic { gap },
             wheel::Action::Bottom => return Mode::Bottom,
             wheel::Action::Unavailable => return Mode::Unavailable,
             wheel::Action::Gap => return Mode::NoOverlap,
+            wheel::Action::Manual => return Mode::Manual,
             wheel::Action::Wheel(point, method, delta) => {
-                if !blocked.iter().flatten().any(|r| r.contains(point)) {
+                if !guard.is_current() {
+                    return Mode::Paused;
+                }
+                // The first probe can predate viewport detection. Recheck
+                // even a previously successful point against the latest pane.
+                if area.contains(point) && !blocked.iter().flatten().any(|r| r.contains(point)) {
                     let result = match method {
                         wheel::Method::Posted => target.post_wheel(point, delta),
                         wheel::Method::System => target.inject_wheel(point, delta),
@@ -540,6 +503,9 @@ fn drive_wheel(
                         return mode;
                     }
                 }
+                if gap {
+                    return Mode::NoOverlap;
+                }
                 cycle.next_method();
             }
         }
@@ -547,14 +513,15 @@ fn drive_wheel(
 }
 
 pub(super) fn materialize(session: &ScrollSession) -> CapturedFrame {
+    let mut rgba =
+        Vec::with_capacity(session.width() as usize * session.total_height() as usize * 4);
+    for strip in session.strips() {
+        rgba.extend_from_slice(&strip.pixels_rgba);
+    }
     CapturedFrame {
         width: session.width(),
         height: session.total_height(),
-        rgba: session
-            .strips()
-            .iter()
-            .flat_map(|strip| strip.pixels_rgba.iter().copied())
-            .collect(),
+        rgba,
     }
 }
 
@@ -599,16 +566,98 @@ fn bar_click(
     None
 }
 
-pub fn run(desktop: IntRect, region: IntRect, directory: &std::path::Path) -> Result<Outcome> {
-    run_session(desktop, region, directory, false)
+pub fn run(
+    desktop: IntRect,
+    region: IntRect,
+    directory: &std::path::Path,
+    english: bool,
+    guard: SessionGuard,
+) -> Result<Outcome> {
+    run_session(
+        desktop,
+        region,
+        directory,
+        false,
+        english,
+        guard,
+        |session, path| {
+            let (session, result) = export_scroll(session, path, english, guard);
+            result.map(Outcome::Notice).map_err(|_| Box::new(session))
+        },
+    )
 }
+
+fn copied(english: bool) -> String {
+    crate::view_model::tr(english, "已复制长截图", "Long screenshot copied").into()
+}
+
+/// Keep ownership of the strips until the clipboard or file has accepted them.
+pub(super) fn export_scroll(
+    session: ScrollSession,
+    path: Option<&std::path::Path>,
+    english: bool,
+    guard: SessionGuard,
+) -> (ScrollSession, Result<String>) {
+    export_with(session, path, english, guard, image::copy)
+}
+
+fn export_with(
+    session: ScrollSession,
+    path: Option<&std::path::Path>,
+    english: bool,
+    guard: SessionGuard,
+    copy: impl FnOnce(&CapturedFrame) -> Result<()>,
+) -> (ScrollSession, Result<String>) {
+    if !guard.is_current() {
+        return (session, Err("截图已关闭".into()));
+    }
+    if let Some(path) = path {
+        let source = Source::Scroll(session);
+        let mut image = SelectionImage {
+            rect: source.bounds(),
+            source,
+            document: Default::default(),
+            translated: None,
+        };
+        let result = write_png(path, |out| {
+            if !guard.is_current() {
+                return Err("截图已关闭".into());
+            }
+            image.write(out)?;
+            guard
+                .is_current()
+                .then_some(())
+                .ok_or_else(|| "截图已关闭".into())
+        });
+        let Source::Scroll(session) = image.source else {
+            unreachable!()
+        };
+        (session, result)
+    } else {
+        let frame = materialize(&session);
+        let result = if guard.is_current() {
+            copy(&frame).map(|()| copied(english))
+        } else {
+            Err("截图已关闭".into())
+        };
+        (session, result)
+    }
+}
+
+type CommitResult = std::result::Result<Outcome, Box<ScrollSession>>;
 
 fn run_session(
     desktop: IntRect,
     region: IntRect,
     directory: &std::path::Path,
     debug: bool,
+    english: bool,
+    guard: SessionGuard,
+    mut commit: impl FnMut(ScrollSession, Option<&std::path::Path>) -> CommitResult,
 ) -> Result<Outcome> {
+    if !guard.is_current() {
+        return Ok(Outcome::Cancelled);
+    }
     let screen = work_area(region, desktop);
     let scale = monitor_scale(POINT {
         x: region.x + region.width / 2,
@@ -622,34 +671,59 @@ fn run_session(
         region.y + region.height / 2,
     ));
     let first = capture(region)?;
-    let mut stitched = Some(
-        ScrollSession::new(view(&first), MAX_SCROLL_HEIGHT, debug).map_err(|e| e.to_string())?,
-    );
+    let first_session =
+        ScrollSession::new(view(&first), MAX_SCROLL_HEIGHT, debug).map_err(|e| e.to_string())?;
     drop(first);
+    if !guard.is_current() {
+        return Ok(Outcome::Cancelled);
+    }
     let mut layers = Layers::new(desktop, screen, region, scale)?;
+    layers.english = english;
+    // Unregister the hook and hotkeys before waiting for an in-flight match.
+    let mut sampling = None;
     let mut keys = Some(Hotkeys::register(layers.bar.window.0)?);
-    let mut sampling = Sampling::new(region, layers.bar.window.0)?;
-    let mut mode = if stitched.as_ref().is_some_and(ScrollSession::at_limit) {
+    let mut mode = if first_session.at_limit() {
         Mode::Limit
     } else {
         Mode::Manual
     };
+    let mut latest = Observation {
+        at: Instant::now(),
+        final_frame: false,
+        sample: Sample::Unchanged,
+        height: first_session.total_height(),
+        viewport: None,
+        revision: first_session.content_revision(),
+    };
+    let mut stitched = Some(first_session);
     let mut last_preview = Instant::now() - WHEEL_INTERVAL;
-    let mut epoch = 0;
     let mut cycle: Option<WheelCycle> = None;
+    let mut takeover: Option<WheelTakeover> = None;
     let mut auto_pointer = None;
     let mut action = None;
-    let mut requested_at = Instant::now();
-    let mut sampled_at = requested_at;
+    let mut confirmed = None;
     let mut pressed = None;
     layers.show_masks()?;
+    if mode != Mode::Limit {
+        sampling = Some(Sampling::new(
+            region,
+            layers.bar.window.0,
+            stitched.take().expect("initial frame"),
+            debug,
+            guard,
+        ));
+    }
 
     loop {
+        if !guard.is_current() {
+            return Ok(Outcome::Cancelled);
+        }
         let mut msg = MSG::default();
         while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
             let is_bar = msg.hwnd == layers.bar.window.0;
             let hotkey = is_bar && msg.message == WM_HOTKEY;
-            if matches!(msg.message, WM_QUIT | WM_CLOSE | REQUEST_CLOSE)
+            if !guard.is_current()
+                || matches!(msg.message, WM_QUIT | WM_CLOSE | REQUEST_CLOSE)
                 || (hotkey && msg.wParam == ESCAPE_HOTKEY as usize)
             {
                 return Ok(Outcome::Cancelled);
@@ -667,18 +741,27 @@ fn run_session(
                 Some(ScrollButton::Cancel) => return Ok(Outcome::Cancelled),
                 Some(ScrollButton::Toggle) if action.is_none() => {
                     mode.toggle();
-                    epoch += 1;
                     cycle = None;
                     auto_pointer = cursor_position();
+                    takeover = mode
+                        .automatic()
+                        .then(|| WheelTakeover::watch(region))
+                        .flatten();
+                    if mode.automatic() && takeover.is_none() {
+                        mode = Mode::Unavailable;
+                    }
                 }
                 Some(ScrollButton::Edit | ScrollButton::Save | ScrollButton::Done)
                     if action.is_none() =>
                 {
                     action = button;
-                    requested_at = Instant::now();
+                    confirmed = layers.hint_state;
+                    if let Some(worker) = sampling.as_ref() {
+                        worker.request_finish();
+                    }
                     if mode.automatic() {
-                        mode = Mode::Paused;
-                        epoch += 1;
+                        mode.toggle();
+                        takeover.take();
                     }
                 }
                 _ if msg.message == WM_PAINT
@@ -694,6 +777,13 @@ fn run_session(
                 },
             }
         }
+        if mode.automatic() && takeover.as_ref().is_some_and(WheelTakeover::requested) {
+            mode = if matches!(mode, Mode::Automatic { gap: true }) {
+                Mode::NoOverlap
+            } else {
+                Mode::Manual
+            };
+        }
         if mode.automatic()
             && let (Some(start), Some(p)) = (auto_pointer, cursor_position())
             && region.contains(p)
@@ -703,89 +793,184 @@ fn run_session(
                 |cycle| cycle.pointer_moved(Instant::now(), start, p),
             )
         {
-            mode = Mode::Paused;
-            epoch += 1;
+            mode.toggle();
         }
-        match sampling.reply.try_recv() {
-            Ok(result) => {
-                let (job, observations) = result?;
-                for (at, sample) in observations {
-                    sampled_at = at;
-                    if mode.automatic()
-                        && job.epoch == epoch
-                        && let Some(cycle) = &mut cycle
-                    {
-                        cycle.observe(at, sample);
+        if let Some(worker) = sampling.as_ref() {
+            loop {
+                let observed = match worker.next() {
+                    Ok(Some(observed)) => observed,
+                    Ok(None) => break,
+                    Err(error) => {
+                        if debug {
+                            eprintln!("capture interrupted: {error}");
+                        }
+                        let session = sampling.take().expect("capture active").finish()?;
+                        layers.confirmed_height = session.total_height();
+                        stitched = Some(session);
+                        mode = Mode::Interrupted;
+                        action = None;
+                        break;
                     }
-                    mode.accepted(sample, job.epoch == epoch);
+                };
+                latest = observed;
+                layers.confirmed_height = observed.height;
+                if mode.automatic()
+                    && let Some(cycle) = &mut cycle
+                {
+                    cycle.observe(observed.at, observed.sample);
                 }
-                stitched = Some(job.session);
+                mode.accepted(observed.sample, true);
+                if mode == Mode::Limit || observed.final_frame {
+                    stitched = Some(sampling.take().expect("capture active").finish()?);
+                    break;
+                }
             }
-            Err(mpsc::TryRecvError::Disconnected) => return Err("长截图采集线程已停止".into()),
-            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if !mode.automatic() {
+            takeover.take();
+            cycle = None;
         }
         if stitched.is_some()
-            && (mode == Mode::Limit || sampled_at >= requested_at)
             && let Some(button) = action.take()
         {
-            if button == ScrollButton::Done {
-                return Ok(Outcome::Complete(
-                    stitched.take().expect("stitched frame available"),
-                ));
+            if !guard.is_current() {
+                return Ok(Outcome::Cancelled);
             }
-            sampling.stop();
-            layers.hide();
-            drop(keys.take());
-            let session = stitched.as_ref().expect("stitched frame available");
-            if button == ScrollButton::Save {
-                if let Some(path) = choose_png_path(layers.bar.window.0, directory)? {
-                    return Ok(Outcome::Save(
-                        stitched.take().expect("stitched frame available"),
-                        path,
+            // A just-arrived final frame can expose a previously unseen gap.
+            // Show the real cutoff before accepting an explicit partial export.
+            if !mode.can_finish(confirmed, layers.confirmed_height) {
+                if mode == Mode::NoOverlap {
+                    sampling = Some(Sampling::new(
+                        region,
+                        layers.bar.window.0,
+                        stitched.take().expect("last connected frame"),
+                        debug,
+                        guard,
                     ));
                 }
-            } else if let Some((action, edited)) =
-                win_overlay::edit_scroll(materialize(session), screen, directory)?
-            {
-                return Ok(if action == Action::Save {
-                    Outcome::Saved
-                } else {
-                    Outcome::Edited(edited.materialize()?)
-                });
+                continue;
             }
-            keys = Some(Hotkeys::register(layers.bar.window.0)?);
+            layers.hide();
+            drop(keys.take());
+            if button == ScrollButton::Edit {
+                let frame = materialize(stitched.as_ref().expect("stitched frame available"));
+                match win_overlay::edit_scroll(
+                    frame,
+                    screen,
+                    directory,
+                    english,
+                    guard,
+                    image::copy,
+                ) {
+                    Ok(Some((action, _))) if guard.is_current() => {
+                        let notice = if action == Action::Save {
+                            crate::view_model::tr(english, "已保存长截图", "Long screenshot saved")
+                                .into()
+                        } else {
+                            copied(english)
+                        };
+                        return Ok(Outcome::Notice(notice));
+                    }
+                    Ok(_) => {}
+                    Err(_) => mode = Mode::EditFailed,
+                }
+            } else {
+                let path = if button == ScrollButton::Save {
+                    match choose_png_path(layers.bar.window.0, directory) {
+                        Ok(path) => path,
+                        Err(_) => {
+                            mode = Mode::SaveFailed;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if guard.is_current() && (button == ScrollButton::Done || path.is_some()) {
+                    match commit(
+                        stitched.take().expect("stitched frame available"),
+                        path.as_deref(),
+                    ) {
+                        Ok(outcome) => return Ok(outcome),
+                        Err(session) => {
+                            stitched = Some(*session);
+                            mode = if button == ScrollButton::Done {
+                                Mode::CopyFailed
+                            } else {
+                                Mode::SaveFailed
+                            };
+                        }
+                    }
+                }
+            }
+            if !guard.is_current() {
+                return Ok(Outcome::Cancelled);
+            }
+            keys = Hotkeys::register(layers.bar.window.0).ok();
+            if keys.is_none() {
+                mode = Mode::KeysUnavailable;
+            }
             layers.show_masks()?;
-            sampling = Sampling::new(region, layers.bar.window.0)?;
+            if !mode.stopped() {
+                unsafe { DwmFlush() };
+                sampling = Some(Sampling::new(
+                    region,
+                    layers.bar.window.0,
+                    stitched.take().expect("resume capture"),
+                    debug,
+                    guard,
+                ));
+            }
         }
 
-        if mode == Mode::Limit {
-            sampling.stop();
-        }
-        let preview = if last_preview.elapsed() >= Duration::from_millis(120) && stitched.is_some()
-        {
-            last_preview = Instant::now();
-            stitched.as_ref()
+        let preview_due = layers.preview_revision != Some(latest.revision)
+            && last_preview.elapsed() >= Duration::from_millis(110);
+        let preview = if preview_due {
+            sampling.as_ref().and_then(Sampling::preview)
         } else {
             None
         };
-        layers.render(mode, layers.hover(), preview)?;
-        if mode != Mode::Limit
-            && let Some(session) = stitched.take()
-        {
-            if let Mode::Automatic { gap } = mode {
-                mode = drive_wheel(&mut cycle, auto_pointer, &layers, &session, target, gap);
-                if mode == Mode::Paused {
-                    epoch += 1;
-                    cycle = None;
-                }
+        let render_at = Instant::now();
+        let image = preview.as_deref().or(stitched.as_ref());
+        layers.render(mode, layers.hover(), image)?;
+        if preview_due && image.is_some() {
+            last_preview = render_at;
+            if debug {
+                eprintln!(
+                    "preview_us={} height={}",
+                    render_at.elapsed().as_micros(),
+                    latest.height
+                );
             }
-            sampling
-                .request
-                .send(SampleRequest { session, epoch })
-                .map_err(|_| "长截图采集线程已停止")?;
+        }
+        drop(preview);
+        if mode.automatic() && latest.at.elapsed() > Duration::from_secs(1) {
+            mode.toggle();
+            takeover.take();
+            cycle = None;
+        }
+        if let Mode::Automatic { gap } = mode
+            && guard.is_current()
+            && sampling.as_ref().is_some_and(Sampling::caught_up)
+            && latest.at.elapsed() <= WHEEL_INTERVAL
+            && takeover.as_ref().is_some_and(|watch| !watch.requested())
+        {
+            mode = drive_wheel(
+                &mut cycle,
+                auto_pointer,
+                &layers,
+                latest,
+                target,
+                gap,
+                guard,
+            );
+            if !mode.automatic() {
+                takeover.take();
+                cycle = None;
+            }
         }
         unsafe {
-            MsgWaitForMultipleObjectsEx(0, null(), 40, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            MsgWaitForMultipleObjectsEx(0, null(), 20, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
     }
 }

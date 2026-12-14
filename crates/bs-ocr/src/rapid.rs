@@ -10,7 +10,7 @@ use bs_core::{
         RAPID_BASE_FILES, RAPID_DIRECTORY, RAPID_MULTILANG, RapidOcrDownload, rapid_package,
     },
 };
-use bs_platform::CapturedFrame;
+use bs_platform::{CapturedFrame, diagnostics::Stage};
 use bs_providers::ProviderError;
 use tokio::sync::{Mutex, watch};
 
@@ -185,6 +185,7 @@ impl RapidOcrSlot {
     ) -> Result<Vec<OcrLine>, ProviderError> {
         self.run(model, move |session| session.recognize(&image))
             .await
+            .map(|(lines, _)| lines)
     }
 
     pub async fn recognize_frame(
@@ -192,6 +193,16 @@ impl RapidOcrSlot {
         model: &ModelAsset,
         frame: Arc<CapturedFrame>,
     ) -> Result<Vec<OcrLine>, ProviderError> {
+        self.recognize_frame_watched(model, frame)
+            .await
+            .map(|(lines, _)| lines)
+    }
+
+    pub(crate) async fn recognize_frame_watched(
+        &self,
+        model: &ModelAsset,
+        frame: Arc<CapturedFrame>,
+    ) -> Result<(Vec<OcrLine>, watch::Receiver<RapidOcrStatus>), ProviderError> {
         frame.validate_ocr_pixels()?;
         self.run(model, move |session| session.recognize_frame(&frame))
             .await
@@ -203,7 +214,9 @@ impl RapidOcrSlot {
         recognize: impl FnOnce(&mut dyn RapidOcrSession) -> Result<Vec<OcrLine>, ProviderError>
         + Send
         + 'static,
-    ) -> Result<Vec<OcrLine>, ProviderError> {
+    ) -> Result<(Vec<OcrLine>, watch::Receiver<RapidOcrStatus>), ProviderError> {
+        let trace = bs_providers::current_trace();
+        let queued = Instant::now();
         let mut state = self.0.state.clone().lock_owned().await;
         let extension = model.provider_key == RAPID_MULTILANG;
         let files = self.resolve_files(model)?;
@@ -214,6 +227,7 @@ impl RapidOcrSlot {
         let slot = self.0.clone();
         let id = model.id.clone();
         tokio::task::spawn_blocking(move || {
+            trace.duration(Stage::OcrModelQueue, queued.elapsed());
             if state
                 .resident
                 .as_ref()
@@ -221,20 +235,26 @@ impl RapidOcrSlot {
             {
                 state.resident = None;
                 slot.publish(None);
-                let session = slot.backend.load(&files)?;
+                let started = Instant::now();
+                let session = slot.backend.load(&files);
+                trace.duration(Stage::OcrModelLoad, started.elapsed());
                 state.resident = Some(Resident {
                     id: id.clone(),
                     files,
                     extension,
-                    session,
+                    session: session?,
                     last_used: Instant::now(),
                 });
                 slot.publish(Some(id));
             }
             let resident = state.resident.as_mut().expect("model was loaded");
+            let started = Instant::now();
             let result = recognize(resident.session.as_mut());
+            trace.duration(Stage::OcrInfer, started.elapsed());
             resident.last_used = Instant::now();
-            result
+            // Subscribe while the resident is still locked. Unload followed by
+            // reloading the same model during layout must invalidate these lines.
+            result.map(|lines| (lines, slot.status.subscribe()))
         })
         .await
         .map_err(|_| ProviderError::Upstream(502, "RapidOCR 工作线程异常，请重试".into()))?

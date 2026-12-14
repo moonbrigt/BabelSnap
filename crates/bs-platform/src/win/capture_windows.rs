@@ -15,6 +15,7 @@ use windows_sys::Win32::{
 struct Candidates {
     desktop: IntRect,
     regions: Vec<IntRect>,
+    children_left: usize,
 }
 
 impl Candidates {
@@ -37,6 +38,49 @@ impl Candidates {
             ));
         }
     }
+
+    // Only inspect native window geometry. Bound traversal even if a foreign
+    // process rearranges its child list as we enumerate it.
+    fn panels(&mut self, hwnd: HWND, parent: IntRect, depth: usize) {
+        if depth == 0 || self.children_left == 0 {
+            return;
+        }
+        let mut child = unsafe { GetWindow(hwnd, GW_CHILD) };
+        while !child.is_null() && self.children_left > 0 {
+            self.children_left -= 1;
+            let mut bounds = RECT::default();
+            let visible = unsafe {
+                IsWindowVisible(child) != 0
+                    && GetWindowLongW(child, GWL_STYLE) as u32 & WS_DISABLED == 0
+                    && GetWindowLongW(child, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT == 0
+                    && GetWindowRect(child, &mut bounds) != 0
+            };
+            if visible && let Some(region) = panel(parent, bounds) {
+                self.panels(child, region, depth - 1);
+                if region != parent {
+                    self.append(RECT {
+                        left: region.x,
+                        top: region.y,
+                        right: region.right(),
+                        bottom: region.bottom(),
+                    });
+                }
+            }
+            child = unsafe { GetWindow(child, GW_HWNDNEXT) };
+        }
+    }
+}
+
+fn panel(parent: IntRect, rect: RECT) -> Option<IntRect> {
+    let area = IntRect::new(
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+    );
+    let clipped = area.intersect(parent)?;
+    // Avoid selecting icon buttons, scroll thumbs and thin separators.
+    (clipped.width >= 96 && clipped.height >= 64).then_some(clipped)
 }
 
 fn visible_on_desktop(visible: bool, minimized: bool) -> bool {
@@ -97,7 +141,17 @@ fn window_frame(hwnd: HWND) -> Option<RECT> {
 pub fn capture_window_candidates(desktop: IntRect) -> Vec<IntRect> {
     unsafe extern "system" fn window(hwnd: HWND, data: LPARAM) -> i32 {
         if let Some(frame) = window_frame(hwnd) {
-            unsafe { &mut *(data as *mut Candidates) }.append(frame);
+            let candidates = unsafe { &mut *(data as *mut Candidates) };
+            if unsafe { IsZoomed(hwnd) } != 0 {
+                let parent = IntRect::new(
+                    frame.left,
+                    frame.top,
+                    frame.right - frame.left,
+                    frame.bottom - frame.top,
+                );
+                candidates.panels(hwnd, parent, 4);
+            }
+            candidates.append(frame);
         }
         1
     }
@@ -108,6 +162,7 @@ pub fn capture_window_candidates(desktop: IntRect) -> Vec<IntRect> {
     let mut snapshot = Candidates {
         desktop,
         regions: Vec::new(),
+        children_left: 96,
     };
     let data = (&raw mut snapshot) as LPARAM;
     // Both enumerators call back synchronously while snapshot lives on this stack.
@@ -145,6 +200,7 @@ mod tests {
         let mut c = Candidates {
             desktop: IntRect::new(-100, -20, 400, 200),
             regions: vec![],
+            children_left: 0,
         };
         for right in [-90, 50] {
             c.append(RECT {
@@ -155,6 +211,41 @@ mod tests {
             });
         }
         assert_eq!(c.regions, [IntRect::new(0, 0, 150, 100)]);
+    }
+
+    #[test]
+    fn child_panels_are_clipped_before_converting_negative_desktop_coordinates() {
+        let parent = IntRect::new(-1920, -520, 1920, 1080);
+        let rect = RECT {
+            left: -2200,
+            top: -590,
+            right: -400,
+            bottom: 20,
+        };
+        assert_eq!(
+            panel(parent, rect),
+            Some(IntRect::new(-1920, -520, 1520, 540))
+        );
+        assert_eq!(
+            panel(
+                parent,
+                RECT {
+                    bottom: -490,
+                    ..rect
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            panel(
+                parent,
+                RECT {
+                    right: -1900,
+                    ..rect
+                }
+            ),
+            None
+        );
     }
 
     #[test]

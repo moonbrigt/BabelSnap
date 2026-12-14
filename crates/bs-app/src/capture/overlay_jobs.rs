@@ -1,11 +1,12 @@
 use super::{CaptureWork, Result, coordinator::receive, work::RecognizedText};
 use crate::commands::Command;
+use crate::view_model::tr;
 use bs_platform::{
     CapturedFrame,
     diagnostics::{self, ErrorCode, Event},
 };
 use std::{
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
@@ -15,11 +16,15 @@ use windows_sys::Win32::{
 };
 
 pub(super) const READY: u32 = WM_APP + 43;
-pub(super) enum Outcome {
-    Text(RecognizedText),
-    Image(CapturedFrame),
+pub(super) struct ReadyText {
+    pub text: RecognizedText,
+    pub submitted: super::work::Submission,
 }
-pub(super) type Reply = (u64, Result<Outcome>);
+pub(super) enum Outcome {
+    Text(ReadyText),
+    Image(CapturedFrame, diagnostics::Trace),
+}
+pub(super) type Reply = (u64, super::work::Submission, bool, Result<Outcome>);
 
 /// Dropping the ticket wakes the waiting worker, which drops the service reply receiver.
 pub(super) struct Jobs {
@@ -44,7 +49,15 @@ impl Jobs {
         self.ticket.take();
         self.serial += 1;
     }
-    pub fn start(&mut self, hwnd: HWND, frame: CapturedFrame, translate: bool) -> Result<()> {
+    pub fn start(
+        &mut self,
+        hwnd: HWND,
+        frame: Arc<CapturedFrame>,
+        translate: bool,
+        english: bool,
+        submitted: super::work::Submission,
+    ) -> Result<()> {
+        let trace = submitted.trace;
         self.cancel();
         let serial = self.serial;
         let service = self.service.clone();
@@ -68,29 +81,66 @@ impl Jobs {
                         let dimensions = (frame.width, frame.height);
                         let (reply, rx) = oneshot::channel();
                         service
-                            .send(Command::CaptureWork(CaptureWork::Translate(
-                                frame.into(),
+                            .send(Command::CaptureWork(CaptureWork::translate_overlay(
+                                bs_core::ModuleId::Capture,
+                                frame.clone(),
                                 reply,
+                                submitted.clone(),
                             )))
-                            .map_err(|_| "翻译服务已关闭")?;
-                        let r = receive(rx).await?;
+                            .map_err(|_| {
+                                tr(
+                                    english,
+                                    "翻译服务已关闭，请重启应用",
+                                    "Translation service stopped. Restart the app.",
+                                )
+                            })?;
+                        let r = match receive(rx, english).await?.for_display(trace, &frame) {
+                            super::CaptureTranslation::Image(r) => r,
+                            super::CaptureTranslation::Text(text) => {
+                                return Ok(Outcome::Text(ReadyText {
+                                    text,
+                                    submitted: submitted.clone(),
+                                }));
+                            }
+                        };
                         if (r.translated_width, r.translated_height) != dimensions {
-                            return Err("译图尺寸与选区不符".into());
+                            return Err(tr(
+                                english,
+                                "译图尺寸与选区不符",
+                                "The translated image does not match the selection.",
+                            )
+                            .into());
                         }
-                        Ok(Outcome::Image(CapturedFrame {
-                            width: r.translated_width,
-                            height: r.translated_height,
-                            rgba: r.translated_rgba,
-                        }))
+                        Ok(Outcome::Image(
+                            CapturedFrame {
+                                width: r.translated_width,
+                                height: r.translated_height,
+                                rgba: r.translated_rgba,
+                            },
+                            trace,
+                        ))
                     } else {
                         let (reply, rx) = oneshot::channel();
                         service
                             .send(Command::CaptureWork(CaptureWork::Recognize(
-                                frame.into(),
+                                bs_core::ModuleId::Capture,
+                                frame,
                                 reply,
+                                submitted.clone(),
                             )))
-                            .map_err(|_| "识别服务已关闭")?;
-                        receive(rx).await.map(Outcome::Text)
+                            .map_err(|_| {
+                                tr(
+                                    english,
+                                    "识别服务已关闭，请重启应用",
+                                    "OCR service stopped. Restart the app.",
+                                )
+                            })?;
+                        receive(rx, english).await.map(|text| {
+                            Outcome::Text(ReadyText {
+                                text,
+                                submitted: submitted.clone(),
+                            })
+                        })
                     }
                 };
                 let result = match tokio::runtime::Builder::new_current_thread().build() {
@@ -112,7 +162,9 @@ impl Jobs {
                     });
                 }
                 if let Some(result) = result
-                    && tx.send((serial, result)).is_ok()
+                    && tx
+                        .send((serial, submitted.clone(), english, result))
+                        .is_ok()
                 {
                     unsafe {
                         PostMessageW(window as HWND, READY, 0, 0);
@@ -130,6 +182,8 @@ impl Jobs {
     pub fn take(&mut self) -> Option<Result<Outcome>> {
         self.rx
             .try_iter()
-            .find_map(|(serial, result)| (serial == self.serial).then_some(result))
+            .find_map(|(serial, submitted, english, result)| {
+                (serial == self.serial).then(|| submitted.verify(english).and(result))
+            })
     }
 }

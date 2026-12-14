@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use quick_xml::{NsReader, events::Event, name::ResolveResult};
+use quick_xml::name::ResolveResult;
 use tokio_util::sync::CancellationToken;
 use zip::{
     ZipArchive, ZipWriter, read::Config, unstable::read::ZipIterable, write::SimpleFileOptions,
@@ -17,6 +17,9 @@ use crate::{
     DocsError,
     error::{cancellable, check_cancel},
 };
+
+mod parse;
+use parse::parse_part;
 
 const MAX_ENTRIES: usize = 4096;
 const MAX_UNCOMPRESSED: u64 = 128 * 1024 * 1024;
@@ -158,10 +161,101 @@ struct Unit {
     translated: Option<String>,
 }
 
+enum TextNode {
+    Content,
+    Empty(Vec<u8>),
+    PlainRun(String, bool),
+}
+
 struct TextRun {
     bytes: Range<usize>,
-    empty_name: Option<Vec<u8>>,
+    node: TextNode,
     space_at: Option<usize>,
+    source_start: usize,
+    link: Option<usize>,
+}
+
+impl Unit {
+    fn first_visible(&self) -> usize {
+        self.runs
+            .partition_point(|r| r.source_start == 0)
+            .saturating_sub(1)
+    }
+
+    fn needs_neutral_run(&self) -> bool {
+        if self.runs.iter().any(|run| run.link.is_none()) {
+            return false;
+        }
+        let first = self.runs[self.first_visible()].link;
+        self.runs.iter().enumerate().any(|(i, run)| {
+            let end = self
+                .runs
+                .get(i + 1)
+                .map_or(self.text.len(), |next| next.source_start);
+            run.source_start != end && run.link != first
+        })
+    }
+
+    /// Keep the original clickable runs when the visible label (often a URL,
+    /// file name, or product name) occurs exactly once on each side. Do not
+    /// guess a new anchor for a translated, reordered or ambiguous label.
+    fn preserved_link(&self, target: &str) -> Option<(Range<usize>, Range<usize>)> {
+        // A synthetic neutral run can precede the last field if the field
+        // continues into the next paragraph. Do not place a suffix there.
+        if self
+            .runs
+            .last()
+            .is_some_and(|r| matches!(r.node, TextNode::PlainRun(..)))
+        {
+            return None;
+        }
+        let first = self.runs.iter().position(|r| r.link.is_some())?;
+        let end = self.runs.iter().rposition(|r| r.link.is_some())? + 1;
+        let start = self.runs[first].source_start;
+        let stop = self
+            .runs
+            .get(end)
+            .map_or(self.text.len(), |r| r.source_start);
+        let label = &self.text[start..stop];
+        if label.trim().is_empty()
+            || self.text.find(label) != self.text.rfind(label)
+            || !whole_link_label(&self.text, start..stop)
+            || self.runs[first..end]
+                .iter()
+                .any(|run| run.link != self.runs[first].link)
+        {
+            return None;
+        }
+        let left = target.find(label)?;
+        let right = left + label.len();
+        if target.rfind(label) != Some(left)
+            || !whole_link_label(target, left..right)
+            || (first == 0 && left != 0)
+            || (end == self.runs.len() && right != target.len())
+        {
+            return None;
+        }
+        Some((first..end, left..right))
+    }
+}
+
+// A unique substring can still be part of another word, address or path.
+// Keep CJK adjacency and ordinary sentence punctuation, but never infer an
+// anchor inside a larger token (e.g. Go in Google or a subdomain suffix).
+fn whole_link_label(text: &str, label: Range<usize>) -> bool {
+    let boundary = |ch: char| {
+        ch.is_whitespace()
+            || "()[]{}<>\"'“”‘’«»，。：；、？！（）《》「」".contains(ch)
+            || matches!(ch, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}')
+    };
+    let mut after = text[label.end..].chars();
+    text[..label.start].chars().next_back().is_none_or(boundary)
+        && match after.next() {
+            Some('.' | ',' | ':' | ';' | '?' | '!') => after
+                .next()
+                .is_none_or(|ch| !ch.is_alphanumeric() && boundary(ch)),
+            next => next.is_none_or(boundary),
+        }
 }
 
 impl OpenXmlDocument {
@@ -341,139 +435,6 @@ fn open_archive(path: &Path) -> Result<ZipArchive<File>, DocsError> {
     Ok(archive)
 }
 
-fn parse_part(
-    xml: &[u8],
-    part: TextPart,
-    stop: &CancellationToken,
-) -> Result<Vec<Unit>, DocsError> {
-    // Splice text payloads so declarations, attributes and unrelated XML survive.
-    let mut reader = NsReader::from_reader(xml);
-    let mut depth = 0usize;
-    let mut groups: Vec<(usize, Unit)> = Vec::new();
-    let mut units = Vec::new();
-    let mut run: Option<(usize, TextRun)> = None;
-    let mut phonetic_depth = None;
-    loop {
-        check_cancel(stop)?;
-        let start = reader.buffer_position() as usize;
-        let (ns, event) = reader
-            .read_resolved_event()
-            .map_err(|_| DocsError::InvalidOffice)?;
-        let in_namespace = part.namespace(ns);
-        let end = reader.buffer_position() as usize;
-        match event {
-            Event::Start(e) => {
-                if run.is_some() {
-                    return Err(DocsError::InvalidOffice);
-                }
-                depth += 1;
-                if in_namespace && e.local_name().as_ref() == part.unit() {
-                    groups.push((depth, Unit::default()));
-                } else if in_namespace
-                    && e.local_name().as_ref() == b"rPh"
-                    && matches!(part, TextPart::Shared | TextPart::Inline)
-                {
-                    phonetic_depth = Some(depth);
-                } else if in_namespace
-                    && e.local_name().as_ref() == b"t"
-                    && !groups.is_empty()
-                    && phonetic_depth.is_none()
-                {
-                    run = Some((
-                        depth,
-                        TextRun {
-                            bytes: end..end,
-                            empty_name: None,
-                            space_at: space_at(&e, end - 1)?,
-                        },
-                    ));
-                }
-            }
-            Event::Empty(e)
-                if in_namespace && e.local_name().as_ref() == b"t" && phonetic_depth.is_none() =>
-            {
-                if let Some((_, group)) = groups.last_mut() {
-                    group.runs.push(TextRun {
-                        bytes: end - 2..end,
-                        empty_name: Some(e.name().as_ref().to_vec()),
-                        space_at: space_at(&e, end - 2)?,
-                    });
-                }
-            }
-            Event::End(_) => {
-                if phonetic_depth == Some(depth) {
-                    phonetic_depth = None;
-                }
-                if run.as_ref().is_some_and(|(level, _)| *level == depth) {
-                    let (_, mut span) = run.take().expect("the text run is open");
-                    span.bytes.end = start;
-                    groups
-                        .last_mut()
-                        .expect("a text run has a unit")
-                        .1
-                        .runs
-                        .push(span);
-                }
-                if groups.last().is_some_and(|(level, _)| *level == depth) {
-                    let (_, group) = groups.pop().expect("the unit is open");
-                    if !group.text.trim().is_empty() {
-                        units.push(group);
-                    }
-                }
-                depth = depth.checked_sub(1).ok_or(DocsError::InvalidOffice)?;
-            }
-            Event::Text(text) if run.is_some() => {
-                groups
-                    .last_mut()
-                    .unwrap()
-                    .1
-                    .text
-                    .push_str(&text.xml10_content().map_err(|_| DocsError::InvalidOffice)?);
-            }
-            Event::CData(text) if run.is_some() => {
-                groups
-                    .last_mut()
-                    .unwrap()
-                    .1
-                    .text
-                    .push_str(&text.xml10_content().map_err(|_| DocsError::InvalidOffice)?);
-            }
-            Event::GeneralRef(reference) if run.is_some() => {
-                let group = &mut groups.last_mut().unwrap().1.text;
-                if let Some(ch) = reference
-                    .resolve_char_ref()
-                    .map_err(|_| DocsError::InvalidOffice)?
-                {
-                    group.push(ch);
-                } else {
-                    let name = reference.decode().map_err(|_| DocsError::InvalidOffice)?;
-                    group.push_str(
-                        quick_xml::escape::resolve_xml_entity(&name)
-                            .ok_or(DocsError::InvalidOffice)?,
-                    );
-                }
-            }
-            Event::DocType(_) => return Err(DocsError::InvalidOffice),
-            Event::Eof if depth == 0 => break,
-            Event::Eof => return Err(DocsError::InvalidOffice),
-            _ => {}
-        }
-    }
-    units.sort_by_key(|unit| unit.runs[0].bytes.start);
-    Ok(units)
-}
-
-fn space_at(
-    event: &quick_xml::events::BytesStart<'_>,
-    position: usize,
-) -> Result<Option<usize>, DocsError> {
-    Ok(event
-        .try_get_attribute("xml:space")
-        .map_err(|_| DocsError::InvalidOffice)?
-        .is_none()
-        .then_some(position))
-}
-
 fn write_part(
     part: Part,
     writer: &mut impl Write,
@@ -481,27 +442,54 @@ fn write_part(
 ) -> Result<(), DocsError> {
     let mut edits = Vec::new();
     for unit in part.units {
-        let Some(translated) = unit.translated else {
+        let Some(translated) = &unit.translated else {
             continue;
         };
+        // Echoes and non-translated cells must keep runs, tabs and hard breaks.
+        if *translated == unit.text {
+            continue;
+        }
         let text: String = translated.chars().filter(|&ch| {
             matches!(ch, '\u{9}' | '\u{a}' | '\u{d}' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
         }).collect();
-        let escaped = quick_xml::escape::escape(&text);
+        let link = unit.preserved_link(&text);
+        // When the label changed or cannot be located safely, place the
+        // translation in an ordinary run, even if the paragraph starts with a
+        // hyperlink. A standalone linked label has no ordinary text to move.
+        let plain = unit
+            .runs
+            .iter()
+            .position(|run| run.link.is_none())
+            .unwrap_or_else(|| unit.first_visible());
         for (index, run) in unit.runs.into_iter().enumerate() {
-            if index != 0 {
-                if run.empty_name.is_none() {
+            let replacement = match &link {
+                Some((runs, _)) if runs.contains(&index) => continue,
+                Some((runs, label)) if index == runs.end => &text[label.end..],
+                Some((_, label)) if index == 0 => &text[..label.start],
+                None if index == plain => &text,
+                _ => "",
+            };
+            if replacement.is_empty() {
+                if matches!(run.node, TextNode::Content) {
                     edits.push((run.bytes, Vec::new()));
                 }
                 continue;
             }
-            if let Some(at) = run.space_at.filter(|_| text.trim() != text) {
+            if let Some(at) = run.space_at.filter(|_| replacement.trim() != replacement) {
                 edits.push((at..at, b" xml:space=\"preserve\"".to_vec()));
             }
-            let value = if let Some(name) = run.empty_name {
-                [b">", escaped.as_bytes(), b"</", &name, b">"].concat()
-            } else {
-                escaped.as_bytes().to_vec()
+            let escaped = quick_xml::escape::escape(replacement);
+            let value = match run.node {
+                TextNode::Content => escaped.as_bytes().to_vec(),
+                TextNode::Empty(name) => [b">", escaped.as_bytes(), b"</", &name, b">"].concat(),
+                TextNode::PlainRun(p, inside_run) => {
+                    let text = format!(r#"<{p}t xml:space="preserve">{escaped}</{p}t>"#);
+                    if inside_run {
+                        text.into_bytes()
+                    } else {
+                        format!("<{p}r>{text}</{p}r>").into_bytes()
+                    }
+                }
             };
             edits.push((run.bytes, value));
         }

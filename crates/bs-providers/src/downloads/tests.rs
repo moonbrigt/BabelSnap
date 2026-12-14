@@ -371,23 +371,58 @@ async fn imports_are_idempotent_and_repeated_removal_preserves_original_files() 
     let ocr = fixture.service.import_local_ocr(&onnx).unwrap();
     assert_eq!(ocr.provider_key, "rapidocr-multilang");
     for model in [imported, ocr] {
+        assert!(bs_core::ProviderRegistry::supports_asset(&model));
+        let mut incompatible = model.clone();
+        incompatible.source = bs_core::ModelSource::Cloud;
+        assert!(!bs_core::ProviderRegistry::supports_asset(&incompatible));
         assert_eq!(model.install_state, ModelInstallState::Imported);
-        let mut binding = bs_core::ModuleBinding::default_for(ModuleId::Capture).unwrap();
+        let before = fixture.settings.pool().unwrap();
+        let mut expected = before.bindings()[&ModuleId::Capture].clone();
+        let mut binding = expected.clone();
         if model.kind == ModelKind::Ocr {
+            expected.ocr_model_id = None;
             binding.ocr_model_id = Some(model.id.clone());
         } else {
+            expected.translation_model_id = None;
             binding.translation_model_id = Some(model.id.clone());
         }
-        fixture.settings.bind_module(binding, true).unwrap();
+        fixture
+            .settings
+            .bind_module_confirming(binding, Some(model.kind))
+            .unwrap();
+        let bound = fixture.settings.pool().unwrap();
+        let active = match model.kind {
+            ModelKind::Ocr => bound.resolve_module_ocr(ModuleId::Capture),
+            ModelKind::Translation => bound.resolve_module_translation(ModuleId::Capture),
+        };
+        assert_eq!(active.unwrap().asset.id, model.id);
         for _ in 0..2 {
             fixture.service.delete_model(&model.id).await.unwrap();
         }
         let pool = fixture.settings.pool().unwrap();
         assert!(pool.asset(&model.id).is_err());
-        assert_eq!(
-            pool.bindings()[&ModuleId::Capture],
-            bs_core::ModuleBinding::default_for(ModuleId::Capture).unwrap()
+        // Removing a model must clear exactly its route. A previously
+        // inherited OCR choice is now explicit and must survive text removal.
+        assert_eq!(pool.bindings()[&ModuleId::Capture], expected);
+        assert!(pool.resolve_module_translation(ModuleId::Capture).is_none());
+        assert!(
+            pool.unconfirmed_translation_modules()
+                .contains(&ModuleId::Capture)
         );
+        match model.kind {
+            ModelKind::Translation => assert_eq!(
+                pool.resolve_module_ocr(ModuleId::Capture).unwrap().asset.id,
+                before
+                    .resolve_module_ocr(ModuleId::Capture)
+                    .unwrap()
+                    .asset
+                    .id
+            ),
+            ModelKind::Ocr => {
+                assert!(pool.resolve_module_ocr(ModuleId::Capture).is_none());
+                assert!(pool.unconfirmed_ocr_modules().contains(&ModuleId::Capture));
+            }
+        }
     }
     assert_eq!(fs::read(gguf).unwrap(), CONTENT);
     assert_eq!(fs::read(onnx).unwrap(), b"onnx fixture");

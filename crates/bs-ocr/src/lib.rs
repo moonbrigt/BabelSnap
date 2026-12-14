@@ -1,12 +1,15 @@
+#[cfg(any(windows, test))]
+mod contrast;
 mod onnx;
 mod probe;
 mod rapid;
+mod recent;
 mod router;
 
 pub use bs_platform::CapturedFrame;
 pub use probe::probe_png;
 pub use rapid::{RapidOcrBackend, RapidOcrFiles, RapidOcrSession, RapidOcrSlot, RapidOcrStatus};
-pub use router::OcrPoolRouter;
+pub use router::{OcrPoolRouter, TranslationOcrTarget};
 
 fn encode_frame(frame: &CapturedFrame) -> Result<Vec<u8>, bs_core::CoreError> {
     use bs_core::CoreError;

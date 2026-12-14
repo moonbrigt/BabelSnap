@@ -2,8 +2,12 @@
 mod cloud;
 #[path = "cases/free.rs"]
 mod free;
+#[path = "cases/hymt.rs"]
+mod hymt;
 #[path = "cases/ocr.rs"]
 mod ocr;
+#[path = "cases/quality.rs"]
+mod quality;
 #[path = "cases/security.rs"]
 mod security;
 mod support;

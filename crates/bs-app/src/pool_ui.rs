@@ -1,6 +1,8 @@
 use std::rc::Rc;
 
-use bs_core::{ModelKind, ModelSource, ModuleBinding, ModuleId, ProviderRegistry};
+use bs_core::{
+    CaptureTranslationMode, ModelKind, ModelSource, ModuleBinding, ModuleId, ProviderRegistry,
+};
 use slint::SharedString;
 use zeroize::Zeroizing;
 
@@ -24,6 +26,17 @@ impl Bridge {
             b.open_pool(ui, kind, module);
         });
         ui.on_open_pool(move |kind, contextual| open((kind, contextual)));
+        ui.on_capture_vision(self.listen(|b, ui, vision| {
+            let mode = if vision {
+                CaptureTranslationMode::Vision
+            } else {
+                CaptureTranslationMode::Ocr
+            };
+            b.send(
+                ui,
+                Command::Bind(ModuleId::Capture, BindingChange::CaptureMode(mode)),
+            );
+        }));
         ui.on_open_silent_ocr_pool(self.listen0(|bridge, ui| {
             bridge.open_pool(ui, PoolKind::Ocr, Some(ModuleId::SilentOcr));
         }));
@@ -44,7 +57,7 @@ impl Bridge {
             self.listen0(|b, ui| b.set_mode(ui, EditorMode::List, EditorState::default())),
         );
         ui.on_pool_tab(self.listen(|b, ui, kind| {
-            if ui.get_pool_kind() != kind {
+            if !ui.get_pool_saving() && ui.get_pool_kind() != kind {
                 ui.set_pool_kind(kind);
                 b.set_mode(ui, EditorMode::List, EditorState::default());
             }
@@ -104,7 +117,7 @@ impl Bridge {
         });
         ui.on_find_local(move |base, key| find((base, key)));
         let register = self.listen(
-            |b, ui, (base, model, key): (SharedString, SharedString, SharedString)| {
+            |b, ui, (base, model, key, image): (SharedString, SharedString, SharedString, bool)| {
                 ui.set_pool_saving(true);
                 b.send(
                     ui,
@@ -113,21 +126,40 @@ impl Bridge {
                         model.to_string(),
                         Zeroizing::new(key.to_string()),
                         vm::kind(ui.get_pool_kind()),
+                        image,
                     ),
                 );
             },
         );
-        ui.on_register_local(move |base, model, key| register((base, model, key)));
+        ui.on_register_local(move |base, model, key, image| register((base, model, key, image)));
         ui.on_test_model(self.listen(|b, ui, id: SharedString| {
             let mut state = b.state.lock().expect("UI state poisoned");
             state.test_ticket = state.test_ticket.wrapping_add(1);
+            let image = ui.get_editor_mode() == EditorMode::List
+                && ui.get_pool_kind() == PoolKind::Translation
+                && vision_pool(&state);
+            state.testing_image = image;
             ui.set_testing_model(id.clone());
             pool_feedback(
                 ui,
-                tr(english(ui), "正在测试连接…", "Testing connection…").into(),
+                if image {
+                    tr(
+                        english(ui),
+                        "正在用内置样图验证…",
+                        "Checking a sample image…",
+                    )
+                } else {
+                    tr(english(ui), "正在测试连接…", "Testing connection…")
+                }
+                .into(),
                 false,
             );
-            b.send(ui, Command::Test(state.test_ticket, id.to_string()));
+            let command = if image {
+                Command::TestImage
+            } else {
+                Command::Test
+            };
+            b.send(ui, command(state.test_ticket, id.to_string()));
         }));
         ui.on_cancel_test(self.listen0(|b, ui| {
             b.cancel_test(ui);
@@ -138,33 +170,45 @@ impl Bridge {
             );
         }));
         ui.on_choose_model(self.listen(|b, ui, id: SharedString| {
+            if ui.get_pool_saving() {
+                return;
+            }
             let state = b.state.lock().expect("UI state poisoned");
+            if state.choosing_model {
+                return;
+            }
             let module = state.pool_module;
-            let io_follows = state.snapshot.as_ref().is_some_and(|snapshot| {
-                snapshot
-                    .pool
-                    .resolve_module_translation(ModuleId::IoTranslate)
-                    .is_some_and(|binding| binding.follows_default)
-            });
-            drop(state);
+            let vision = vision_pool(&state);
             let kind = vm::kind(ui.get_pool_kind());
-            if let Some(module) = module {
-                if module == ModuleId::IoTranslate && kind == ModelKind::Translation {
-                    b.invalidate_translation(ui);
+            drop(state);
+            if let Some(module) = module
+                && !id.is_empty()
+            {
+                let change = if kind == ModelKind::Translation && vision {
+                    BindingChange::VisionModel(id.to_string())
+                } else {
+                    BindingChange::Model(kind, Some(id.to_string()))
+                };
+                // The picker is still authoritative until durable storage confirms
+                // this choice. A failed save must not reveal the old send action.
+                b.cancel_test(ui);
+                b.invalidate_lookup(ui);
+                ui.set_pool_saving(true);
+                b.state.lock().expect("UI state poisoned").choosing_model = true;
+                if b.sender.send(Command::Bind(module, change)).is_err() {
+                    b.state.lock().expect("UI state poisoned").choosing_model = false;
+                    ui.set_pool_saving(false);
+                    pool_feedback(
+                        ui,
+                        tr(
+                            english(ui),
+                            "模型服务已关闭，请重启应用",
+                            "The service stopped. Restart the app.",
+                        )
+                        .into(),
+                        true,
+                    );
                 }
-                b.send(
-                    ui,
-                    Command::Bind(
-                        module,
-                        BindingChange::Model(kind, (!id.is_empty()).then(|| id.to_string())),
-                    ),
-                );
-                b.close_pool(ui);
-            } else if !id.is_empty() {
-                if kind == ModelKind::Translation && io_follows {
-                    b.invalidate_translation(ui);
-                }
-                b.send(ui, Command::GlobalDefault(kind, id.to_string()));
             }
         }));
         ui.on_remove_model(
@@ -196,7 +240,7 @@ impl Bridge {
     }
 
     fn open_pool(&self, ui: &MainWindow, kind: PoolKind, module: Option<ModuleId>) {
-        if !ui.get_ready() {
+        if !ui.get_ready() || ui.get_pool_saving() {
             return;
         }
         self.state.lock().expect("UI state poisoned").pool_module =
@@ -207,16 +251,18 @@ impl Bridge {
     }
 
     pub(crate) fn close_pool(&self, ui: &MainWindow) {
+        if ui.get_pool_saving() {
+            return;
+        }
         self.cancel_test(ui);
         self.invalidate_lookup(ui);
-        ui.set_pool_open(false);
-        ui.set_editor_mode(EditorMode::List);
-        ui.set_editor_state(EditorState::default());
-        ui.set_pool_groups(Default::default());
-        self.state.lock().expect("UI state poisoned").pool_module = None;
+        close_picker(ui, &mut self.state.lock().expect("UI state poisoned"));
     }
 
     fn set_mode(&self, ui: &MainWindow, mode: EditorMode, editor: EditorState) {
+        if ui.get_pool_saving() {
+            return;
+        }
         self.cancel_test(ui);
         self.invalidate_lookup(ui);
         ui.set_editor_state(editor);
@@ -278,6 +324,25 @@ impl Bridge {
     }
 }
 
+pub(crate) fn close_picker(ui: &MainWindow, state: &mut UiState) {
+    ui.set_pool_open(false);
+    ui.set_editor_mode(EditorMode::List);
+    ui.set_editor_state(EditorState::default());
+    ui.set_pool_groups(Default::default());
+    ui.set_pool_saving(false);
+    state.pool_module = None;
+}
+
+fn vision_pool(state: &UiState) -> bool {
+    state.pool_module == Some(ModuleId::Capture)
+        && state.snapshot.as_ref().is_some_and(|s| {
+            s.pool.bindings()[&ModuleId::Capture].capture_mode == CaptureTranslationMode::Vision
+                && !s
+                    .unconfirmed_translation_modules
+                    .contains(&ModuleId::Capture)
+        })
+}
+
 pub(crate) fn paint_pool(ui: &MainWindow, state: &UiState) {
     let Some(snapshot) = &state.snapshot else {
         return;
@@ -285,25 +350,25 @@ pub(crate) fn paint_pool(ui: &MainWindow, state: &UiState) {
     let english = english(ui);
     let kind = vm::kind(ui.get_pool_kind());
     let module = state.pool_module;
-    ui.set_pool_module(module.map_or("", |id| vm::module_title(id, english)).into());
-    ui.set_pool_can_bind(module.is_some());
-    ui.set_pool_show_translation(module != Some(ModuleId::SilentOcr));
-    ui.set_pool_show_ocr(module != Some(ModuleId::SelectionTranslate));
-    ui.set_global_translation_name(vm::default_name(snapshot, ModelKind::Translation, english));
-    ui.set_global_ocr_name(vm::default_name(snapshot, ModelKind::Ocr, english));
-    ui.set_pool_follows_default(module.is_some_and(|module| {
-        let binding = &snapshot.pool.bindings()[&module];
-        match kind {
-            ModelKind::Translation => {
-                binding.translation_model_id.is_none()
-                    && !snapshot.unconfirmed_translation_modules.contains(&module)
-            }
-            ModelKind::Ocr => {
-                binding.ocr_model_id.is_none()
-                    && !snapshot.pool.unconfirmed_ocr_modules().contains(&module)
-            }
+    let vision = vision_pool(state) && kind == ModelKind::Translation;
+    ui.set_pool_module(
+        if vision {
+            tr(
+                english,
+                "视觉翻译 · 仅本机图片输入，验证只使用内置样图",
+                "Vision · Local image input. Test uses a sample image only.",
+            )
+        } else {
+            module.map_or("", |id| vm::module_title(id, english))
         }
-    }));
+        .into(),
+    );
+    ui.set_pool_can_bind(module.is_some());
+    ui.set_pool_vision(vision);
+    ui.set_pool_show_translation(
+        module != Some(ModuleId::SilentOcr) && (!vision_pool(state) || vision),
+    );
+    ui.set_pool_show_ocr(module != Some(ModuleId::SelectionTranslate) && !vision);
 
     let mode = ui.get_editor_mode();
     if mode == EditorMode::List {
@@ -345,6 +410,7 @@ fn draft(ui: &MainWindow, values: EditValues) -> ModelDraft {
         name: values.name.to_string(),
         endpoint: values.endpoint.to_string(),
         model_or_region: values.remote.to_string(),
+        image_input: values.image_known.then_some(values.image_input),
         first: Zeroizing::new(values.first.to_string()),
         second: Zeroizing::new(values.second.to_string()),
     }

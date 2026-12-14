@@ -3,6 +3,7 @@
 
 # Local runtime, models & scratch
 /.tmp/
+/quality/__pycache__/
 /models/
 /.codegraph/
 /.agents/

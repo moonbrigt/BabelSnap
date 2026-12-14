@@ -5,10 +5,12 @@ use super::{
     native::{hwnd, monitor_scale, wide, work_area},
     win_overlay,
 };
+#[cfg(windows)]
+use crate::{I18n, view_model::tr};
 use crate::{PinWindow, commands::Command};
-use bs_core::IntPoint;
 #[cfg(windows)]
 use bs_core::IntRect;
+use bs_core::{IntPoint, ModuleId};
 use bs_platform::CapturedFrame;
 use slint::{ComponentHandle, PhysicalSize, winit_030::WinitWindowAccessor};
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
@@ -33,13 +35,13 @@ impl PinTranslation {
         }
     }
 
-    fn label(&self) -> &'static str {
+    fn label(&self, english: bool) -> &'static str {
         if self.showing_translated {
-            "查看原文"
+            tr(english, "查看原图", "Show original")
         } else if self.translated.is_some() {
-            "查看译图"
+            tr(english, "查看译图", "Show translation")
         } else {
-            "原位翻译"
+            tr(english, "翻译图片", "Translate image")
         }
     }
 
@@ -78,6 +80,7 @@ impl PinTranslation {
 
 #[cfg(windows)]
 fn menu(ui: &PinWindow, translate_label: &str) {
+    let en = ui.global::<I18n>().get_english();
     let Some(hwnd) = hwnd(ui.window()) else {
         return;
     };
@@ -90,13 +93,13 @@ fn menu(ui: &PinWindow, translate_label: &str) {
             return;
         }
         for (id, text) in [
-            (2, "复制 (Ctrl+C)"),
-            (1, "编辑标注"),
-            (5, "提取文字"),
+            (2, tr(en, "复制 (Ctrl+C)", "Copy (Ctrl+C)")),
+            (1, tr(en, "编辑标注", "Edit annotations")),
+            (5, tr(en, "提取文字", "Extract text")),
             (6, translate_label),
-            (7, "重置 100%"),
-            (3, "另存为…"),
-            (4, "关闭 (Esc)"),
+            (7, tr(en, "重置 100%", "Reset to 100%")),
+            (3, tr(en, "另存为 (Ctrl+S)", "Save as (Ctrl+S)")),
+            (4, tr(en, "关闭 (Esc)", "Close (Esc)")),
         ] {
             AppendMenuW(
                 menu,
@@ -138,12 +141,15 @@ fn bind_edit(
     frame: Rc<RefCell<Arc<CapturedFrame>>>,
     translation: Rc<RefCell<PinTranslation>>,
     directory: PathBuf,
+    sender: UnboundedSender<Command>,
 ) {
     let weak = ui.as_weak();
     let menu_translation = translation.clone();
     ui.on_context_menu(move || {
         if let Some(ui) = weak.upgrade() {
-            let label = menu_translation.borrow().label();
+            let label = menu_translation
+                .borrow()
+                .label(ui.global::<I18n>().get_english());
             menu(&ui, label);
         }
     });
@@ -163,16 +169,26 @@ fn bind_edit(
         let snapshot = frame.borrow().clone();
         let source = image::Source::Pinned(snapshot.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let english = ui.global::<I18n>().get_english();
         let directory = directory.clone();
+        let sender = sender.clone();
         let run = std::thread::Builder::new()
             .name("pin-editor".into())
             .spawn(move || {
-                let edited = win_overlay::edit_pinned(source, viewport, &directory)
+                let _typing = super::win_input::AnnotationFocus::bind(sender);
+                let edited = win_overlay::edit_pinned(source, viewport, &directory, english)
                     .and_then(|result| result.map(|(_, image)| image.materialize()).transpose());
                 let _ = tx.send(edited);
             });
         if run.is_err() {
-            ui.set_message("无法启动钉图编辑器".into());
+            ui.set_message(
+                tr(
+                    english,
+                    "无法启动钉图编辑器",
+                    "Unable to open the pin editor.",
+                )
+                .into(),
+            );
             return;
         }
         ui.set_busy(true);
@@ -180,7 +196,9 @@ fn bind_edit(
         let translation = translation.clone();
         let weak = ui.as_weak();
         let _ = slint::spawn_local(async move {
-            let result = rx.await.unwrap_or_else(|_| Err("钉图编辑器已关闭".into()));
+            let result = rx.await.unwrap_or_else(|_| {
+                Err(tr(english, "钉图编辑器已关闭", "Pin editor closed.").into())
+            });
             if let Some(ui) = weak.upgrade() {
                 ui.set_busy(false);
                 match result {
@@ -204,17 +222,26 @@ fn bind_edit(
     });
 }
 
-pub fn open(
-    frame: CapturedFrame,
+/// Keep both the full-resolution frames and their owning model/permission scope on an IO pin.
+pub(crate) fn open_frames(
+    original: CapturedFrame,
+    translated: Option<(CapturedFrame, bool)>,
     origin: IntPoint,
     directory: PathBuf,
     sender: UnboundedSender<Command>,
 ) -> Result<PinWindow> {
-    open_frames(frame, None, origin, directory, sender)
+    open_for(
+        ModuleId::IoTranslate,
+        original,
+        translated,
+        origin,
+        directory,
+        sender,
+    )
 }
 
-/// A completed translation carries both full-resolution frames into the pin.
-pub(crate) fn open_frames(
+pub(super) fn open_for(
+    module: ModuleId,
     original: CapturedFrame,
     translated: Option<(CapturedFrame, bool)>,
     origin: IntPoint,
@@ -244,12 +271,18 @@ pub(crate) fn open_frames(
             translated,
             showing_translated: show_translated,
         }));
-        bind_edit(&ui, frame.clone(), translation.clone(), directory.clone());
-        bind_work(&ui, frame.clone(), translation, sender);
+        bind_edit(
+            &ui,
+            frame.clone(),
+            translation.clone(),
+            directory.clone(),
+            sender.clone(),
+        );
+        bind_work(&ui, module, frame.clone(), translation, sender);
     }
     #[cfg(not(windows))]
     {
-        let _ = (origin, sender);
+        let _ = (module, origin, sender);
         ui.set_action_bar(true);
         super::slint_overlay::bind_pin_editor(&ui, frame.clone());
         if let Some(translated) = translated {
@@ -349,12 +382,15 @@ pub(crate) fn open_frames(
             ui.set_message(result.unwrap_or_else(|e| e).into());
         }
     });
-    let weak = ui.as_weak();
-    ui.on_close_pin(move || {
-        if let Some(ui) = weak.upgrade() {
-            let _ = ui.hide();
-        }
-    });
+    #[cfg(not(windows))]
+    {
+        let weak = ui.as_weak();
+        ui.on_close_pin(move || {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.hide();
+            }
+        });
+    }
     #[cfg(windows)]
     {
         zoom.set(show_at_capture(&ui, width, height, origin)?);
@@ -474,13 +510,35 @@ fn bind_caption(ui: &PinWindow) {
 #[cfg(windows)]
 fn bind_work(
     ui: &PinWindow,
+    module: ModuleId,
     frame: Rc<RefCell<Arc<CapturedFrame>>>,
     translation: Rc<RefCell<PinTranslation>>,
     sender: UnboundedSender<Command>,
 ) {
     use super::{CaptureWork, coordinator::receive};
     use tokio::sync::oneshot;
+    let pending = super::work::WindowTask::default();
+    let weak = ui.as_weak();
+    ui.window().on_close_requested(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.invoke_close_pin();
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
+    let weak = ui.as_weak();
+    let close = pending.clone();
+    ui.on_close_pin(move || {
+        close.cancel();
+        if let Some(ui) = weak.upgrade() {
+            ui.set_busy(false);
+            if let Some(hwnd) = hwnd(ui.window()) {
+                super::native::prepare_pin_close(hwnd);
+            }
+            let _ = ui.hide();
+        }
+    });
     for translate in [false, true] {
+        let pending = pending.clone();
         let weak = ui.as_weak();
         let sender = sender.clone();
         let frame = frame.clone();
@@ -502,34 +560,70 @@ fn bind_work(
             let weak = ui.as_weak();
             let translation = translation.clone();
             let frame = frame.clone();
+            let english = ui.global::<I18n>().get_english();
             ui.set_busy(true);
             ui.set_message(
                 if translate {
-                    "正在翻译…"
+                    tr(english, "正在翻译…", "Translating…")
                 } else {
-                    "正在识别文字…"
+                    tr(english, "正在识别文字…", "Recognizing text…")
                 }
                 .into(),
             );
-            let _ = slint::spawn_local(async move {
+            let submitted = super::work::Submission::default();
+            let trace = submitted.trace;
+            let job = pending.start(async move {
                 let result: Result<()> = async {
                     if translate {
                         let (tx, rx) = oneshot::channel();
                         sender
-                            .send(Command::CaptureWork(CaptureWork::Translate(
+                            .send(Command::CaptureWork(CaptureWork::translate_overlay(
+                                module,
                                 snapshot.clone(),
                                 tx,
+                                submitted.clone(),
                             )))
-                            .map_err(|_| "翻译服务已关闭")?;
-                        let r = receive(rx).await?;
+                            .map_err(|_| {
+                                tr(english, "翻译服务已关闭", "Translation service stopped.")
+                            })?;
+                        let r = receive(rx, english).await?;
+                        submitted.verify(english)?;
                         if let Some(ui) = weak.upgrade()
                             && ui.window().is_visible()
                             && Arc::ptr_eq(&snapshot, &frame.borrow())
                         {
+                            let r = match r.for_display(trace, &snapshot) {
+                                super::CaptureTranslation::Image(r) => r,
+                                super::CaptureTranslation::Text(mut text) => {
+                                    // Preserve the source and any safely rendered blocks on
+                                    // this pin while the editor shows the complete text.
+                                    if let Some(partial) = text.partial.take() {
+                                        let shown = translation.borrow_mut().complete(*partial);
+                                        ui.set_photo(image::display(&shown));
+                                        frame.replace(shown);
+                                        ui.set_is_translated(true);
+                                        ui.set_can_switch_frame(true);
+                                    }
+                                    super::ocr_window::open_for(
+                                        (*snapshot).clone(),
+                                        text,
+                                        module,
+                                        sender,
+                                    )?
+                                    .global::<crate::I18n>()
+                                    .set_english(english);
+                                    return Ok(());
+                                }
+                            };
                             if (r.translated_width, r.translated_height)
                                 != (snapshot.width, snapshot.height)
                             {
-                                return Err("译图尺寸与钉图不符".into());
+                                return Err(tr(
+                                    english,
+                                    "译图尺寸与钉图不符",
+                                    "The translated image does not match the pin size.",
+                                )
+                                .into());
                             }
                             let shown = translation.borrow_mut().complete(CapturedFrame {
                                 width: r.translated_width,
@@ -540,18 +634,28 @@ fn bind_work(
                             frame.replace(shown);
                             ui.set_is_translated(true);
                             ui.set_can_switch_frame(true);
+                            trace.step(bs_platform::diagnostics::Stage::ImageDelivered);
                         }
                     } else {
                         let (tx, rx) = oneshot::channel();
                         sender
                             .send(Command::CaptureWork(CaptureWork::Recognize(
+                                module,
                                 snapshot.clone(),
                                 tx,
+                                submitted.clone(),
                             )))
-                            .map_err(|_| "识别服务已关闭")?;
-                        let text = receive(rx).await?;
-                        if weak.upgrade().is_some_and(|ui| ui.window().is_visible()) {
-                            super::ocr_window::open((*snapshot).clone(), text, sender)?;
+                            .map_err(|_| tr(english, "识别服务已关闭", "OCR service stopped."))?;
+                        let text = receive(rx, english).await?;
+                        submitted.verify(english)?;
+                        if let Some(ui) = weak.upgrade()
+                            && ui.window().is_visible()
+                            && Arc::ptr_eq(&snapshot, &frame.borrow())
+                        {
+                            let english = ui.global::<crate::I18n>().get_english();
+                            super::ocr_window::open_for((*snapshot).clone(), text, module, sender)?
+                                .global::<crate::I18n>()
+                                .set_english(english);
                         }
                     }
                     Ok(())
@@ -562,6 +666,17 @@ fn bind_work(
                     ui.set_message(result.err().unwrap_or_default().into());
                 }
             });
+            if job.is_err() {
+                ui.set_busy(false);
+                ui.set_message(
+                    tr(
+                        english,
+                        "无法启动任务，请重试",
+                        "Could not start. Try again.",
+                    )
+                    .into(),
+                );
+            }
         };
         if translate {
             ui.on_translate_image(action);
@@ -591,17 +706,20 @@ mod tests {
                 pin.complete(sample(78))
             })
         };
-        assert_eq!(pin.label(), "原位翻译");
+        assert_eq!(pin.label(false), "翻译图片");
+        assert_eq!(pin.label(true), "Translate image");
         let translated = translate(&mut pin);
-        assert_eq!(pin.label(), "查看原文");
+        assert_eq!(pin.label(false), "查看原图");
+        assert_eq!(pin.label(true), "Show original");
         assert!(Arc::ptr_eq(&translate(&mut pin), &original));
-        assert_eq!(pin.label(), "查看译图");
+        assert_eq!(pin.label(false), "查看译图");
+        assert_eq!(pin.label(true), "Show translation");
         assert!(Arc::ptr_eq(&translate(&mut pin), &translated));
         assert!(pin.apply_edit(&translated, sample(78)).is_none());
         assert!(Arc::ptr_eq(&translate(&mut pin), &original));
         assert!(Arc::ptr_eq(&translate(&mut pin), &translated));
         assert!(pin.apply_edit(&translated, sample(120)).is_some());
-        assert_eq!(pin.label(), "原位翻译");
+        assert_eq!(pin.label(false), "翻译图片");
         assert!(!Arc::ptr_eq(&translate(&mut pin), &translated));
         assert_eq!(requests, 2);
     }

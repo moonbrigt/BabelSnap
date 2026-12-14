@@ -174,12 +174,17 @@ pub(crate) fn quit(quitting: &AtomicBool) {
 }
 
 pub(crate) fn wake(window: &Weak<MainWindow>, quitting: &Arc<AtomicBool>) {
+    use bs_platform::diagnostics::{Stage, Trace};
+    let trace = Trace::start();
     let quitting = quitting.clone();
     let _ = window.upgrade_in_event_loop(move |window| {
+        trace.step(Stage::WindowShow);
         if !quitting.load(Ordering::Acquire)
             && let Err(error) = show(&window, true, &quitting)
         {
             eprintln!("{APP_NAME}: {error}");
+        } else if window.get_ready() && window.window().is_visible() {
+            trace.step(Stage::WindowReady);
         }
     });
 }

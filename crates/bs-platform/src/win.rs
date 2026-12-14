@@ -13,17 +13,20 @@ use crate::{BlobProtector, PlatformError};
 
 mod capture;
 mod capture_windows;
+mod child_job;
 pub use capture_windows::capture_window_candidates;
+pub use child_job::ChildJob;
 mod dwm;
 pub(crate) mod hotkey;
 mod scroll;
 pub(crate) mod selection_apps;
 mod selection_clipboard;
+pub use selection_clipboard::{sequence as clipboard_sequence, write_clipboard_if_unchanged};
 pub(crate) mod selection_hooks;
 pub(crate) mod selection_text;
 pub use capture::enable_per_monitor_dpi_awareness;
 pub use dwm::{CaptureHideGuard, exclude_window_from_capture, hide_window_for_capture};
-pub use scroll::{ScrollTarget, ScrollWheelError, cursor_position};
+pub use scroll::{ScrollTarget, ScrollWheelError, WheelTakeover, cursor_position};
 mod ocr;
 pub use ocr::WindowsNativeOcr;
 

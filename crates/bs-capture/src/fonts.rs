@@ -71,6 +71,38 @@ pub struct Fonts {
     pub(crate) emoji_rasterizations: usize,
 }
 impl Fonts {
+    /// Only fixed coordinate, size and color-label glyphs survive closing a
+    /// capture. Never cache arbitrary annotation or provider text globally.
+    pub(crate) fn chrome(&mut self, ch: char, size: f32) -> &Glyph {
+        use std::sync::{LazyLock, Mutex};
+        type Cache = HashMap<(char, u32), Glyph>;
+        static GLYPHS: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+        let key = (ch, size.to_bits());
+        if self.text.contains_key(&key)
+            || !(8.0..=48.0).contains(&size)
+            || !"0123456789ABCDEFGRB#(),-×按复制色值tcopylr".contains(ch)
+        {
+            return self.text(ch, size);
+        }
+        if let Ok(shared) = GLYPHS.lock()
+            && let Some(glyph) = shared.get(&key)
+        {
+            return self.text.entry(key).or_insert_with(|| glyph.clone());
+        }
+        let glyph = self.text(ch, size);
+        if let Ok(mut shared) = GLYPHS.lock() {
+            if shared.len() >= 256 {
+                shared.clear();
+            }
+            shared.insert(key, glyph.clone());
+        }
+        glyph
+    }
+
+    pub(crate) fn prepare() {
+        system();
+    }
+
     pub(crate) fn text(&mut self, ch: char, size: f32) -> &Glyph {
         self.text.entry((ch, size.to_bits())).or_insert_with(|| {
             if ch.is_whitespace() {

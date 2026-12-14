@@ -20,6 +20,7 @@ const CAPTURE: &str = "capture.json";
 const SELECTION: &str = "selection.json";
 const LABS: &str = "labs.json";
 const MODEL_POOL: &str = "model-pool.json";
+const POOL_MARKER: &str = ".model-pool-initialized";
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     let parent = path
@@ -51,6 +52,13 @@ pub fn backup_corrupt_file(path: &Path) -> Result<Option<PathBuf>, StorageError>
         if backup.try_exists()? {
             timestamp += 1;
             continue;
+        }
+        if path.file_name().is_some_and(|name| name == MODEL_POOL) && path.try_exists()? {
+            // Only this particular archive may resume a repair after a crash.
+            atomic_write(
+                &path.with_file_name(POOL_MARKER),
+                timestamp.to_string().as_bytes(),
+            )?;
         }
         return match fs::rename(path, &backup) {
             Ok(()) => Ok(Some(backup)),
@@ -133,8 +141,12 @@ fn load_settings<T: DeserializeOwned>(
 struct PoolFile {
     assets: Vec<ModelAsset>,
     bindings: BTreeMap<ModuleId, StoredBinding>,
-    #[serde(flatten)]
-    defaults: ModelDefaults,
+    #[serde(default)]
+    independent_bindings: bool,
+    #[serde(default, deserialize_with = "present_model_id")]
+    default_translation_binding: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present_model_id")]
+    default_ocr_binding: Option<Option<String>>,
     #[serde(default)]
     unconfirmed_translation_modules: BTreeSet<ModuleId>,
     #[serde(default)]
@@ -148,6 +160,12 @@ struct StoredBinding {
     translation_model_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "present_model_id")]
     ocr_model_id: Option<Option<String>>,
+    #[serde(default)]
+    capture_mode: Option<bs_core::CaptureTranslationMode>,
+    #[serde(default)]
+    vision_model_id: Option<String>,
+    #[serde(default)]
+    allow_native_fallback: bool,
     source_language: String,
     target_language: String,
 }
@@ -160,6 +178,7 @@ fn present_model_id<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Serialize)]
 struct PoolFileRef<'a> {
+    independent_bindings: bool,
     assets: &'a [ModelAsset],
     bindings: &'a BTreeMap<ModuleId, ModuleBinding>,
     #[serde(flatten)]
@@ -323,6 +342,24 @@ impl JsonSettingsStore {
         Ok(self.state()?.pool.unconfirmed_translation_modules().clone())
     }
 
+    /// Text recovery and local image selection are independent. A missing
+    /// visual binding fails at the visual router and never reaches text OCR.
+    pub fn pool_for_image_translation(
+        &self,
+        module_id: ModuleId,
+    ) -> Result<ModelPoolState, StorageError> {
+        let pool = self.pool()?;
+        if !ModuleBinding::MODULES.contains(&module_id) {
+            return Err(CoreError::InvalidBinding.into());
+        }
+        if pool.unconfirmed_translation_modules().contains(&module_id)
+            && pool.bindings()[&module_id].capture_mode != bs_core::CaptureTranslationMode::Vision
+        {
+            return Err(StorageError::TranslationModelUnconfirmed(module_id));
+        }
+        Ok(pool)
+    }
+
     pub fn pool_for_translation(
         &self,
         module_id: ModuleId,
@@ -356,7 +393,8 @@ impl JsonSettingsStore {
         let ocr_guard = pool.unconfirmed_ocr_modules() | state.pool.unconfirmed_ocr_modules();
         let pool = pool
             .with_unconfirmed(translation_guard)?
-            .with_unconfirmed_ocr(ocr_guard)?;
+            .with_unconfirmed_ocr(ocr_guard)?
+            .into_module_bindings();
         validate_pool_endpoints(&pool)?;
         save_pool(&path, &pool)?;
         state.pool = pool;
@@ -382,8 +420,46 @@ impl JsonSettingsStore {
         let mut state = self.state()?;
         let _file_lock = lock_settings(&self.directory)?;
         let path = self.directory.join(MODEL_POOL);
-        state.pool = load_pool(&path, state.general.silent_ocr_engine_id.as_deref())?;
+        let current = load_pool(&path, state.general.silent_ocr_engine_id.as_deref())?;
         let module = binding.module_id;
+        let stale = state.pool.bindings().get(&module) != current.bindings().get(&module)
+            || state
+                .pool
+                .unconfirmed_translation_modules()
+                .contains(&module)
+                != current.unconfirmed_translation_modules().contains(&module)
+            || state.pool.unconfirmed_ocr_modules().contains(&module)
+                != current.unconfirmed_ocr_modules().contains(&module)
+            || [
+                &binding.translation_model_id,
+                &binding.ocr_model_id,
+                &binding.vision_model_id,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|id| current.asset(id).ok() != state.pool.asset(id).ok());
+        state.pool = current;
+        if stale || confirm.is_some_and(|kind| binding.model_id(kind).is_none()) {
+            return Err(CoreError::InvalidBinding.into());
+        }
+        let previous = state
+            .pool
+            .bindings()
+            .get(&module)
+            .ok_or(CoreError::InvalidBinding)?;
+        let mut binding = binding;
+        if binding.translation_model_id.is_none() {
+            binding
+                .translation_model_id
+                .clone_from(&previous.translation_model_id);
+        }
+        if binding.ocr_model_id.is_none() {
+            binding.ocr_model_id.clone_from(&previous.ocr_model_id);
+            binding.allow_native_fallback = previous.allow_native_fallback;
+        }
+        if confirm == Some(ModelKind::Ocr) {
+            binding.allow_native_fallback = false;
+        }
         let pool = state.pool.bind_module(binding)?;
         let pool = match confirm {
             Some(ModelKind::Translation) => {
@@ -496,7 +572,12 @@ fn salvage_retention(bytes: &[u8]) -> HistoryRetention {
 }
 
 fn load_pool(path: &Path, legacy_silent_ocr: Option<&str>) -> Result<ModelPoolState, StorageError> {
+    Ok(read_pool(path, legacy_silent_ocr)?.into_module_bindings())
+}
+
+fn read_pool(path: &Path, legacy_silent_ocr: Option<&str>) -> Result<ModelPoolState, StorageError> {
     if let Some(bytes) = read_optional(path)? {
+        mark_pool_present(path)?;
         if let Some((pool, repaired)) = decode_pool(&bytes, legacy_silent_ocr) {
             if repaired {
                 backup_corrupt_file(path)?;
@@ -507,27 +588,45 @@ fn load_pool(path: &Path, legacy_silent_ocr: Option<&str>) -> Result<ModelPoolSt
         backup_corrupt_file(path)?;
     } else if let Some(backup) = newest_backup(path)? {
         // Resume a field repair if interrupted between archiving and saving the replacement.
-        if let Some((pool, true)) = decode_pool(&fs::read(backup)?, legacy_silent_ocr) {
+        let pending = read_optional(&path.with_file_name(POOL_MARKER))?;
+        if pending.as_deref().is_some_and(|id| {
+            id != b"1" && id == backup.extension().unwrap_or_default().as_encoded_bytes()
+        }) && let Some((pool, true)) = decode_pool(&fs::read(backup)?, legacy_silent_ocr)
+        {
             save_pool(path, &pool)?;
             return Ok(pool);
         }
-    } else {
+    } else if !path.with_file_name(POOL_MARKER).try_exists()? {
         return Ok(migrate_silent_ocr(
             ModelPoolState::default(),
             legacy_silent_ocr,
         )?);
     }
     // The backup also carries the guard across a crash before the replacement is written.
-    let pool = migrate_silent_ocr(ModelPoolState::default(), legacy_silent_ocr)?
-        .with_unconfirmed(ModuleBinding::MODULES.into_iter().collect())?;
+    // Recovery cannot revive an obsolete cloud OCR override from general.json.
+    let pool = ModelPoolState::default()
+        .with_unconfirmed(ModuleBinding::MODULES.into_iter().collect())?
+        .into_module_bindings();
     save_pool(path, &pool)?;
     Ok(pool)
 }
 
+// The settings lock serializes the marker and the pool. Missing files after
+// a successful import must not enable the initial online translation service.
+fn mark_pool_present(path: &Path) -> Result<(), StorageError> {
+    let marker = path.with_file_name(POOL_MARKER);
+    if read_optional(&marker)?.as_deref() != Some(b"1") {
+        atomic_write(&marker, b"1")?;
+    }
+    Ok(())
+}
+
 fn save_pool(path: &Path, pool: &ModelPoolState) -> Result<(), StorageError> {
+    mark_pool_present(path)?;
     save_json(
         path,
         &PoolFileRef {
+            independent_bindings: true,
             assets: pool.assets(),
             bindings: pool.bindings(),
             defaults: pool.defaults(),
@@ -560,7 +659,11 @@ fn merge_pool(
     let mut assets = ModelPoolCatalog::default_assets();
     for asset in &mut assets {
         if let Some(user) = previous.remove(&asset.id) {
-            asset.endpoint = user.endpoint.or(asset.endpoint.take());
+            if bs_core::ProviderRegistry::find(&asset.provider_key)
+                .is_some_and(|d| d.requires_endpoint)
+            {
+                asset.endpoint = user.endpoint.or(asset.endpoint.take());
+            }
             asset.remote_model_name = user.remote_model_name;
             asset.local_file_path = user.local_file_path;
             if asset.has_rapid_package()
@@ -579,18 +682,115 @@ fn merge_pool(
     );
     let migrate = !saved.bindings.contains_key(&ModuleId::SilentOcr);
     let mut repaired = false;
+    // Only silent OCR was absent in supported legacy files. Missing records in a
+    // persisted pool are not equivalent to a new installation.
+    for module in ModuleBinding::MODULES
+        .into_iter()
+        .chain([ModuleId::SilentOcr])
+    {
+        if !saved.bindings.contains_key(&module)
+            && (module != ModuleId::SilentOcr || saved.independent_bindings)
+        {
+            if ModuleBinding::supports(module, ModelKind::Translation) {
+                saved.unconfirmed_translation_modules.insert(module);
+            }
+            if ModuleBinding::supports(module, ModelKind::Ocr) {
+                saved.unconfirmed_ocr_modules.insert(module);
+            }
+            repaired = true;
+        }
+    }
+    let known = |id: &str, kind| assets.iter().any(|a| a.id == id && a.kind == kind);
+    // A removed legacy default compromises only routes which inherited it.
+    // Independent choices and unrelated custom assets still belong to the user.
+    // 0.1.0–0.1.2 had explicit module bindings and no global fields.
+    // Later files distinguish an intentional null (factory default) from
+    // a lost field. Never guess a destination for a broken inheritance link.
+    let mut defaults = ModelDefaults::default();
+    for (kind, stored, default, guard) in [
+        (
+            ModelKind::Translation,
+            saved.default_translation_binding,
+            &mut defaults.default_translation_binding,
+            &mut saved.unconfirmed_translation_modules,
+        ),
+        (
+            ModelKind::Ocr,
+            saved.default_ocr_binding,
+            &mut defaults.default_ocr_binding,
+            &mut saved.unconfirmed_ocr_modules,
+        ),
+    ] {
+        let missing = stored.is_none();
+        *default = stored.flatten();
+        let invalid = default.as_deref().is_some_and(|id| !known(id, kind));
+        if invalid || missing {
+            if invalid {
+                *default = None;
+                repaired = true;
+            }
+            for (&module, binding) in &saved.bindings {
+                let id = match kind {
+                    ModelKind::Translation => &binding.translation_model_id,
+                    ModelKind::Ocr => &binding.ocr_model_id,
+                };
+                if ModuleBinding::supports(module, kind)
+                    && id.as_ref().is_none_or(Option::is_none)
+                    && guard.insert(module)
+                {
+                    repaired = true;
+                }
+            }
+            if kind == ModelKind::Ocr && invalid && migrate && legacy_silent_ocr.is_none() {
+                guard.insert(ModuleId::SilentOcr);
+            }
+        }
+    }
     let bindings = saved
         .bindings
         .into_iter()
-        .map(|(module, binding)| {
-            if binding.translation_model_id.is_none()
-                && ModuleBinding::supports(module, ModelKind::Translation)
+        .map(|(module, mut binding)| {
+            for (kind, value, guard) in [
+                (
+                    ModelKind::Translation,
+                    &mut binding.translation_model_id,
+                    &mut saved.unconfirmed_translation_modules,
+                ),
+                (
+                    ModelKind::Ocr,
+                    &mut binding.ocr_model_id,
+                    &mut saved.unconfirmed_ocr_modules,
+                ),
+            ] {
+                if ModuleBinding::supports(module, kind)
+                    && (value.is_none()
+                        || value
+                            .as_ref()
+                            .and_then(Option::as_deref)
+                            .is_some_and(|id| !known(id, kind))
+                        || (saved.independent_bindings
+                            && *value == Some(None)
+                            && !guard.contains(&module)))
+                {
+                    guard.insert(module);
+                    *value = Some(None);
+                    repaired = true;
+                }
+            }
+            if module == ModuleId::Capture
+                && binding.capture_mode.is_none()
+                && (saved.independent_bindings || binding.vision_model_id.is_some())
             {
                 saved.unconfirmed_translation_modules.insert(module);
+                binding.vision_model_id = None;
                 repaired = true;
             }
-            if binding.ocr_model_id.is_none() && ModuleBinding::supports(module, ModelKind::Ocr) {
-                saved.unconfirmed_ocr_modules.insert(module);
+            if binding
+                .vision_model_id
+                .as_deref()
+                .is_some_and(|id| !known(id, ModelKind::Translation))
+            {
+                binding.vision_model_id = None;
                 repaired = true;
             }
             (
@@ -599,6 +799,10 @@ fn merge_pool(
                     module_id: binding.module_id,
                     translation_model_id: binding.translation_model_id.flatten(),
                     ocr_model_id: binding.ocr_model_id.flatten(),
+                    capture_mode: binding.capture_mode.unwrap_or_default(),
+                    vision_model_id: binding.vision_model_id,
+                    allow_native_fallback: binding.allow_native_fallback
+                        && module == ModuleId::SilentOcr,
                     source_language: binding.source_language,
                     target_language: binding.target_language,
                 },
@@ -608,29 +812,30 @@ fn merge_pool(
     let mut pool = ModelPoolState::from_settings(
         assets,
         bindings,
-        saved.defaults,
+        defaults,
         saved.unconfirmed_translation_modules,
     )?
     .with_unconfirmed_ocr(saved.unconfirmed_ocr_modules)?;
-    if migrate {
+    if migrate && !saved.independent_bindings {
         pool = migrate_silent_ocr(pool, legacy_silent_ocr)?;
     }
     validate_pool_endpoints(&pool)?;
-    Ok((pool, repaired))
+    Ok((pool.into_module_bindings(), repaired))
 }
 
 fn migrate_silent_ocr(pool: ModelPoolState, id: Option<&str>) -> Result<ModelPoolState, CoreError> {
-    if let Some(id) = id
-        && pool
-            .asset(id)
-            .is_ok_and(|asset| asset.kind == ModelKind::Ocr)
+    let Some(id) = id else { return Ok(pool) };
+    if !pool
+        .asset(id)
+        .is_ok_and(|asset| asset.kind == ModelKind::Ocr)
     {
-        let mut binding = ModuleBinding::default_for(ModuleId::SilentOcr)?;
-        binding.ocr_model_id = Some(id.into());
-        pool.bind_module(binding)
-    } else {
-        Ok(pool)
+        let mut guarded = pool.unconfirmed_ocr_modules().clone();
+        guarded.insert(ModuleId::SilentOcr);
+        return pool.with_unconfirmed_ocr(guarded);
     }
+    let mut binding = ModuleBinding::default_for(ModuleId::SilentOcr)?;
+    binding.ocr_model_id = Some(id.into());
+    pool.bind_module(binding)
 }
 
 fn validate_pool_endpoints(pool: &ModelPoolState) -> Result<(), CoreError> {

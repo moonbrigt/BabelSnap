@@ -96,14 +96,14 @@ impl Source {
 pub struct SelectionImage {
     pub source: Source,
     #[cfg(windows)]
-    pub translated: Option<CapturedFrame>,
+    pub translated: Option<(CapturedFrame, bool)>,
     pub rect: IntRect,
     pub document: AnnotationDocument,
 }
 impl SelectionImage {
     pub fn materialize(&self) -> Result<CapturedFrame> {
         #[cfg(windows)]
-        if let Some(frame) = &self.translated {
+        if let Some((frame, true)) = &self.translated {
             return Ok(frame.clone());
         }
         let r = self.rect;
@@ -135,7 +135,7 @@ impl SelectionImage {
     }
     pub fn write(&mut self, out: impl Write) -> Result<()> {
         #[cfg(windows)]
-        if let Some(frame) = &self.translated {
+        if let Some((frame, true)) = &self.translated {
             return encode(out, frame);
         }
         #[cfg(any(windows, test))]

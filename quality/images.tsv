@@ -1,0 +1,61 @@
+id	split	scene	labels
+I01	dev	technical	Do not disconnect the cable|until the update is complete.
+I02	dev	technical	Install the latest trans-|lation package first.
+I03	dev	technical	Set the flag to true.|It expires after 20 minutes.
+I04	dev	technical	Cache size: 64 MB|Cache hit rate: 75%
+I05	test	technical	Leave the drive connected|unless the light turns green.
+I06	dev	ui	Open file|Close window
+I07	dev	ui	Save as|Export selected pages
+I08	dev	ui	New tab|Reopen closed tab
+I09	dev	ui	搜索历史记录|清空搜索内容
+I10	test	ui	Edit selection|Pin to desktop
+I11	dev	chat	Are you still there?|Give me a minute.
+I12	dev	chat	你还需要那份报告吗？|要，周三之前发我就行。
+I13	dev	chat	See you at the station.|Which exit should I use?
+I14	dev	chat	会議は終わりましたか？|あと少しです。
+I15	test	chat	지금 통화할 수 있나요?|잠시만 기다려 주세요.
+I16	dev	web	Choose your plan|No credit card required
+I17	dev	web	Download for Windows|Version 2.14.3
+I18	dev	web	The page has moved.|Visit our new site
+I19	dev	web	查看全部结果|按更新时间排序
+I20	test	web	Sign in to continue|Forgot your password?
+I21	dev	dark	No devices connected|Try a different cable.
+I22	dev	dark	Apply theme|Follow system settings
+I23	dev	dark	保存成功|文件已写入本地
+I24	dev	dark	Running diagnostics|Step 3 of 4
+I25	test	dark	Changes pending|Review before saving
+I26	dev	small	Updated 5 minutes ago|Details available offline
+I27	dev	small	Memory usage: 42 MB|CPU usage: 12%
+I28	dev	small	选区过小，请重新框选|按 Esc 退出
+I29	dev	small	Paid on 2026-12-11|Order number: 240395
+I30	test	small	The file is read-only.|Make a copy to edit.
+I31	dev	columns	Getting started|Install the app|More resources|Read the guide
+I32	dev	columns	New features|Updated shortcuts|Known issues|Legacy drivers
+I33	dev	columns	First section|Text translation|Next section|Image translation
+I34	dev	columns	主要功能|窗口翻译|更多工具|历史记录
+I35	test	columns	Release notes|Fixed crashes|Help topics|Report a bug
+I36	dev	table	Current usage|64 MB|Peak usage|128 MB
+I37	dev	table	Language|Status|German|Ready
+I38	dev	table	Total files|326|Skipped files|17
+I39	dev	table	任务名称|执行时间|截图识别|240 毫秒
+I40	test	table	Transfer limit|500 MB|Remaining|80 MB
+I41	dev	mixed	设置 ID 为 A-204|然后点击 Save
+I42	dev	mixed	版本号 v3.12.0|支持 Windows 和 Linux
+I43	dev	mixed	ファイルを開く Ctrl+O|名前を付けて保存
+I44	dev	mixed	HTTP 404 未找到页面|请检查 URL 后重试
+I45	test	mixed	한국어 메뉴|파일 저장 Ctrl+S
+I46	dev	scale125	Available updates|Check again tomorrow
+I47	dev	scale125	切换目标语言|保留当前输入
+I48	dev	scale125	Enter a valid path|Select folder
+I49	dev	scale125	Start in tray|Show main window
+I50	test	scale125	Queue is full|Cancel a pending job
+I51	dev	scale150	Access denied|Ask the owner for permission.
+I52	dev	scale150	正在识别文字|请稍候
+I53	dev	scale150	Select a model|Installed on this computer
+I54	dev	scale150	Retry connection|Use offline mode
+I55	test	scale150	You have unsaved edits.|Keep editing
+I56	dev	scale200	Upload complete|View details
+I57	dev	scale200	未检测到文字|请调整截图范围
+I58	dev	scale200	Source language|Detect automatically
+I59	dev	scale200	Enable notifications|Mute for one hour
+I60	test	scale200	Server unavailable|Try again later

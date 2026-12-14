@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use bs_core::{OcrLine, OcrQuad, validate_image_payload};
+use bs_core::{OcrLine, OcrQuad, OcrWordPair, validate_image_payload};
 use windows::{
     Globalization::Language,
     Graphics::Imaging::{
@@ -44,11 +44,7 @@ impl NativeOcr for WindowsNativeOcr {
     }
 
     fn recognize_image(&self, image: &[u8], language: &str) -> Result<Vec<OcrLine>, PlatformError> {
-        let meta = validate_image_payload(image)
-            .map_err(|_| PlatformError::Unavailable("图片格式或尺寸不适合 Windows OCR"))?;
-        recognize(meta.width, meta.height, language, |scale| {
-            decode_bitmap(image, meta.width, meta.height, scale)
-        })
+        self.image_with_words(image, language).map(|page| page.0)
     }
 
     fn recognize_frame(
@@ -56,6 +52,28 @@ impl NativeOcr for WindowsNativeOcr {
         frame: &CapturedFrame,
         language: &str,
     ) -> Result<Vec<OcrLine>, PlatformError> {
+        self.frame_with_words(frame, language).map(|page| page.0)
+    }
+}
+
+impl WindowsNativeOcr {
+    pub fn image_with_words(
+        &self,
+        image: &[u8],
+        language: &str,
+    ) -> Result<(Vec<OcrLine>, Vec<OcrWordPair>), PlatformError> {
+        let meta = validate_image_payload(image)
+            .map_err(|_| PlatformError::Unavailable("图片格式或尺寸不适合 Windows OCR"))?;
+        recognize(meta.width, meta.height, language, |scale| {
+            decode_bitmap(image, meta.width, meta.height, scale)
+        })
+    }
+
+    pub fn frame_with_words(
+        &self,
+        frame: &CapturedFrame,
+        language: &str,
+    ) -> Result<(Vec<OcrLine>, Vec<OcrWordPair>), PlatformError> {
         frame
             .validate_ocr_pixels()
             .map_err(|_| PlatformError::Unavailable("图片格式或尺寸不适合 Windows OCR"))?;
@@ -70,7 +88,7 @@ fn recognize(
     height: u32,
     language: &str,
     prepare: impl FnOnce(u32) -> windows::core::Result<SoftwareBitmap> + Send,
-) -> Result<Vec<OcrLine>, PlatformError> {
+) -> Result<(Vec<OcrLine>, Vec<OcrWordPair>), PlatformError> {
     on_mta(
         || {
             let limit = OcrEngine::MaxImageDimension()?;
@@ -98,24 +116,32 @@ fn recognize(
             let bitmap = prepare(scale)?;
             let result = engine.RecognizeAsync(&bitmap)?.join()?;
             let mut output = Vec::new();
+            let mut pairs = Vec::new();
             for line in result.Lines()? {
                 let mut bounds = Vec::new();
-                for word in line.Words()? {
+                let words = line.Words()?;
+                for word in &words {
                     let rect = word.BoundingRect()?;
                     bounds.push(original_quad(
                         [rect.X, rect.Y, rect.Width, rect.Height],
                         scale,
                     ));
                 }
-                if let Some(bounds) = OcrQuad::enclosing(&bounds) {
+                if let Some(line_box) = OcrQuad::enclosing(&bounds) {
+                    let text = clean_spacing(&line.Text()?.to_string_lossy());
+                    if let Some(pair) = leading_zero(&bounds, &text, |i| {
+                        Some(words.GetAt(i).ok()?.Text().ok()?.to_string_lossy())
+                    }) {
+                        pairs.push(pair);
+                    }
                     output.push(OcrLine {
-                        text: clean_spacing(&line.Text()?.to_string_lossy()),
-                        bounds,
+                        text,
+                        bounds: line_box,
                         confidence: None,
                     });
                 }
             }
-            Ok(Ok(output))
+            Ok(Ok((output, pairs)))
         },
         "Windows OCR 无法识别图片，请检查图片格式和系统 OCR 语言包",
     )?
@@ -271,6 +297,60 @@ fn original_quad(rect: [f32; 4], scale: u32) -> OcrQuad {
     OcrQuad::from_rect(x, y, width, height)
 }
 
+// A possible symbol must be a separate WinRT word. Cross-check the
+// complete remainder before using its union as a text region.
+fn leading_zero(
+    bounds: &[OcrQuad],
+    text: &str,
+    mut word: impl FnMut(u32) -> Option<String>,
+) -> Option<OcrWordPair> {
+    let label = text.strip_prefix("0 ")?;
+    let (first, rest) = bounds.split_first()?;
+    if !(1..=128).contains(&rest.len()) || label.is_empty() || word(0)? != "0" {
+        return None;
+    }
+    let mut body = word(1)?;
+    if rest.len() > 1 {
+        let (_, _, _, height) = OcrQuad::enclosing(rest)?.bounding_rect();
+        let mut edge = None;
+        let mut prior_tight = false;
+        for q in rest {
+            let (x, y, w, h) = q.bounding_rect();
+            if q.estimated
+                || ![x, y, w, h].iter().all(|v| v.is_finite())
+                || w <= 0.
+                || h <= 0.
+                || edge.is_some_and(|right| x - right > height || x + w <= right)
+            {
+                return None;
+            }
+            // A full glyph can be missing in a wide gap. Conversely, a
+            // Latin word may be split into three almost touching boxes.
+            // Preserve the raw request in either case. CJK words normally
+            // touch and must not be judged by Latin spacing.
+            let tight = edge.is_some_and(|right| x - right < height / 8.);
+            if tight && prior_tight && label.contains(|c: char| c.is_ascii_alphabetic()) {
+                return None;
+            }
+            prior_tight = tight;
+            edge = Some(x + w);
+        }
+        for i in 2..bounds.len() {
+            body.push(' ');
+            body.push_str(&word(i as u32)?);
+        }
+        body = clean_spacing(&body);
+    }
+    if body != label {
+        return None;
+    }
+    Some(OcrWordPair {
+        first: *first,
+        second: OcrQuad::enclosing(rest)?,
+        text: text.to_owned(),
+    })
+}
+
 fn clean_spacing(line: &str) -> String {
     fn han(ch: char) -> bool {
         matches!(ch, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}')
@@ -353,6 +433,61 @@ fn on_mta<T: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leading_symbol_requires_exact_independent_words_and_matching_remainder() {
+        let bounds = [
+            OcrQuad::from_rect(16., 22., 27., 27.),
+            OcrQuad::from_rect(68., 25., 20., 20.),
+            OcrQuad::from_rect(91., 26., 19., 19.),
+            OcrQuad::from_rect(113., 41., 4., 6.),
+        ];
+        let probe = |text: &str, words: &[&str]| {
+            leading_zero(&bounds[..words.len()], text, |i| {
+                Some(words.get(i as usize)?.to_string())
+            })
+        };
+        let zh = probe("0 如果，", &["0", "如", "果", "，"]).unwrap();
+        assert_eq!(zh.first, bounds[0]);
+        assert_eq!(zh.second.bounding_rect(), (68., 25., 49., 22.));
+        assert_eq!(probe("0 Send", &["0", "Send"]).unwrap().second, bounds[1]);
+        assert!(probe("0 If so,", &["0", "If", "so,"]).is_some());
+        assert!(probe("0 If so,", &["0 If", "so,"]).is_none());
+        assert!(probe("0 If so,", &["0", "If", "no,"]).is_none());
+        assert!(probe("0 Send", &["O", "Send"]).is_none());
+        assert!(probe("0 Send", &["0", "Se", "nd"]).is_none());
+        assert!(probe("0", &["0"]).is_none());
+        assert!(leading_zero(&bounds, "0 如果，", |_| None).is_none());
+        for last in [
+            OcrQuad::from_rect(350., 25., 55., 22.),
+            OcrQuad::from_rect(93., 25., 0., 22.),
+            OcrQuad::from_rect(42., 25., 12., 22.),
+        ] {
+            let words = ["0", "Merge", "Delete"];
+            let pair = leading_zero(&[bounds[0], bounds[1], last], "0 Merge Delete", |i| {
+                Some(words[i as usize].into())
+            });
+            assert!(pair.is_none());
+        }
+    }
+
+    #[test]
+    fn possible_missing_or_fragmented_words_do_not_authorize_a_new_overlay() {
+        let first = OcrQuad::from_rect(16., 22., 27., 27.);
+        let rect = |x, w| OcrQuad::from_rect(x, 25., w, 20.);
+        let probe = |text: &str, boxes: &[OcrQuad]| {
+            leading_zero(boxes, text, |i| {
+                text.split_whitespace().nth(i as usize).map(str::to_owned)
+            })
+        };
+        let spaced = [first, rect(68., 24.), rect(100., 32.), rect(139., 20.)];
+        assert!(probe("0 Pin this item", &spaced).is_some());
+        let missing = [first, rect(68., 18.), rect(109., 41.)];
+        assert!(probe("0 Keep drafts", &missing).is_none());
+        let split = [first, rect(68., 10.), rect(80., 25.), rect(107., 18.)];
+        assert!(probe("0 P re view", &split).is_none());
+        assert!(probe("0 P re view…", &split).is_none());
+    }
 
     #[test]
     fn scaled_word_boxes_return_to_original_image_coordinates() {

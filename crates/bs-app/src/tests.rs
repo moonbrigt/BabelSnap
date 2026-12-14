@@ -22,11 +22,13 @@ use crate::{
     models::ModelDraft,
 };
 
+mod delivery;
 #[cfg(windows)]
 mod desktop_review;
 mod feedback_ui;
 mod io;
 pub(crate) mod mock;
+mod vision;
 use mock::{accept_request, assert_disconnected, reply};
 
 const MODULE: ModuleId = ModuleId::IoTranslate;
@@ -185,6 +187,7 @@ async fn corrupt_capture_pool_blocks_before_ocr_until_capture_binding_confirmed(
     let service = &fixture.service;
     let result = service
         .translate_capture(
+            ModuleId::Capture,
             bs_platform::CapturedFrame {
                 width: 0,
                 height: 0,
@@ -200,7 +203,8 @@ async fn corrupt_capture_pool_blocks_before_ocr_until_capture_binding_confirmed(
         ))
     ));
     assert!(service.current_network().is_none());
-    let capture = service.binding(ModuleId::Capture).unwrap();
+    let mut capture = service.binding(ModuleId::Capture).unwrap();
+    capture.translation_model_id = Some("openai-compatible".into());
     service.select_module_binding(capture, true).unwrap();
     assert!(
         !service
@@ -211,17 +215,57 @@ async fn corrupt_capture_pool_blocks_before_ocr_until_capture_binding_confirmed(
     );
 }
 #[tokio::test]
+async fn reset_overlay_shortcuts_survives_restart_without_reviving_a_global_pin() {
+    use crate::shortcuts::{Bindings, Shortcut};
+    use bs_capture::overlay_ui::COMMANDS;
+    let f = Fixture::new(false);
+    let mut original = f.service.settings.capture().unwrap();
+    original.hotkey.clear();
+    original.quick_pin_hotkey = Some("Alt+Q".into());
+    original
+        .overlay_shortcuts
+        .insert("future-tool".into(), "F10".into());
+    f.service.settings.save_capture(&original).unwrap();
+    let pin = COMMANDS.iter().position(|cmd| cmd.id == "pin").unwrap();
+    let (bus, mut events, task) = f.start();
+    bus.send(Command::SetShortcut(Shortcut::Overlay(pin), "F7".into()))
+        .unwrap();
+    next(&mut events, |event| {
+        matches!(event,Event::Snapshot(s)
+        if s.capture.overlay_shortcuts.get("pin").is_some_and(|key| key=="F7"))
+    })
+    .await;
+    bus.send(Command::ResetOverlayShortcuts).unwrap();
+    next(&mut events, |event| {
+        matches!(event,Event::Snapshot(s)
+        if s.capture.overlay_shortcuts.get("pin").is_some_and(|key| key=="Ctrl+T"))
+    })
+    .await;
+    bus.send(Command::Stop).unwrap();
+    task.await.unwrap();
+    let state = open(&f.paths).snapshot().unwrap();
+    assert_eq!(state.capture.hotkey, "");
+    assert_eq!(state.capture.quick_pin_hotkey, original.quick_pin_hotkey);
+    assert_eq!(state.capture.overlay_shortcuts["future-tool"], "F10");
+    assert_eq!(Bindings::for_snapshot(&state).labels[pin], "Ctrl+T");
+}
+
+#[tokio::test]
 async fn capture_settings_clear_and_reopen() {
     use crate::capture::CaptureChange;
     use crate::shortcuts::Shortcut;
     let f = Fixture::new(false);
     let (bus, mut events, task) = f.start();
     for key in ["Ctrl+Alt+F11", ""] {
-        bus.send(Command::SetShortcut(Shortcut::QuickPin, key.into()))
+        let index = bs_capture::overlay_ui::COMMANDS
+            .iter()
+            .position(|cmd| cmd.id == "pin")
+            .unwrap();
+        bus.send(Command::SetShortcut(Shortcut::Overlay(index), key.into()))
             .unwrap();
         next(&mut events, |event| {
             matches!(event, Event::Snapshot(s)
-            if s.capture.quick_pin_hotkey.as_deref() == (!key.is_empty()).then_some(key))
+            if s.capture.overlay_shortcuts.get("pin").map(String::as_str) == Some(key))
         })
         .await;
     }
@@ -232,6 +276,10 @@ async fn capture_settings_clear_and_reopen() {
         .unwrap();
     let s = open(&f.paths).snapshot().unwrap();
     assert!(s.capture.quick_pin_hotkey.is_none());
+    assert_eq!(
+        s.capture.overlay_shortcuts.get("pin").map(String::as_str),
+        Some("")
+    );
     assert!(!s.general.hide_main_window_on_capture);
 }
 
@@ -273,6 +321,7 @@ fn draft(id: &str, provider: &str, endpoint: &str, key: &str) -> ModelDraft {
         name: "Fixture model".into(),
         endpoint: endpoint.into(),
         model_or_region: "test-model".into(),
+        image_input: Some(false),
         first: Zeroizing::new(key.into()),
         second: Zeroizing::default(),
     }
@@ -361,7 +410,7 @@ pub(crate) async fn next(
 
 #[cfg(windows)]
 #[test]
-fn ready_rapid_selects_an_unset_global_ocr_default_and_preserves_overrides() {
+fn installing_rapid_preserves_every_module_choice() {
     use bs_core::catalog::{RAPID_BASE_FILES, RAPID_DEFAULT, RAPID_DIRECTORY, WINDOWS_NATIVE_OCR};
     for cloud in [false, true] {
         let f = Fixture::new(false);
@@ -377,7 +426,8 @@ fn ready_rapid_selects_an_unset_global_ocr_default_and_preserves_overrides() {
         let directory = f.paths.models_dir.join(RAPID_DIRECTORY);
         fs::create_dir_all(&directory).unwrap();
         for file in RAPID_BASE_FILES {
-            assert!(!service.activate_installed_rapid(RAPID_DEFAULT).unwrap());
+            assert!(!service.rapid_package_ready(RAPID_DEFAULT));
+            assert!(!service.restore_installed_rapid().unwrap());
             fs::File::create(directory.join(file.file_name))
                 .unwrap()
                 .set_len(file.size)
@@ -387,9 +437,12 @@ fn ready_rapid_selects_an_unset_global_ocr_default_and_preserves_overrides() {
             // Upgrade an installation that predates automatic binding.
             drop(open(&f.paths));
         } else {
-            assert!(service.activate_installed_rapid(RAPID_DEFAULT).unwrap());
+            assert!(service.restore_installed_rapid().unwrap());
         }
-        assert!(!service.activate_installed_rapid(RAPID_DEFAULT).unwrap());
+        assert!(!service.restore_installed_rapid().unwrap());
+        assert!(service.rapid_package_ready(RAPID_DEFAULT));
+        assert!(!service.rapid_package_ready(WINDOWS_NATIVE_OCR));
+        assert!(!service.rapid_package_ready(bs_core::catalog::RAPID_V6_MEDIUM));
         let reopened = open(&f.paths);
         assert_eq!(
             &reopened
@@ -400,7 +453,7 @@ fn ready_rapid_selects_an_unset_global_ocr_default_and_preserves_overrides() {
                 .unwrap()
                 .asset
                 .id,
-            RAPID_DEFAULT
+            WINDOWS_NATIVE_OCR
         );
         assert_eq!(
             &reopened
@@ -411,7 +464,11 @@ fn ready_rapid_selects_an_unset_global_ocr_default_and_preserves_overrides() {
                 .unwrap()
                 .asset
                 .id,
-            if cloud { "baidu-ocr" } else { RAPID_DEFAULT }
+            if cloud {
+                "baidu-ocr"
+            } else {
+                WINDOWS_NATIVE_OCR
+            }
         );
         let mut manual = reopened.binding(ModuleId::Capture).unwrap();
         manual.ocr_model_id = Some(WINDOWS_NATIVE_OCR.into());
@@ -454,7 +511,7 @@ async fn windows_ocr_pool_tracks_install_selection_and_external_deletion() {
         let resolved = snapshot.pool.resolve_module_ocr(module).unwrap();
         assert_eq!(
             current.len(),
-            usize::from(!resolved.follows_default && snapshot.model_ready(resolved.asset))
+            usize::from(snapshot.model_ready(resolved.asset))
         );
         if let Some(current) = current.first() {
             assert_eq!(current.id, active);
@@ -466,17 +523,14 @@ async fn windows_ocr_pool_tracks_install_selection_and_external_deletion() {
         assert!(rapid.downloadable);
         let binding = crate::view_model::binding(snapshot, Some(module), false);
         let name = &snapshot.pool.asset(active).unwrap().name;
-        if resolved.follows_default {
-            assert_eq!(binding.ocr, format!("跟随默认 · {name}"));
-        } else {
-            assert_eq!(binding.ocr, name.as_str());
-        }
+        assert!(!resolved.follows_default);
+        assert_eq!(binding.ocr, name.as_str());
     };
 
     let fresh = service.snapshot().unwrap();
     for module in modules {
         let mut binding = service.binding(module).unwrap();
-        assert_eq!(binding.ocr_model_id, None);
+        assert_eq!(binding.ocr_model_id.as_deref(), Some(WINDOWS_NATIVE_OCR));
         check(&fresh, module, WINDOWS_NATIVE_OCR, false);
         binding.ocr_model_id = Some(RAPID_DEFAULT.into());
         assert!(matches!(
@@ -597,6 +651,43 @@ fn model_pool_never_marks_unready_rows_in_use() {
     }
 }
 
+#[test]
+fn feature_registry_has_one_route_per_module_and_searchable_localized_names() {
+    use crate::view_model as vm;
+    use bs_core::{FeatureCategory, LabsCatalog};
+    use slint::Model;
+    let fixture = Fixture::new(false);
+    let snapshot = fixture.service.snapshot().unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    let all = LabsCatalog::all();
+    for (index, feature) in all.iter().enumerate() {
+        assert!(seen.insert(feature.id));
+        assert_eq!(feature.sort_order as usize, index + 1);
+        assert_eq!(vm::module(vm::page(feature.id)), Some(feature.id));
+        assert_eq!(
+            feature.shows_in_sidebar(),
+            feature.id != ModuleId::SilentOcr
+        );
+        for english in [false, true] {
+            for name in [feature.title_zh, feature.title_en] {
+                assert!(!name.trim().is_empty());
+                let (_, results) = vm::labs(&snapshot, english, name, 0);
+                assert!(results.iter().any(|row| row.page == vm::page(feature.id)));
+            }
+        }
+    }
+    for category in FeatureCategory::ALL {
+        assert!(all.iter().any(|feature| feature.category == category));
+    }
+    for code in vm::LANGUAGE_CODES.into_iter().skip(1) {
+        let index = vm::target_index(code);
+        assert!(vm::valid_languages(0, index));
+        assert_eq!(vm::language(index + 1), code);
+    }
+    assert!(!vm::valid_languages(0, i32::MAX));
+    assert!(!vm::valid_languages(0, -1));
+}
+
 #[tokio::test]
 async fn labs_filter_by_function_in_both_languages() {
     use slint::Model;
@@ -626,39 +717,20 @@ async fn labs_filter_by_function_in_both_languages() {
                     UiPage::SilentOcr,
                 ][..],
             ),
-            (
-                1,
-                "",
-                &[
-                    UiPage::Capture,
-                    UiPage::Io,
-                    UiPage::Selection,
-                    UiPage::SilentOcr,
-                ][..],
-            ),
+            (1, "", &[UiPage::Io, UiPage::Selection][..]),
+            (4, "", &[UiPage::Capture, UiPage::SilentOcr][..]),
+            (4, "截图", &[UiPage::Capture, UiPage::SilentOcr][..]),
+            (4, "capture", &[UiPage::Capture, UiPage::SilentOcr][..]),
             (2, "", &[UiPage::History][..]),
             (3, "", &[UiPage::Developer][..]),
             (3, "diagnostics", &[UiPage::Developer][..]),
             (3, "诊断", &[UiPage::Developer][..]),
-            (
-                1,
-                " TRANSLATION ",
-                &[
-                    UiPage::Capture,
-                    UiPage::Io,
-                    UiPage::Selection,
-                    UiPage::SilentOcr,
-                ][..],
-            ),
+            (1, " TRANSLATION ", &[UiPage::Io, UiPage::Selection][..]),
             (2, "历史记录", &[UiPage::History][..]),
             (1, "工具", &[][..]),
         ] {
-            let (navigation, pairs) = view_model::labs(&snapshot, english, search, category);
-            let cards = pairs
-                .iter()
-                .flat_map(|pair| [Some(pair.first), pair.has_second.then_some(pair.second)])
-                .flatten()
-                .collect::<Vec<_>>();
+            let (navigation, rows) = view_model::labs(&snapshot, english, search, category);
+            let cards = rows.iter().collect::<Vec<_>>();
             assert!(navigation.iter().map(|item| item.page).eq([
                 UiPage::Capture,
                 UiPage::Io,
@@ -675,6 +747,13 @@ async fn labs_filter_by_function_in_both_languages() {
                 let label = match card.page {
                     UiPage::History => history,
                     UiPage::Developer => diagnostics,
+                    UiPage::Capture | UiPage::SilentOcr => {
+                        if english {
+                            "Capture"
+                        } else {
+                            "截图"
+                        }
+                    }
                     _ => translation,
                 };
                 assert_eq!(card.category, label);
@@ -701,13 +780,13 @@ async fn labs_toggle_persists_and_updates_sidebar_and_cards() {
         else {
             unreachable!();
         };
-        let (navigation, cards) = crate::view_model::labs(&snapshot, false, "", 1);
+        let (navigation, cards) = crate::view_model::labs(&snapshot, false, "", 0);
         let page = crate::UiPage::Io;
         assert_eq!(navigation.iter().any(|item| item.page == page), enabled);
-        let first_pair = cards.iter().next().unwrap();
-        assert!(first_pair.has_second);
-        assert_eq!(first_pair.second.page, page);
-        assert_eq!(first_pair.second.enabled, enabled);
+        assert_eq!(cards.row_count(), 6);
+        let card = cards.row_data(1).unwrap();
+        assert_eq!(card.page, page);
+        assert_eq!(card.enabled, enabled);
         if index > 0 {
             assert_eq!(
                 open(&fixture.paths)
@@ -750,7 +829,11 @@ async fn removing_local_silent_ocr_profile_requires_confirmation_before_cloud_re
     let mut draft = draft(cloud, cloud, &endpoint, KEY);
     draft.kind = ModelKind::Ocr;
     service.save_model(draft).unwrap();
-    service.set_global_default(ModelKind::Ocr, cloud).unwrap();
+    for module in [ModuleId::Capture, ModuleId::IoTranslate] {
+        let mut binding = service.binding(module).unwrap();
+        binding.ocr_model_id = Some(cloud.into());
+        service.select_module_binding(binding, false).unwrap();
+    }
 
     let base = fixture.paths.models_dir.join(RAPID_DIRECTORY);
     fs::create_dir_all(&base).unwrap();
@@ -794,7 +877,24 @@ async fn removing_local_silent_ocr_profile_requires_confirmation_before_cloud_re
         crate::view_model::ocr_binding_label(&after, module, false),
         "待确认"
     );
-    assert_eq!(after.pool.defaults().binding(ModelKind::Ocr), cloud);
+    assert_eq!(
+        after
+            .pool
+            .resolve_module_ocr(ModuleId::Capture)
+            .unwrap()
+            .asset
+            .id,
+        cloud
+    );
+    assert_eq!(
+        after
+            .pool
+            .resolve_module_ocr(ModuleId::IoTranslate)
+            .unwrap()
+            .asset
+            .id,
+        cloud
+    );
     let network = reopened.network().unwrap();
     let attempt = timeout(
         Duration::from_secs(2),
@@ -815,7 +915,7 @@ async fn removing_local_silent_ocr_profile_requires_confirmation_before_cloud_re
 
     bus.send(Command::Bind(
         module,
-        BindingChange::Model(ModelKind::Ocr, None),
+        BindingChange::Model(ModelKind::Ocr, Some(cloud.into())),
     ))
     .unwrap();
     next(
@@ -857,7 +957,7 @@ async fn silent_ocr_launches_independently_and_uses_only_an_inline_labs_card() {
         };
         let (nav, cards) = view_model::labs(&snapshot, false, "静默", 0);
         assert!(!nav.iter().any(|entry| entry.page == UiPage::SilentOcr));
-        let card = cards.row_data(0).unwrap().first;
+        let card = cards.row_data(0).unwrap();
         assert_eq!(card.page, UiPage::SilentOcr);
         assert_eq!(card.enabled, enabled);
         let engine = snapshot
@@ -870,10 +970,11 @@ async fn silent_ocr_launches_independently_and_uses_only_an_inline_labs_card() {
         if let Some(row) = row {
             assert_eq!(row.value.as_str(), format!("OCR {}", engine.id));
         }
-        bus.send(Command::LaunchCapture(Mode::SilentOcr)).unwrap();
+        bus.send(Command::LaunchCapture(Mode::SilentOcr, Default::default()))
+            .unwrap();
         if enabled {
             next(&mut events, |event| {
-                matches!(event, Event::TriggerCapture(Mode::SilentOcr))
+                matches!(event, Event::TriggerCapture(Mode::SilentOcr, _))
             })
             .await;
         }
@@ -881,7 +982,7 @@ async fn silent_ocr_launches_independently_and_uses_only_an_inline_labs_card() {
     // A subsequent snapshot is the barrier for the disabled trigger.
     bus.send(Command::Lab(ModuleId::Capture, true)).unwrap();
     next(&mut events, |event| {
-        assert!(!matches!(event, Event::TriggerCapture(Mode::SilentOcr)));
+        assert!(!matches!(event, Event::TriggerCapture(Mode::SilentOcr, _)));
         matches!(event, Event::Snapshot(s) if s.labs.is_enabled(ModuleId::Capture))
     })
     .await;
@@ -890,7 +991,7 @@ async fn silent_ocr_launches_independently_and_uses_only_an_inline_labs_card() {
 }
 
 #[tokio::test]
-async fn global_defaults_publish_resolved_diagnostics_and_route_translation() {
+async fn independent_bindings_publish_resolved_diagnostics_and_route_translation() {
     use crate::developer::environment_rows;
 
     let fixture = Fixture::new(false);
@@ -918,16 +1019,17 @@ async fn global_defaults_publish_resolved_diagnostics_and_route_translation() {
     let (bus, mut events, task) = fixture.start();
     next(&mut events, |event| matches!(event, Event::Snapshot(_))).await;
 
-    bus.send(Command::GlobalDefault(ModelKind::Translation, id.clone()))
+    for module in bs_core::ModuleBinding::MODULES {
+        bus.send(Command::Bind(
+            module,
+            BindingChange::Model(ModelKind::Translation, Some(id.clone())),
+        ))
         .unwrap();
+    }
     let Event::Snapshot(snapshot) = next(&mut events, |event| {
-        matches!(event,
-        Event::Snapshot(s) if s.pool.defaults().binding(ModelKind::Translation) == id)
-    })
-    .await
-    else {
-        unreachable!()
-    };
+        matches!(event, Event::Snapshot(s) if bs_core::ModuleBinding::MODULES.iter().all(|&m|
+            s.pool.resolve_module_translation(m).is_some_and(|b| !b.follows_default && b.asset.id == id)))
+    }).await else { unreachable!() };
     let summary = environment_rows(&snapshot, true)
         .map(|row| row.value.to_string())
         .collect::<Vec<_>>();
@@ -948,10 +1050,10 @@ async fn global_defaults_publish_resolved_diagnostics_and_route_translation() {
     ] {
         assert!(!summary.contains(private));
     }
-    bus.send(Command::Translate(1, request("Uses the global model")))
+    bus.send(Command::Translate(1, request("Uses the selected model")))
         .unwrap();
     reply(
-        &mut accept_request(&listener, "Uses the global model").await,
+        &mut accept_request(&listener, "Uses the selected model").await,
         "Resolved",
     )
     .await;
@@ -960,19 +1062,22 @@ async fn global_defaults_publish_resolved_diagnostics_and_route_translation() {
         Event::Translation(1, Ok(outcome)) if outcome.entry.translated_text == "Resolved")
     );
 
-    bus.send(Command::GlobalDefault(
-        ModelKind::Ocr,
-        "cloud-vision-ocr".into(),
-    ))
-    .unwrap();
+    let modules = [
+        ModuleId::Capture,
+        ModuleId::IoTranslate,
+        ModuleId::SilentOcr,
+    ];
+    for module in modules {
+        bus.send(Command::Bind(
+            module,
+            BindingChange::Model(ModelKind::Ocr, Some("cloud-vision-ocr".into())),
+        ))
+        .unwrap();
+    }
     let Event::Snapshot(snapshot) = next(&mut events, |event| {
-        matches!(event, Event::Snapshot(s)
-        if s.pool.defaults().binding(ModelKind::Ocr) == "cloud-vision-ocr")
-    })
-    .await
-    else {
-        unreachable!()
-    };
+        matches!(event, Event::Snapshot(s) if modules.iter().all(|&m|
+            s.pool.resolve_module_ocr(m).is_some_and(|b| !b.follows_default && b.asset.id == "cloud-vision-ocr")))
+    }).await else { unreachable!() };
     assert_eq!(
         environment_rows(&snapshot, true)
             .filter(|row| row.value.ends_with("OCR cloud-vision-ocr"))
@@ -986,19 +1091,18 @@ async fn global_defaults_publish_resolved_diagnostics_and_route_translation() {
     ))
     .unwrap();
     next(&mut events, |event| matches!(event, Event::Snapshot(_))).await;
-    bus.send(Command::GlobalDefault(
-        ModelKind::Translation,
-        "bing-free".into(),
-    ))
-    .unwrap();
+    let modules = [ModuleId::Capture, ModuleId::IoTranslate];
+    for module in modules {
+        bus.send(Command::Bind(
+            module,
+            BindingChange::Model(ModelKind::Translation, Some("bing-free".into())),
+        ))
+        .unwrap();
+    }
     let Event::Snapshot(snapshot) = next(&mut events, |event| {
-        matches!(event, Event::Snapshot(s)
-        if s.pool.defaults().binding(ModelKind::Translation) == "bing-free")
-    })
-    .await
-    else {
-        unreachable!()
-    };
+        matches!(event, Event::Snapshot(s) if modules.iter().all(|&m|
+            s.pool.resolve_module_translation(m).is_some_and(|b| !b.follows_default && b.asset.id == "bing-free")))
+    }).await else { unreachable!() };
     let rows: Vec<_> = environment_rows(&snapshot, true).collect();
     assert_eq!(
         rows.iter()
@@ -1020,14 +1124,14 @@ async fn corrupt_pool_blocks_text_until_the_user_confirms_the_binding() {
         |event| matches!(event, Event::Snapshot(s) if s.unconfirmed_translation_modules.len() == 3),
     )
     .await;
-    bus.send(Command::GlobalDefault(
-        ModelKind::Translation,
-        "bing-free".into(),
+    bus.send(Command::Bind(
+        ModuleId::Capture,
+        BindingChange::Languages("auto".into(), "fr".into()),
     ))
     .unwrap();
     next(&mut events, |event| {
         matches!(event, Event::Snapshot(s)
-        if s.pool.defaults().binding(ModelKind::Translation) == "bing-free"
+        if s.pool.bindings()[&ModuleId::Capture].target_language == "fr"
             && s.unconfirmed_translation_modules.len() == 3)
     })
     .await;
@@ -1176,6 +1280,7 @@ async fn history_search_filters_export_and_retention_work_end_to_end() {
     bus.send(Command::SaveText(crate::commands::TranslationOutcome {
         entry: content.clone(),
         history_id: Some(first.clone()),
+        trace: Default::default(),
     }))
     .unwrap();
     let event = next(&mut events, |event| matches!(event, Event::Exported(_))).await;
@@ -1242,10 +1347,13 @@ async fn replacement_translation_aborts_the_old_connection_and_records_only_the_
         matches!(result, Event::Translation(2, Ok(result)) if result.entry.translated_text == "winning text" && result.history_id.is_some())
     );
     assert_disconnected(&mut slow).await;
-    let history = fixture
-        .service
-        .search_history(&HistoryQuery::default())
+    bus.send(Command::History(3, HistoryQuery::default()))
         .unwrap();
+    let Event::History(3, Ok(history)) =
+        next(&mut events, |e| matches!(e, Event::History(3, _))).await
+    else {
+        panic!("query failed")
+    };
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].content.source_text, "fast request");
     bus.send(Command::Stop).unwrap();

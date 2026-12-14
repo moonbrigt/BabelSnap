@@ -1,5 +1,5 @@
 use bs_core::{
-    ModelKind, ModelPoolState, ModuleBinding, ModuleId,
+    CoreError, ModelKind, ModelPoolState, ModuleBinding, ModuleId, TRANSLATION_LANGUAGES,
     catalog::{RAPID_DEFAULT, WINDOWS_NATIVE_OCR},
 };
 
@@ -8,6 +8,33 @@ const OCR_MODULES: [ModuleId; 3] = [
     ModuleId::IoTranslate,
     ModuleId::SilentOcr,
 ];
+
+#[test]
+fn language_choices_are_valid_independently_in_every_translation_module() {
+    let pool = ModelPoolState::default();
+    assert_eq!(TRANSLATION_LANGUAGES[0], "auto");
+    for module in ModuleBinding::MODULES {
+        let mut binding = ModuleBinding::default_for(module).unwrap();
+        for source in TRANSLATION_LANGUAGES {
+            binding.source_language = source.into();
+            for &target in &TRANSLATION_LANGUAGES[1..] {
+                binding.target_language = target.into();
+                let configured = pool.bind_module(binding.clone()).unwrap();
+                for (&other, original) in pool.bindings() {
+                    let expected = if other == module { &binding } else { original };
+                    assert_eq!(&configured.bindings()[&other], expected);
+                }
+            }
+        }
+        for invalid in ["auto", "", "unknown"] {
+            binding.target_language = invalid.into();
+            assert_eq!(
+                pool.bind_module(binding.clone()),
+                Err(CoreError::InvalidBinding)
+            );
+        }
+    }
+}
 
 #[test]
 fn fresh_modules_follow_changes_to_both_global_defaults() {

@@ -1,5 +1,5 @@
 import { UiPage } from "types.slint";
-import { Palette } from "theme.slint";
+import { ChoiceButton, I18n, ActionIcon, Glyph, Palette, Metrics } from "theme.slint";
 
 component PageStroke inherits Path {
     width: 16px;
@@ -47,5 +47,34 @@ export component PageIcon inherits Rectangle {
     if root.model-pool: PageStroke {
         stroke: root.ink;
         commands: "M1.4 5L8 1.8 14.6 5 8 8.3Z M1.4 8L8 11.3 14.6 8 M1.4 11.2L8 14.5 14.6 11.2";
+    }
+}
+
+// Used by both the workbench and the isolated component preview.
+export component FeatureItem inherits ChoiceButton {
+    in property <UiPage> page;
+    in property <bool> model-pool;
+    in property <bool> show-state;
+    in property <bool> active;
+    accessible-checkable: true;
+    accessible-checked: self.selected;
+    accessible-description: show-state ? (active ? I18n.t("已启用", "Enabled") : I18n.t("已停用", "Disabled")) : "";
+    min-width: 0px;
+    height: Metrics.navigation-h;
+    text-size: Metrics.section-type;
+    left-aligned: true;
+    leading-inset: 38px;
+    end-inset: show-state ? 31px : 8px;
+    PageIcon {
+        x: 12px;
+        y: (parent.height - self.height) / 2;
+        page: root.page;
+        model-pool: root.model-pool;
+        ink: root.selected ? Palette.ink : Palette.muted;
+    }
+    if root.show-state && root.active: ActionIcon {
+        x: parent.width - 26px;
+        glyph: Glyph.check;
+        ink: Palette.muted;
     }
 }

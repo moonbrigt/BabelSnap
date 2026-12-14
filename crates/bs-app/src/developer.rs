@@ -84,6 +84,16 @@ pub(crate) fn environment_rows(
                 format!("OCR {}", ocr.unwrap_or("unknown")).into()
             } else if snapshot.unconfirmed_translation_modules.contains(&module) {
                 tr(english, "待确认", "Needs confirmation").into()
+            } else if module == ModuleId::Capture
+                && snapshot.pool.bindings()[&module].capture_mode
+                    == bs_core::CaptureTranslationMode::Vision
+            {
+                let id = snapshot
+                    .pool
+                    .capture_vision_model()
+                    .map(diagnostics::model_key)
+                    .unwrap_or_else(|| tr(english, "未绑定", "Unassigned"));
+                format!("{} {id}", tr(english, "视觉翻译", "Vision")).into()
             } else if let Some(binding) = snapshot.pool.resolve_module_translation(module) {
                 let key = diagnostics::model_key(binding.asset);
                 ocr.map_or_else(|| key.into(), |ocr| format!("{key} · OCR {ocr}").into())

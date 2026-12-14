@@ -322,6 +322,40 @@ fn export_review_m45_pngs() {
 }
 
 #[test]
+fn tall_selections_keep_toolbars_on_the_free_side() {
+    for scale in [1., 1.25, 1.5, 2.] {
+        for left in [-1860, -360] {
+            let screen = IntRect::new(-1920, -60, 1920, 1080);
+            let region = IntRect::new(left, -50, 280, 1060);
+            let layout = Layout::new(
+                region,
+                screen,
+                scale,
+                Options {
+                    source: SourceKind::Desktop,
+                    tool: Some(Tool::Rectangle),
+                    marked: false,
+                    can_undo: false,
+                    filled: false,
+                },
+            );
+            for row in [layout.main, layout.secondary] {
+                assert!(
+                    row.intersect(region).is_none(),
+                    "selection {region:?}, toolbar {row:?}"
+                );
+                assert_eq!(row.intersect(screen), Some(row));
+            }
+            assert!(layout.cells.iter().all(|c| {
+                layout
+                    .hit(IntPoint::new(c.area.x, c.area.y))
+                    .is_some_and(|hit| hit.button == c.button)
+            }));
+        }
+    }
+}
+
+#[test]
 fn toolbar_placement_hits_and_source_visibility() {
     for s in [1., 1.25, 1.5, 2.] {
         for source in [SourceKind::Desktop, SourceKind::Pinned, SourceKind::Scroll] {

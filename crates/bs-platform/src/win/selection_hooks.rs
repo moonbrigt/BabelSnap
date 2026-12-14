@@ -1,4 +1,4 @@
-use super::selection_apps::{foreground_target, sample, target};
+use super::selection_apps::{foreground_target, invalidate_drag, sample, target};
 use crate::{PlatformError, SelectionCallback, SelectionTarget};
 use bs_core::{
     HoldModifier, IntPoint, SelectionSettings, SelectionTriggerMode, selection::SelectionInput,
@@ -34,10 +34,16 @@ impl Context {
                 SelectionInput::Down { held }
             }
             WM_LBUTTONUP => {
-                self.drag_target = None;
-                SelectionInput::Up { held }
+                if self.drag_target.take().is_some() {
+                    SelectionInput::Up { held }
+                } else {
+                    SelectionInput::Interrupted
+                }
             }
-            _ => SelectionInput::OtherButtonDown,
+            _ => {
+                self.drag_target = None;
+                SelectionInput::OtherButtonDown
+            }
         }
     }
 
@@ -47,6 +53,12 @@ impl Context {
         pressed: bool,
     ) -> Option<(SelectionInput, SelectionTarget)> {
         let target = self.drag_target?;
+        if key == VK_TAB && pressed {
+            // The release could otherwise sample a newly focused sibling
+            // control in the same frame, with a fresh press generation.
+            self.drag_target = None;
+            return None;
+        }
         let index = modifier_keys(self.modifier)
             .iter()
             .position(|&vk| vk == key)?;
@@ -91,6 +103,9 @@ unsafe extern "system" fn mouse(code: i32, msg: usize, data: isize) -> isize {
         let ev = unsafe { &*(data as *const MSLLHOOKSTRUCT) };
         CONTEXT.with_borrow_mut(|ctx| {
             if let Some(c) = ctx {
+                if msg as u32 != WM_LBUTTONUP {
+                    invalidate_drag();
+                }
                 let target = mouse_target(ev.pt);
                 let down = if c.mode == SelectionTriggerMode::HoldModifierDrag
                     && matches!(msg as u32, WM_LBUTTONDOWN | WM_LBUTTONUP)
@@ -115,6 +130,9 @@ unsafe extern "system" fn keyboard(code: i32, msg: usize, data: isize) -> isize 
                 let Some(c) = ctx else { return };
                 let up = matches!(msg as u32, WM_KEYUP | WM_SYSKEYUP);
                 let key = ev.vkCode as u16;
+                if !up && key == VK_TAB && c.mode == SelectionTriggerMode::HoldModifierDrag {
+                    invalidate_drag();
+                }
                 let (input, target) = match c.mode {
                     SelectionTriggerMode::DoubleCtrlC if key == VK_C => {
                         let first = !c.c_down;
@@ -225,6 +243,46 @@ mod tests {
     use super::*;
     use bs_core::selection::{ForegroundAppInfo, GestureMiss, SelectionTriggerStateMachine};
     use std::sync::Arc;
+
+    #[test]
+    fn a_focus_switch_or_competing_button_during_drag_cannot_retarget_the_release() {
+        let target = SelectionTarget { window: 1, pid: 10 };
+        let ctrl = [false, true, false];
+        let mut c = Context {
+            callback: Arc::new(|_| {}),
+            modifier: HoldModifier::Ctrl,
+            mode: SelectionTriggerMode::HoldModifierDrag,
+            c_down: false,
+            drag_target: None,
+            modifier_down: [None; 3],
+        };
+        for tab in [true, false] {
+            c.button(WM_LBUTTONDOWN, target, ctrl);
+            if tab {
+                assert!(c.modifier_event(VK_TAB, true).is_none());
+            } else {
+                assert_eq!(
+                    c.button(WM_RBUTTONDOWN, target, ctrl),
+                    SelectionInput::OtherButtonDown
+                );
+            }
+            assert!(c.modifier_event(VK_LCONTROL, false).is_none());
+            assert_eq!(
+                c.button(WM_LBUTTONUP, target, ctrl),
+                SelectionInput::Interrupted
+            );
+            for held in [true, false] {
+                c.button(WM_LBUTTONDOWN, target, ctrl);
+                if !held {
+                    assert!(c.modifier_event(VK_LCONTROL, false).is_some());
+                }
+                assert_eq!(
+                    c.button(WM_LBUTTONUP, target, [false, held, false]),
+                    SelectionInput::Up { held }
+                );
+            }
+        }
+    }
 
     #[test]
     fn held_modifier_drag_forwards_only_key_transitions() {

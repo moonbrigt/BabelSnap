@@ -44,6 +44,74 @@ pub(crate) async fn reply(socket: &mut TcpStream, text: &str) {
     socket.write_all(response.as_bytes()).await.unwrap();
 }
 
+/// Keep accepted requests independent. Tests control completion order explicitly by
+/// retaining each socket, including the response that would arrive after cancellation.
+pub(crate) enum Response<'a> {
+    Slow(Duration, &'a str),
+    Reject,
+    Disconnect,
+    Stall,
+}
+
+pub(crate) async fn respond(mut socket: TcpStream, response: Response<'_>) {
+    match response {
+        Response::Slow(delay, text) => {
+            tokio::time::sleep(delay).await;
+            reply(&mut socket, text).await;
+        }
+        Response::Reject => {
+            socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 15\r\nConnection: close\r\n\r\nprivate fixture").await.unwrap();
+        }
+        Response::Disconnect => drop(socket),
+        Response::Stall => assert_disconnected(&mut socket).await,
+    }
+}
+
+#[tokio::test]
+async fn local_service_completes_b_before_a_and_handles_disconnects_and_timeouts() {
+    use super::{Fixture, MODULE, configure_mock};
+    let fixture = Fixture::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    configure_mock(&fixture, &listener);
+    let translate = |text: &'static str| {
+        let service = fixture.service.clone();
+        tokio::spawn(async move {
+            service
+                .network()
+                .unwrap()
+                .router
+                .translate(&bs_providers::TranslationRequest {
+                    text: text.into(),
+                    source_language: "auto".into(),
+                    target_language: "zh".into(),
+                    model_id: None,
+                    module_id: Some(MODULE),
+                })
+                .await
+        })
+    };
+    let a = translate("request-a");
+    let socket = accept_request(&listener, "request-a").await;
+    let b = translate("request-b");
+    reply(&mut accept_request(&listener, "request-b").await, "B").await;
+    assert_eq!(b.await.unwrap().unwrap().translated_text, "B");
+    assert!(!a.is_finished());
+    respond(socket, Response::Slow(Duration::from_millis(10), "A")).await;
+    assert_eq!(a.await.unwrap().unwrap().translated_text, "A");
+    for response in [Response::Disconnect, Response::Reject] {
+        let failed = translate("rejected");
+        respond(accept_request(&listener, "rejected").await, response).await;
+        let error = failed.await.unwrap().unwrap_err();
+        assert!(!error.to_string().contains("private fixture"));
+    }
+    let mut late = translate("cancelled");
+    let socket = accept_request(&listener, "cancelled").await;
+    assert!(timeout(Duration::from_millis(20), &mut late).await.is_err());
+    late.abort();
+    assert!(late.await.unwrap_err().is_cancelled());
+    respond(socket, Response::Stall).await;
+}
+
 pub(crate) async fn assert_disconnected(socket: &mut TcpStream) {
     let mut buffer = [0];
     let result = timeout(Duration::from_secs(2), socket.read(&mut buffer))

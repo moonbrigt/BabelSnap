@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use bs_core::{CoreError, HistorySourceKind, ModuleId, NewHistoryEntry};
+use bs_core::{CoreError, HistorySourceKind, ModelPoolState, ModuleId, NewHistoryEntry};
 use bs_docs::{
     DocsError, DocumentJob, DocumentJobProgress, DocumentJobQueue, DocumentRequest,
     ImageTranslationResult, ImageTranslationService, InPlaceImageRenderer, MAX_DOCUMENT_JOBS,
@@ -25,6 +25,24 @@ pub enum ImageInput {
         height: u32,
         rgba: Vec<u8>,
     },
+}
+
+impl ImageInput {
+    async fn into_bytes(self) -> Result<Vec<u8>, DocsError> {
+        match self {
+            Self::File { bytes, .. } => Ok(bytes),
+            Self::Clipboard {
+                width,
+                height,
+                rgba,
+            } => {
+                tokio::task::spawn_blocking(move || {
+                    InPlaceImageRenderer::encode_rgba(width, height, rgba)
+                })
+                .await?
+            }
+        }
+    }
 }
 
 /// Read one bounded snapshot for both the initial preview and the OCR request.
@@ -67,7 +85,6 @@ pub enum IoEvent {
 pub struct ImageOutcome {
     pub result: ImageTranslationResult,
     pub export: ImageExport,
-    pub history_warning: bool,
 }
 
 #[derive(Clone)]
@@ -80,6 +97,7 @@ pub struct ImageExport {
 #[derive(Default)]
 pub struct IoWork {
     image: Option<Running>,
+    pending_submissions: CancellationToken,
     documents: HashMap<i32, Running>,
 }
 
@@ -102,6 +120,8 @@ impl IoWork {
                 self.cancel_image();
                 let stop = CancellationToken::new();
                 let token = stop.clone();
+                // Freeze the route before the worker (including clipboard encoding) can yield.
+                let submitted = service.settings.pool_for_translation(ModuleId::IoTranslate);
                 let task = tokio::spawn(async move {
                     let stem = match &input {
                         ImageInput::File { path, .. } => path
@@ -111,20 +131,14 @@ impl IoWork {
                         ImageInput::Clipboard { .. } => "clipboard",
                     };
                     let stem = format!("{}_translated", sanitize_result_stem(stem, 36));
-                    let result = match input {
-                        ImageInput::File { bytes, .. } => {
-                            service.translate_image_bytes(bytes, &request, &token).await
-                        }
-                        ImageInput::Clipboard {
-                            width,
-                            height,
-                            rgba,
-                        } => {
-                            service
-                                .translate_clipboard(width, height, rgba, &request, &token)
-                                .await
-                        }
-                    };
+                    let result = async {
+                        let pool = submitted?;
+                        let bytes = input.into_bytes().await?;
+                        service
+                            .translate_submitted_image(bytes, &request, &pool, &token)
+                            .await
+                    }
+                    .await;
                     let _ = completed.send(IoUpdate::Image(
                         ticket,
                         request.target_language,
@@ -136,6 +150,7 @@ impl IoWork {
             }
             IoCommand::CancelImage => self.cancel_image(),
             IoCommand::SaveOriginal(stem, frame) => {
+                let directory = service.settings.general().map(|s| s.results_directory);
                 tokio::spawn(async move {
                     let saved = tokio::task::spawn_blocking(move || {
                         let png = InPlaceImageRenderer::encode_rgba(
@@ -143,11 +158,14 @@ impl IoWork {
                             frame.height,
                             frame.rgba,
                         )?;
-                        service.save_translated_image(&ImageExport {
-                            stem,
-                            png: png.into(),
-                            history_id: None,
-                        })
+                        service.save_translated_image(
+                            &directory?,
+                            &ImageExport {
+                                stem,
+                                png: png.into(),
+                                history_id: None,
+                            },
+                        )
                     })
                     .await
                     .map_err(DocsError::from)
@@ -157,15 +175,22 @@ impl IoWork {
                 });
             }
             IoCommand::SaveImage(export) => {
-                tokio::spawn(async move {
-                    let saved =
-                        tokio::task::spawn_blocking(move || service.save_translated_image(&export))
-                            .await
-                            .map_err(DocsError::from)
-                            .map_err(AppError::from)
-                            .and_then(|result| result);
-                    let _ = completed.send(IoUpdate::Saved(saved));
-                });
+                if let Err(error) =
+                    service
+                        .settings
+                        .general()
+                        .map_err(AppError::from)
+                        .and_then(|s| {
+                            service
+                                .history_queue()
+                                .submit(crate::history_work::Work::Image(
+                                    export,
+                                    s.results_directory,
+                                ))
+                        })
+                {
+                    let _ = completed.send(IoUpdate::Saved(Err(error)));
+                }
             }
             IoCommand::SubmitDocument(ticket, path, request) => {
                 if self.documents.len() >= MAX_DOCUMENT_JOBS {
@@ -175,16 +200,26 @@ impl IoWork {
                 }
                 let stop = CancellationToken::new();
                 let token = stop.clone();
+                let submission = service.submit_document(&path, request, token);
+                let submitting = self.pending_submissions.clone();
                 let task = tokio::spawn(async move {
-                    match service.submit_document(&path, request, token).await {
+                    // The controller may drain a second command before first polling us.
+                    // A change after this check still cannot redirect the frozen submission.
+                    if submitting.is_cancelled() {
+                        let _ = completed
+                            .send(IoUpdate::Document(ticket, Err(DocsError::Cancelled.into())));
+                        return;
+                    }
+                    match submission.await {
                         Ok(mut job) => loop {
                             let state = job.progress.borrow_and_update().clone();
                             let terminal = state.stage.is_terminal();
                             let _ = completed.send(IoUpdate::Document(ticket, Ok(state)));
-                            if terminal {
-                                break;
-                            }
+                            // Even after export the history writer may report a late failure.
                             if job.progress.changed().await.is_err() {
+                                if terminal {
+                                    break;
+                                }
                                 let _ = completed.send(IoUpdate::Document(
                                     ticket,
                                     Err(AppError::Message("document-interrupted")),
@@ -224,18 +259,27 @@ impl IoWork {
         self.documents.remove(&ticket);
     }
 
-    fn cancel_image(&mut self) {
+    pub(crate) fn cancel_image(&mut self) {
         if let Some(job) = self.image.take() {
             job.stop.cancel();
             job.task.abort();
         }
     }
 
-    pub async fn shutdown(&mut self) {
+    pub fn route_changed(&mut self) {
         self.cancel_image();
+        std::mem::take(&mut self.pending_submissions).cancel();
+    }
+
+    pub fn cancel_all(&mut self) {
+        self.route_changed();
         for job in self.documents.values() {
             job.stop.cancel();
         }
+    }
+
+    pub async fn shutdown(&mut self) {
+        self.cancel_all();
         for (_, job) in self.documents.drain() {
             let _ = job.task.await;
         }
@@ -243,40 +287,32 @@ impl IoWork {
 }
 
 impl AppService {
-    pub async fn translate_image_bytes(
+    #[cfg(test)]
+    pub fn translate_image_bytes(
         &self,
         png_bytes: Vec<u8>,
         request: &DocumentRequest,
         stop: &CancellationToken,
+    ) -> impl Future<Output = AppResult<ImageTranslationResult>> {
+        let submitted = self.settings.pool_for_translation(ModuleId::IoTranslate);
+        async move {
+            self.translate_submitted_image(png_bytes, request, &submitted?, stop)
+                .await
+        }
+    }
+
+    async fn translate_submitted_image(
+        &self,
+        bytes: Vec<u8>,
+        request: &DocumentRequest,
+        submitted: &ModelPoolState,
+        stop: &CancellationToken,
     ) -> AppResult<ImageTranslationResult> {
-        self.settings.pool_for_translation(ModuleId::IoTranslate)?;
         let network = self.network()?;
         let service = ImageTranslationService::new(&self.settings, &network.ocr, &network.router);
         Ok(service
-            .translate(
-                png_bytes,
-                &request.source_language,
-                &request.target_language,
-                stop,
-            )
+            .translate_submitted(bytes, request, submitted, stop)
             .await?)
-    }
-
-    async fn translate_clipboard(
-        &self,
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
-        request: &DocumentRequest,
-        stop: &CancellationToken,
-    ) -> AppResult<ImageTranslationResult> {
-        self.settings.pool_for_translation(ModuleId::IoTranslate)?;
-        let bytes = tokio::task::spawn_blocking(move || {
-            InPlaceImageRenderer::encode_rgba(width, height, rgba)
-        })
-        .await
-        .map_err(DocsError::from)??;
-        self.translate_image_bytes(bytes, request, stop).await
     }
 
     pub fn finish_image(
@@ -285,65 +321,87 @@ impl AppService {
         target: String,
         stem: String,
     ) -> ImageOutcome {
-        let history_id = self.record_translation(&NewHistoryEntry {
-            source_kind: HistorySourceKind::IoImage,
-            source_app: Some("BabelSnap".into()),
-            source_language: result.detected_source_language.clone(),
-            target_language: target,
-            source_text: result.source_text.clone(),
-            translated_text: result.translated_text.clone(),
-            translation_model: result.model_name.clone(),
-            ocr_engine_name: Some(result.ocr_name.clone()),
-            latency_ms: result.latency_ms as i64,
-            result_file_path: None,
-        });
-        let history_warning = history_id.is_err();
+        let history_id = self.enqueue_history_traced(
+            NewHistoryEntry {
+                source_kind: HistorySourceKind::IoImage,
+                source_app: Some("BabelSnap".into()),
+                source_language: result.detected_source_language.clone(),
+                target_language: target,
+                source_text: result.source_text.clone(),
+                translated_text: result.translated_text.clone(),
+                translation_model: result.model_name.clone(),
+                ocr_engine_name: Some(result.ocr_name.clone()),
+                latency_ms: result.latency_ms as i64,
+                result_file_path: None,
+            },
+            bs_platform::diagnostics::Trace::start(),
+        );
         let export = ImageExport {
             png: std::mem::take(&mut result.translated_png).into(),
             stem,
-            history_id: history_id.unwrap_or_default(),
+            history_id,
         };
-        ImageOutcome {
-            result,
-            export,
-            history_warning,
-        }
+        ImageOutcome { result, export }
     }
 
-    pub fn save_translated_image(&self, export: &ImageExport) -> AppResult<PathBuf> {
-        let path = ResultExportService::save_binary(
-            &self.settings.general()?.results_directory,
-            &export.stem,
-            "png",
-            &export.png,
-        )?;
-        if let Some(id) = &export.history_id {
-            self.history()?
-                .set_result_file(id, &path)
-                .map_err(|error| AppError::ExportHistoryLink(path.clone(), error))?;
-        }
-        Ok(path)
-    }
-
-    pub async fn submit_document(
+    pub fn save_translated_image(
         &self,
+        directory: &Path,
+        export: &ImageExport,
+    ) -> AppResult<PathBuf> {
+        let path = ResultExportService::save_binary(directory, &export.stem, "png", &export.png)?;
+        self.link_export(path, export.history_id.as_deref())
+    }
+
+    pub fn submit_document(
+        self: &Arc<Self>,
         path: &Path,
         request: DocumentRequest,
         stop: CancellationToken,
+    ) -> impl Future<Output = AppResult<DocumentJob>> + use<> {
+        // A subsequent model edit or history change can precede the first poll.
+        let submitted = self.settings.pool_for_translation(ModuleId::IoTranslate);
+        let allowed = self
+            .settings
+            .general()
+            .map(|s| s.history_retention != bs_core::HistoryRetention::Off);
+        let service = self.clone();
+        let path = path.to_owned();
+        async move {
+            service
+                .start_document(&path, request, stop, allowed?, &submitted?)
+                .await
+        }
+    }
+
+    async fn start_document(
+        self: &Arc<Self>,
+        path: &Path,
+        request: DocumentRequest,
+        stop: CancellationToken,
+        allowed: bool,
+        submitted: &ModelPoolState,
     ) -> AppResult<DocumentJob> {
-        self.settings.pool_for_translation(ModuleId::IoTranslate)?;
         let network = self.network()?;
-        let history = self.history()?;
         let queue = self.documents.get_or_init(|| {
-            DocumentJobQueue::new(
+            let service = Arc::downgrade(self);
+            DocumentJobQueue::with_history_writer(
                 self.paths.clone(),
                 self.settings.clone(),
                 network.router.clone(),
                 network.ocr.clone(),
-                history,
+                move |entry, retention| {
+                    service
+                        .upgrade()
+                        .map_or(bs_docs::HistoryWrite::Finished(false), |service| {
+                            service.document_history(entry, retention)
+                        })
+                },
             )
         });
-        Ok(queue.submit_file(path, request, stop).await?)
+        Ok(queue
+            .submit_snapshot(path, request, stop, allowed, submitted)
+            .await?)
     }
 
     pub fn cancel_document(&self, job: &str) {

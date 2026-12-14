@@ -18,6 +18,7 @@ export global IoFiles {
     in-out property <bool> show-original;
     in-out property <float> zoom: 1;
     in property <string> image-source;
+    in property <bool> has-overflow;
     in property <string> image-status;
     in property <bool> document-can-submit: true;
     in property <bool> has-completed;
@@ -48,7 +49,7 @@ component PathChooser inherits PopupWindow {
     height: 104px;
     Card { VerticalLayout {
         padding: 12px; spacing: 6px;
-        entry := SettingInput { placeholder-text: I18n.t("文件路径", "File path"); accepted => { IoFiles.choose-path(self.text, root.for-image); root.close(); } }
+        entry := SettingInput { field-label: self.placeholder-text; placeholder-text: I18n.t("文件路径", "File path"); accepted => { IoFiles.choose-path(self.text, root.for-image); root.close(); } }
         ActionButton { label: I18n.t("打开文件", "Open file"); primary: true; enabled: entry.text != "";
             activated => { IoFiles.choose-path(entry.text, root.for-image); root.close(); }
         }
@@ -121,6 +122,10 @@ component DropCard inherits Card {
     }
 }
 
+component ImageAction inherits IconChoiceButton {
+    if root.icon-only: Tooltip { text: @markdown("\{root.label}"); }
+}
+
 component SmoothPreview inherits Image {
     in property <image> full-image;
     private property <{frame: image, w: int, h: int}> request: {
@@ -142,23 +147,36 @@ export component ImageTranslationView inherits VerticalLayout {
     if IoFiles.image-selected: Card { vertical-stretch: 1;
         VerticalLayout { padding: 12px; spacing: 10px;
             toolbar := Rectangle {
+                private property <bool> compact: self.width < (I18n.english ? 640px : 540px);
                 private property <bool> wrap-actions: modes.preferred-width + actions.preferred-width + 8px > self.width;
                 height: wrap-actions ? 72px : 34px;
-                modes := TabStrip { x: 0px; y: 0px; width: self.preferred-width;
+                modes := TabStrip { x: 0px; y: 0px; width: self.preferred-width; height: 34px;
                     SegmentedTab { compact: true; label: I18n.t("原位译图", "Translated"); selected: !IoFiles.show-original; enabled: IoFiles.has-image; activated => { IoFiles.show-original = false; } }
                     SegmentedTab { compact: true; label: I18n.t("原图", "Original"); selected: IoFiles.show-original; enabled: IoFiles.original-image.width > 0; activated => { IoFiles.show-original = true; } }
                 }
                 actions := HorizontalLayout {
                     x: toolbar.width - self.width; y: toolbar.wrap-actions ? 37px : 0px;
                     width: self.preferred-width; height: Metrics.h-md; spacing: 4px;
-                    IconChoiceButton { icon-only: toolbar.width < 510px; glyph: Glyph.ocr-scan; label: I18n.t("提取文字", "Extract text"); enabled: IoFiles.image-source != ""; activated => { IoFiles.extract-text(); } }
-                    CopyButton { icon-only: toolbar.width < 510px; label: I18n.t("复制图片", "Copy image"); enabled: root.preview.width > 0; copy-requested => { return IoFiles.copy-image(); } }
-                    IconChoiceButton { icon-only: toolbar.width < 510px; glyph: Glyph.save; label: I18n.t("保存图片", "Save image"); enabled: root.preview.width > 0; activated => { IoFiles.save-image(); } }
-                    IconChoiceButton { icon-only: toolbar.width < 510px; glyph: Glyph.pin; label: I18n.t("钉图", "Pin"); enabled: IoFiles.has-image; activated => { IoFiles.pin-image(); } }
-                    IconChoiceButton { icon-only: toolbar.width < 510px; glyph: IoFiles.image-busy ? Glyph.close : Glyph.retry; label: IoFiles.image-busy ? I18n.t("取消", "Cancel") : I18n.t("重新翻译", "Retry");
+                    ImageAction { icon-only: toolbar.compact; glyph: Glyph.ocr-scan; label: IoFiles.has-overflow ? I18n.t("完整译文", "Full text") : I18n.t("提取文字", "Extract text"); enabled: IoFiles.image-source != ""; activated => { IoFiles.extract-text(); } }
+                    CopyButton {
+                        icon-only: toolbar.compact; label: I18n.t("复制图片", "Copy image");
+                        enabled: root.preview.width > 0;
+                        private property <image> frame: root.preview;
+                        changed frame => { self.reset-feedback(); }
+                        if toolbar.compact: Tooltip { text: @markdown("\{parent.label}"); }
+                        copy-requested => { return IoFiles.copy-image(); }
+                    }
+                    ImageAction { icon-only: toolbar.compact; glyph: Glyph.save; label: I18n.t("另存为", "Save as"); enabled: root.preview.width > 0; activated => { IoFiles.save-image(); } }
+                    ImageAction { icon-only: toolbar.compact; glyph: Glyph.pin; label: I18n.t("钉图", "Pin"); enabled: IoFiles.has-image; activated => { IoFiles.pin-image(); } }
+                    ImageAction { icon-only: toolbar.compact; glyph: IoFiles.image-busy ? Glyph.close : Glyph.retry; label: IoFiles.image-busy ? I18n.t("取消", "Cancel") : I18n.t("重新翻译", "Retry");
                         enabled: IoFiles.image-busy || root.can-translate; activated => { IoFiles.translate-image(); } }
-                    IconChoiceButton { icon-only: toolbar.width < 510px; glyph: Glyph.swap-image; label: I18n.t("换一张", "Clear"); activated => { IoFiles.clear-image(); } }
+                    ImageAction { icon-only: toolbar.compact; glyph: Glyph.swap-image; label: I18n.t("换一张", "Clear"); activated => { IoFiles.clear-image(); } }
                 }
+            }
+            if IoFiles.image-busy || IoFiles.image-status != "": Hint {
+                text: IoFiles.image-busy ? I18n.t("正在识别与翻译…", "Recognizing and translating…")
+                    : IoFiles.image-status;
+                color: Palette.ink;
             }
             canvas := Rectangle { vertical-stretch: 1; clip: true; background: Palette.canvas; border-radius: 8px;
                 private property <length> natural-w: root.preview.width * 1phx;
@@ -175,12 +193,6 @@ export component ImageTranslationView inherits VerticalLayout {
                         y: (max(scroll.visible-height, scroll.content-height) - self.height) / 2;
                         width: canvas.image-w; height: canvas.image-h; full-image: root.preview;
                     }
-                }
-                if IoFiles.image-busy || IoFiles.image-status != "": Rectangle {
-                    x: 12px; y: 12px; width: min(parent.width - 24px, status.preferred-width + 20px); height: 29px;
-                    background: Palette.paper; border-radius: 8px; border-width: 1px; border-color: Palette.line-strong;
-                    status := Hint { x: 10px; width: parent.width - 20px; height: parent.height; vertical-alignment: center;
-                        overflow: elide; text: IoFiles.image-busy ? I18n.t("正在识别与翻译…", "Recognizing and translating…") : IoFiles.image-status; }
                 }
                 if root.preview.width > 0: Rectangle {
                     x: parent.width - self.width - 12px; y: parent.height - self.height - 12px;
@@ -219,11 +231,11 @@ export component DocumentTranslationView inherits VerticalLayout {
                         VerticalLayout { alignment: center; Badge { label: job.format; } }
                         Text { text: job.name; min-width: 0px; horizontal-stretch: 1; font-size: 15px; color: Palette.ink; vertical-alignment: center; overflow: elide; }
                         if !job.failed: VerticalLayout { alignment: center; Badge { label: job.status; ready: job.complete; } }
-                        if job.failed: VerticalLayout { alignment: center; Badge { label: I18n.t("失败", "Failed"); } }
-                        if job.pending: ActionButton { label: I18n.t("开始翻译", "Translate"); enabled: root.can-translate && IoFiles.document-can-submit; activated => { IoFiles.submit-document(job.ticket); } }
-                        if job.busy: ChoiceButton { label: I18n.t("取消", "Cancel"); enabled: !job.cancelling; activated => { IoFiles.cancel-document(job.ticket); } }
-                        if job.complete: ActionButton { label: I18n.t("打开译文", "Open translation"); activated => { IoFiles.open-document(job.ticket); } }
-                        if !job.busy: ChoiceButton { label: I18n.t("移除", "Remove"); activated => { IoFiles.remove-document(job.ticket); } }
+                        if job.failed: VerticalLayout { alignment: center; Badge { label: I18n.t("失败", "Failed"); warning: true; } }
+                        if job.pending: ActionButton { label: job.failed ? I18n.t("重试", "Retry") : I18n.t("开始翻译", "Translate"); enabled: root.can-translate && IoFiles.document-can-submit; accessible-description: job.name; activated => { IoFiles.submit-document(job.ticket); } }
+                        if job.busy: ChoiceButton { label: I18n.t("取消", "Cancel"); enabled: !job.cancelling; accessible-description: job.name; activated => { IoFiles.cancel-document(job.ticket); } }
+                        if job.complete: ActionButton { label: I18n.t("打开译文", "Open translation"); accessible-description: job.name; activated => { IoFiles.open-document(job.ticket); } }
+                        if !job.busy: ChoiceButton { label: I18n.t("移除", "Remove"); accessible-description: job.name; activated => { IoFiles.remove-document(job.ticket); } }
                     }
                     if job.failed: Hint { text: job.status; color: Palette.danger; }
                 }

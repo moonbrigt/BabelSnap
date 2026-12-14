@@ -1,4 +1,7 @@
 use std::sync::Arc;
+mod overlay;
+use bs_capture::overlay_ui::COMMANDS;
+pub(crate) use overlay::Bindings;
 
 use bs_core::{
     CaptureSettings, GeneralSettings, LabsState, ModuleId, SelectionSettings, SelectionTriggerMode,
@@ -20,39 +23,38 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shortcut {
     Capture,
-    QuickPin,
+    Overlay(usize),
     SilentOcr,
     Selection,
 }
 
-const CAPTURE_SHORTCUTS: [(Shortcut, Mode); 3] = [
+const CAPTURE_SHORTCUTS: [(Shortcut, Mode); 2] = [
     (Shortcut::Capture, Mode::Normal),
-    (Shortcut::QuickPin, Mode::QuickPin),
     (Shortcut::SilentOcr, Mode::SilentOcr),
 ];
-const ALL: [Shortcut; 4] = [
-    Shortcut::Capture,
-    Shortcut::QuickPin,
-    Shortcut::SilentOcr,
-    Shortcut::Selection,
-];
+const ALL: [Shortcut; 3] = [Shortcut::Capture, Shortcut::SilentOcr, Shortcut::Selection];
 
 impl Shortcut {
     fn optional(self) -> bool {
-        matches!(self, Self::QuickPin | Self::SilentOcr)
+        matches!(self, Self::Overlay(_) | Self::SilentOcr)
     }
 
     fn title(self, en: bool) -> &'static str {
         match self {
             Self::Capture => tr(en, "截图", "Capture"),
-            Self::QuickPin => tr(en, "快速钉图", "Quick pin"),
+            Self::Overlay(i) => COMMANDS[i].title(en),
             Self::SilentOcr => tr(en, "静默截图 OCR", "Silent Screenshot OCR"),
             Self::Selection => tr(en, "划词翻译", "Selection translation"),
         }
     }
 
     pub(crate) fn record(self, bridge: &Bridge, ui: &MainWindow, text: &str) {
-        match crate::hotkey_recorder::shortcut(text) {
+        let key = if matches!(self, Self::Overlay(_)) && matches!(text, "\r" | "\n") {
+            Ok("Enter".to_owned())
+        } else {
+            crate::hotkey_recorder::shortcut(text)
+        };
+        match key {
             Ok(key) if !key.is_empty() || self.optional() => {
                 bridge.send(ui, Command::SetShortcut(self, key));
             }
@@ -64,7 +66,10 @@ impl Shortcut {
         let value = text.into();
         match self {
             Self::Capture => ui.set_capture_warning(value),
-            Self::QuickPin => ui.set_quick_pin_warning(value),
+            Self::Overlay(i) => {
+                ui.set_overlay_warning_index(i as i32);
+                ui.set_overlay_warning(value);
+            }
             Self::SilentOcr => ui.set_silent_ocr_warning(value),
             Self::Selection => ui.set_selection_warning(value),
         }
@@ -97,7 +102,7 @@ pub(crate) fn paint_status(
     if let Some(registered) = registered {
         match shortcut {
             Shortcut::Capture => ui.set_capture_registered(registered),
-            Shortcut::QuickPin => ui.set_quick_pin_registered(registered),
+            Shortcut::Overlay(_) => {}
             Shortcut::SilentOcr => ui.set_silent_ocr_registered(registered),
             Shortcut::Selection => ui.set_selection_registered(registered),
         }
@@ -128,7 +133,7 @@ impl Config {
     fn key(&self, shortcut: Shortcut) -> Option<&str> {
         match shortcut {
             Shortcut::Capture => Some(self.capture.hotkey.as_str()),
-            Shortcut::QuickPin => self.capture.quick_pin_hotkey.as_deref(),
+            Shortcut::Overlay(_) => None,
             Shortcut::SilentOcr => self.general.silent_ocr_hotkey.as_deref(),
             Shortcut::Selection => Some(self.selection.hotkey.as_str()),
         }
@@ -144,7 +149,8 @@ impl Config {
 
     fn active_key(&self, shortcut: Shortcut) -> Option<&str> {
         let enabled = match shortcut {
-            Shortcut::Capture | Shortcut::QuickPin => self.labs.is_enabled(ModuleId::Capture),
+            Shortcut::Capture => self.labs.is_enabled(ModuleId::Capture),
+            Shortcut::Overlay(_) => false,
             Shortcut::SilentOcr => self.labs.is_enabled(ModuleId::SilentOcr),
             Shortcut::Selection => self.selection_active(),
         };
@@ -152,23 +158,33 @@ impl Config {
     }
 
     pub fn conflict(&self, shortcut: Shortcut, key: &str) -> Option<Shortcut> {
-        let key = parse_hotkey(key).ok()?;
-        ALL.into_iter().find(|other| {
+        let key = match shortcut {
+            Shortcut::Overlay(_) => overlay::parse(key)?,
+            _ => parse_hotkey(key).ok()?,
+        };
+        let global = ALL.into_iter().find(|other| {
             *other != shortcut
                 && self
                     .active_key(*other)
                     .and_then(|key| parse_hotkey(key).ok())
                     .as_ref()
                     == Some(&key)
-        })
+        });
+        if global.is_some() || !self.labs.is_enabled(ModuleId::Capture) {
+            return global;
+        }
+        let bindings = Bindings::resolve(&self.capture, |_| None);
+        bindings.owner(&key, shortcut)
     }
 }
 
 pub(crate) trait Host: Default {
+    const EARLY_INPUT: bool = false;
     fn register(&mut self, key: &str, callback: HotkeyCallback) -> Result<(), PlatformError>;
 }
 
 impl Host for GlobalHotkeyHost {
+    const EARLY_INPUT: bool = true;
     fn register(&mut self, key: &str, callback: HotkeyCallback) -> Result<(), PlatformError> {
         self.register(1, key, callback)
     }
@@ -197,11 +213,18 @@ impl<H: Host> Registration<H> {
     }
 }
 
+pub(crate) enum InputFocus {
+    Recorder(bool),
+    #[cfg(windows)]
+    Annotation(bool),
+}
+
 pub(crate) struct Registrations<H = GlobalHotkeyHost> {
     slots: [Registration<H>; CAPTURE_SHORTCUTS.len()],
     listen: bool,
     registered_before_recording: [bool; CAPTURE_SHORTCUTS.len()],
-    pub recording: bool,
+    recording: bool,
+    typing: bool,
     pub selection_suspended: bool,
 }
 
@@ -215,15 +238,28 @@ impl<H: Host> Registrations<H> {
             listen,
             registered_before_recording: [false; CAPTURE_SHORTCUTS.len()],
             recording: false,
+            typing: false,
             selection_suspended: false,
         }
     }
 
-    pub fn set_recording(&mut self, recording: bool) {
-        if recording && !self.recording {
+    pub fn suspended(&self) -> bool {
+        self.recording || self.typing
+    }
+
+    /// A focus transition from the recorder to an annotation (or back)
+    /// must not briefly restore keys still owned by the other input.
+    pub fn set_focus(&mut self, focus: InputFocus) -> bool {
+        let was_suspended = self.suspended();
+        match focus {
+            InputFocus::Recorder(active) => self.recording = active,
+            #[cfg(windows)]
+            InputFocus::Annotation(active) => self.typing = active,
+        }
+        if !was_suspended && self.suspended() {
             self.registered_before_recording = std::array::from_fn(|i| self.slots[i].key.is_some());
         }
-        self.recording = recording;
+        was_suspended != self.suspended()
     }
 
     pub fn restore_registered(&mut self, config: &Config, sender: &UnboundedSender<Command>) {
@@ -234,7 +270,10 @@ impl<H: Host> Registrations<H> {
             .zip(registered)
         {
             if was_registered {
-                let _ = slot.sync(config.active_key(shortcut), launch_callback(sender, mode));
+                let _ = slot.sync(
+                    config.active_key(shortcut),
+                    launch_callback::<H>(sender, mode),
+                );
             }
         }
     }
@@ -245,14 +284,15 @@ impl<H: Host> Registrations<H> {
         sender: &UnboundedSender<Command>,
         mut publish: impl FnMut(Shortcut, bool, Option<Warning>),
     ) {
+        let listening = self.listen && !self.suspended();
         for ((shortcut, mode), slot) in CAPTURE_SHORTCUTS.into_iter().zip(&mut self.slots) {
-            let key = if self.listen && !self.recording {
+            let key = if listening {
                 config.active_key(shortcut)
             } else {
                 None
             };
             let warning = slot
-                .sync(key, launch_callback(sender, mode))
+                .sync(key, launch_callback::<H>(sender, mode))
                 .err()
                 .map(|error| {
                     let key = key.unwrap_or_default();
@@ -266,6 +306,15 @@ impl<H: Host> Registrations<H> {
     }
 
     pub fn probe(&self, config: &Config, shortcut: Shortcut, key: &str) -> Result<(), Warning> {
+        if let Shortcut::Overlay(i) = shortcut {
+            if i >= COMMANDS.len() || (!key.is_empty() && overlay::parse(key).is_none()) {
+                return Err(Warning::Invalid);
+            }
+            return match config.conflict(shortcut, key) {
+                Some(other) => Err(Warning::Duplicate(other)),
+                None => Ok(()),
+            };
+        }
         let candidate = if key.is_empty() && shortcut.optional() {
             return Ok(());
         } else {
@@ -280,7 +329,7 @@ impl<H: Host> Registrations<H> {
                 .and_then(|old| parse_hotkey(old).ok())
                 .as_ref()
                 == Some(&candidate)
-                && !self.recording
+                && !self.suspended()
         {
             return Ok(());
         }
@@ -290,10 +339,11 @@ impl<H: Host> Registrations<H> {
     }
 }
 
-fn launch_callback(sender: &UnboundedSender<Command>, mode: Mode) -> HotkeyCallback {
+fn launch_callback<H: Host>(sender: &UnboundedSender<Command>, mode: Mode) -> HotkeyCallback {
     let sender = sender.clone();
     Arc::new(move |_| {
-        let _ = sender.send(Command::LaunchCapture(mode));
+        let launch = crate::capture::Launch::start(H::EARLY_INPUT.then_some(mode));
+        let _ = sender.send(Command::LaunchCapture(mode, launch));
     })
 }
 
@@ -372,6 +422,95 @@ mod tests {
     }
 
     #[test]
+    fn internal_recording_never_probes_global_ownership_and_checks_conflicts_by_scope() {
+        let mut config = config();
+        let registrations = Registrations::<MockHost>::new(true);
+        let local =
+            |name| Shortcut::Overlay(COMMANDS.iter().position(|cmd| cmd.id == name).unwrap());
+        let ocr = local("ocr");
+        for (key, conflicting) in [
+            ("alt+control+a", Shortcut::Capture),
+            ("control+alt+o", Shortcut::SilentOcr),
+            ("ctrl+alt+u", Shortcut::Selection),
+            ("Ctrl+S", local("save")),
+            ("Enter", local("copy")),
+            ("Ctrl+Shift+Z", local("redo")),
+        ] {
+            assert!(matches!(registrations.probe(&config,ocr,key),
+                Err(Warning::Duplicate(owner)) if owner == conflicting));
+        }
+        // A key owned outside BabelSnap must not be temporarily registered by a
+        // local assignment (the mock would reject a second global owner).
+        let mut os = MockHost::default();
+        os.register("F6", Arc::new(|_| {})).unwrap();
+        assert!(registrations.probe(&config, ocr, "F6").is_ok());
+        assert!(matches!(
+            registrations.probe(&config, Shortcut::Capture, "F6"),
+            Err(Warning::Registration(..))
+        ));
+        config.labs = config.labs.with_toggle(ModuleId::SilentOcr, false);
+        assert!(registrations.probe(&config, ocr, "Ctrl+Alt+O").is_ok());
+        config
+            .capture
+            .overlay_shortcuts
+            .insert("save".into(), String::new());
+        assert!(registrations.probe(&config, ocr, "Ctrl+S").is_ok());
+        assert!(registrations.probe(&config, ocr, "").is_ok());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn annotation_focus_yields_typing_and_copy_keys_without_resuming_an_active_recorder() {
+        let mut config = config();
+        config.capture.hotkey = "A".into();
+        config
+            .capture
+            .overlay_shortcuts
+            .insert("copy".into(), String::new());
+        config.general.silent_ocr_hotkey = Some("Ctrl+C".into());
+        let (sender, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut registrations = Registrations::<MockHost>::new(true);
+        registrations.sync(&config, &sender, |_, active, _| assert!(active));
+        assert!(registrations.set_focus(InputFocus::Annotation(true)));
+        registrations.sync(&config, &sender, |_, active, _| assert!(!active));
+        REGISTERED.with_borrow(|r| assert!(r.is_empty()));
+        assert!(!registrations.set_focus(InputFocus::Recorder(true)));
+        assert!(!registrations.set_focus(InputFocus::Annotation(false)));
+        registrations.sync(&config, &sender, |_, active, _| assert!(!active));
+        assert!(registrations.set_focus(InputFocus::Recorder(false)));
+        registrations.restore_registered(&config, &sender);
+        registrations.sync(&config, &sender, |_, active, _| assert!(active));
+        REGISTERED.with_borrow(|r| assert!(r.contains_key("A") && r.contains_key("Ctrl+C")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_global_hotkey_is_released_during_text_focus_and_reclaimed_afterwards() {
+        let mut config = config();
+        let key = "Ctrl+Alt+Shift+F21";
+        config.capture.hotkey = key.into();
+        config.general.silent_ocr_hotkey = None;
+        let (sender, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let claimed = || {
+            GlobalHotkeyHost::default()
+                .register(19, key, Arc::new(|_| {}))
+                .is_err()
+        };
+        let mut registrations = Registrations::<GlobalHotkeyHost>::new(true);
+        registrations.sync(&config, &sender, |_, _, warning| assert!(warning.is_none()));
+        assert!(claimed());
+        assert!(registrations.set_focus(InputFocus::Annotation(true)));
+        registrations.sync(&config, &sender, |_, active, _| assert!(!active));
+        assert!(!claimed());
+        assert!(registrations.set_focus(InputFocus::Annotation(false)));
+        registrations.restore_registered(&config, &sender);
+        registrations.sync(&config, &sender, |_, _, warning| assert!(warning.is_none()));
+        assert!(claimed());
+        drop(registrations);
+        assert!(!claimed());
+    }
+
+    #[test]
     fn cancelling_recording_preserves_silent_ocr_hotkey_ownership() {
         let mut config = config();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -395,18 +534,18 @@ mod tests {
             }
         };
         registrations.sync(&config, &sender, check_owners);
-        registrations.set_recording(true);
+        assert!(registrations.set_focus(InputFocus::Recorder(true)));
         registrations.sync(&config, &sender, |_, active, _| assert!(!active));
 
         // Esc ends recording without changing the stored shortcuts.
-        registrations.set_recording(false);
+        assert!(registrations.set_focus(InputFocus::Recorder(false)));
         registrations.restore_registered(&config, &sender);
         registrations.sync(&config, &sender, check_owners);
 
         REGISTERED.with_borrow(|r| r[&config.capture.hotkey](1));
         assert!(matches!(
             receiver.try_recv(),
-            Ok(Command::LaunchCapture(Mode::SilentOcr))
+            Ok(Command::LaunchCapture(Mode::SilentOcr, _))
         ));
     }
 
@@ -431,14 +570,23 @@ mod tests {
         REGISTERED.with_borrow(|r| r["Ctrl+Alt+O"](1));
         assert!(matches!(
             receiver.try_recv(),
-            Ok(Command::LaunchCapture(Mode::SilentOcr))
+            Ok(Command::LaunchCapture(Mode::SilentOcr, _))
         ));
         config.labs = config.labs.with_toggle(ModuleId::Capture, true);
         sync(&config);
-        assert_eq!(keys(), ["Ctrl+Alt+A", "Ctrl+Alt+O", "Ctrl+Alt+P"]);
+        assert_eq!(keys(), ["Ctrl+Alt+A", "Ctrl+Alt+O"]);
+        assert_eq!(
+            config.conflict(Shortcut::Capture, "Ctrl+Alt+P"),
+            Some(Shortcut::Overlay(
+                bs_capture::overlay_ui::command_index(bs_capture::overlay_ui::Button::Action(
+                    bs_capture::overlay_ui::Action::Pin
+                ))
+                .unwrap()
+            ))
+        );
         config.labs = config.labs.with_toggle(ModuleId::SilentOcr, false);
         sync(&config);
-        assert_eq!(keys(), ["Ctrl+Alt+A", "Ctrl+Alt+P"]);
+        assert_eq!(keys(), ["Ctrl+Alt+A"]);
         config.labs = config
             .labs
             .with_toggle(ModuleId::SilentOcr, true)

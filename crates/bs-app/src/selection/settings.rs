@@ -29,7 +29,14 @@ impl Change {
     pub fn save(self, service: &AppService) -> AppResult<()> {
         let mut s = service.settings.selection()?;
         match self {
-            Self::Pause(v) => s.is_paused = v,
+            Self::Pause(v) => {
+                // Older settings have a separate enabled flag. Only explicit resume
+                // may re-enable listening. Editing a shortcut or blacklist must not.
+                if !v {
+                    s.enabled = true;
+                }
+                s.is_paused = v;
+            }
             Self::Mode(v) => s.mode = v,
             Self::Modifier(v) => s.hold_modifier = v,
             Self::Hotkey(v) => s.hotkey = v,
@@ -49,13 +56,16 @@ pub(crate) fn paint_settings(ui: &MainWindow, s: &SelectionSettings) {
             .position(|v| *v == s.hold_modifier)
             .unwrap_or_default() as i32,
     );
-    ui.set_selection_paused(s.is_paused);
+    ui.set_selection_paused(!listening(s));
     ui.set_selection_hotkey(s.hotkey.as_str().into());
     ui.set_selection_blacklist(list(
         s.blacklisted_processes
             .iter()
             .map(|v| SharedString::from(v.as_str())),
     ));
+}
+pub(super) fn listening(settings: &SelectionSettings) -> bool {
+    settings.enabled && !settings.is_paused
 }
 impl Bridge {
     fn selection_change(&self, ui: &MainWindow, c: Change) {

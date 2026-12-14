@@ -411,6 +411,9 @@ fn drive(region: IntRect, screen: IntRect, automatic: bool, fixture: &Fixture) -
         region,
         &std::env::temp_dir(),
         true,
+        false,
+        SessionGuard::default(),
+        inspect_scroll,
     );
     input.join().unwrap();
     let Outcome::Complete(session) = result.unwrap() else {

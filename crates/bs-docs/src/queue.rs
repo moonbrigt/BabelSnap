@@ -8,9 +8,9 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use bs_core::{CoreError, HistorySourceKind, ModuleId, NewHistoryEntry};
-use bs_ocr::OcrPoolRouter;
-use bs_providers::{TranslationRequest, TranslationRouter};
+use bs_core::{CoreError, HistoryRetention, HistorySourceKind, ModuleId, NewHistoryEntry};
+use bs_ocr::{OcrPoolRouter, TranslationOcrTarget};
+use bs_providers::{ProviderError, TranslationRequest, TranslationRouter};
 use bs_storage::{
     AppDataPaths, JsonSettingsStore, ResultExportService, SqliteHistoryStore, sanitize_result_stem,
 };
@@ -67,6 +67,13 @@ pub struct DocumentJob {
     pub progress: watch::Receiver<DocumentJobProgress>,
 }
 
+/// A document is available as soon as it has been exported. A deferred
+/// history failure can still update its progress after completion.
+pub enum HistoryWrite {
+    Finished(bool),
+    Pending(tokio::sync::oneshot::Receiver<bool>),
+}
+
 pub struct DocumentJobQueue {
     inner: Arc<Queue>,
 }
@@ -76,7 +83,7 @@ struct Queue {
     settings: Arc<JsonSettingsStore>,
     router: Arc<TranslationRouter>,
     ocr: Arc<OcrPoolRouter>,
-    history: Arc<SqliteHistoryStore>,
+    write_history: Box<dyn Fn(NewHistoryEntry, HistoryRetention) -> HistoryWrite + Send + Sync>,
     slots: Arc<Semaphore>,
     worker: Semaphore,
     active: Mutex<HashMap<String, ActiveJob>>,
@@ -95,13 +102,34 @@ impl DocumentJobQueue {
         ocr: Arc<OcrPoolRouter>,
         history: Arc<SqliteHistoryStore>,
     ) -> Self {
+        Self::with_history_writer(paths, settings, router, ocr, move |entry, retention| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            HistoryWrite::Finished(history.record(&entry, retention, now).is_ok())
+        })
+    }
+
+    /// Invoked only after the file is published. A rejected write reports a
+    /// warning and must not turn a successful export into a failed job.
+    pub fn with_history_writer(
+        paths: AppDataPaths,
+        settings: Arc<JsonSettingsStore>,
+        router: Arc<TranslationRouter>,
+        ocr: Arc<OcrPoolRouter>,
+        write_history: impl Fn(NewHistoryEntry, HistoryRetention) -> HistoryWrite
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         Self {
             inner: Arc::new(Queue {
                 paths,
                 settings,
                 router,
                 ocr,
-                history,
+                write_history: Box::new(write_history),
                 slots: Arc::new(Semaphore::new(MAX_DOCUMENT_JOBS)),
                 worker: Semaphore::new(1),
                 active: Mutex::new(HashMap::new()),
@@ -112,8 +140,40 @@ impl DocumentJobQueue {
     pub async fn submit_file(
         &self,
         source: &Path,
+        request: DocumentRequest,
+        stop: CancellationToken,
+    ) -> Result<DocumentJob, DocsError> {
+        self.submit_file_with_history(source, request, stop, true)
+            .await
+    }
+
+    /// The caller may only narrow recording eligibility. Recheck at staging
+    /// and publication even if history was enabled when the command arrived.
+    pub async fn submit_file_with_history(
+        &self,
+        source: &Path,
+        request: DocumentRequest,
+        stop: CancellationToken,
+        allowed_at_submission: bool,
+    ) -> Result<DocumentJob, DocsError> {
+        check_cancel(&stop)?;
+        let submitted = self
+            .inner
+            .settings
+            .pool_for_translation(ModuleId::IoTranslate)?;
+        self.submit_snapshot(source, request, stop, allowed_at_submission, &submitted)
+            .await
+    }
+
+    /// Keep the caller's original service selection across deferred staging.
+    /// The live pool can veto the job, but cannot supply a replacement target.
+    pub async fn submit_snapshot(
+        &self,
+        source: &Path,
         mut request: DocumentRequest,
         stop: CancellationToken,
+        allowed_at_submission: bool,
+        submitted: &bs_core::ModelPoolState,
     ) -> Result<DocumentJob, DocsError> {
         let queue = &self.inner;
         check_cancel(&stop)?;
@@ -129,15 +189,29 @@ impl DocumentJobQueue {
             "pdf" => None,
             _ => return Err(DocsError::DocumentFormat),
         };
-        let pool = queue.settings.pool_for_translation(ModuleId::IoTranslate)?;
-        let model_id = request.model_id.get_or_insert(
-            pool.resolve_module_translation(ModuleId::IoTranslate)
-                .ok_or(CoreError::InvalidBinding)?
-                .asset
-                .id
-                .clone(),
-        );
-        let model_name = pool.asset(model_id)?.name.clone();
+        let module = ModuleId::IoTranslate;
+        let current = queue.settings.pool_for_translation(module)?;
+        let route = submitted
+            .resolve_module_translation(module)
+            .ok_or(CoreError::InvalidBinding)?;
+        let model_id = request
+            .model_id
+            .get_or_insert_with(|| route.asset.id.clone());
+        let model = submitted.asset(model_id)?.clone();
+        if current.resolve_module_translation(module) != Some(route)
+            || current.asset(model_id)? != &model
+        {
+            return Err(DocsError::Cancelled);
+        }
+        // A text-only PDF can proceed without OCR. If there are images, never
+        // adopt a service that was unavailable or unconfirmed at submission.
+        let ocr_target = if office.is_none() {
+            TranslationOcrTarget::capture(submitted, module)
+        } else {
+            None
+        };
+        let history_enabled = allowed_at_submission
+            && queue.settings.general()?.history_retention != HistoryRetention::Off;
         let slot = queue
             .slots
             .clone()
@@ -193,7 +267,9 @@ impl DocumentJobQueue {
             extension,
             office,
             stem,
-            model_name,
+            model,
+            ocr_target,
+            history_enabled,
         };
         tokio::spawn(async move {
             let _slot = slot;
@@ -275,12 +351,15 @@ struct Job {
     extension: String,
     office: Option<OfficeFormat>,
     stem: String,
-    model_name: String,
+    model: bs_core::ModelAsset,
+    ocr_target: Option<TranslationOcrTarget>,
+    history_enabled: bool,
 }
 
 impl Job {
     async fn finish(self) {
         let result = self.run().await;
+        let mut pending = None;
         let cleanup_warning = self.workspace.close().is_err();
         let id = self.progress.borrow().job_id.clone();
         self.progress.send_modify(|state| {
@@ -290,7 +369,10 @@ impl Job {
                     state.stage = DocumentStage::Completed;
                     state.completed_units = state.total_units;
                     state.output_path = Some(path);
-                    state.history_warning = warning;
+                    match warning {
+                        HistoryWrite::Finished(saved) => state.history_warning = !saved,
+                        HistoryWrite::Pending(receipt) => pending = Some(receipt),
+                    }
                 }
                 Err(DocsError::Cancelled) => state.stage = DocumentStage::Cancelled,
                 Err(error) => {
@@ -304,9 +386,17 @@ impl Job {
             .lock()
             .expect("document queue lock")
             .remove(&id);
+        if let Some(receipt) = pending {
+            let progress = self.progress;
+            tokio::spawn(async move {
+                if !receipt.await.unwrap_or(false) {
+                    progress.send_modify(|state| state.history_warning = true);
+                }
+            });
+        }
     }
 
-    async fn run(&self) -> Result<(PathBuf, bool), DocsError> {
+    async fn run(&self) -> Result<(PathBuf, HistoryWrite), DocsError> {
         let _worker = tokio::select! {
             biased;
             () = self.stop.cancelled() => return Err(DocsError::Cancelled),
@@ -320,7 +410,7 @@ impl Job {
             target_language: self.request.target_language.clone(),
             source_text: String::new(),
             translated_text: String::new(),
-            translation_model: self.model_name.clone(),
+            translation_model: self.model.name.clone(),
             ocr_engine_name: None,
             latency_ms: 0,
             result_file_path: None,
@@ -367,35 +457,9 @@ impl Job {
         let stop = self.stop.clone();
         let stem = format!("{}_translated", self.stem);
         let extension = self.extension.clone();
+        let history_enabled = self.history_enabled;
         tokio::task::spawn_blocking(move || {
-            let settings = queue.settings.general()?;
-            check_cancel(&stop)?;
-            let path = ResultExportService::save_file(
-                &settings.results_directory,
-                &stem,
-                &extension,
-                &output,
-                || stop.is_cancelled(),
-            )
-            .map_err(|error| match error {
-                bs_storage::StorageError::Io(ref io)
-                    if io.kind() == std::io::ErrorKind::Interrupted && stop.is_cancelled() =>
-                {
-                    DocsError::Cancelled
-                }
-                error => error.into(),
-            })?;
-            // The file is published. Finish linking it to history when cancellation comes late.
-            history.result_file_path = Some(path.clone());
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64;
-            let warning = queue
-                .history
-                .record(&history, settings.history_retention, now)
-                .is_err();
-            Ok((path, warning))
+            queue.publish(&stem, &extension, &output, &stop, history_enabled, history)
         })
         .await?
     }
@@ -406,7 +470,13 @@ impl Job {
         history: &mut NewHistoryEntry,
     ) -> Result<String, DocsError> {
         let request = self.translation_request(text.to_owned());
-        let reply = cancellable(&self.stop, self.queue.router.translate(&request)).await?;
+        let reply = cancellable(
+            &self.stop,
+            self.queue
+                .router
+                .translate_with_model(&request, &self.model),
+        )
+        .await?;
         history.source_language = reply.detected_source_language;
         add_text(&mut history.source_text, text);
         add_text(&mut history.translated_text, &reply.translated_text);
@@ -430,7 +500,11 @@ impl Job {
         request: TranslationRequest,
         detected: &OnceLock<String>,
     ) -> Result<String, DocsError> {
-        let reply = self.queue.router.translate(&request).await?;
+        let reply = self
+            .queue
+            .router
+            .translate_with_model(&request, &self.model)
+            .await?;
         if index == 0 {
             let _ = detected.set(reply.detected_source_language);
         }
@@ -450,6 +524,14 @@ impl Job {
             })
             .await?;
         let total = data.units.len() + data.images.len();
+        if !data.images.is_empty() {
+            let target = self.ocr_target.as_ref().ok_or_else(|| {
+                ProviderError::Validation(
+                    "提交时未确认 OCR 服务，请确认识别设置后重新提交文档".into(),
+                )
+            })?;
+            target.verify(&self.queue.settings)?;
+        }
         self.update(DocumentStage::Translating, 0, total);
         let mut done = 0;
         for unit in &mut data.units {
@@ -467,10 +549,16 @@ impl Job {
                 .decode(image.png)
                 .map_err(|_| DocsError::PdfExtract)?;
             match images
-                .translate_pdf_image(bytes, &self.request, &self.stop)
+                .translate_pdf_image(
+                    bytes,
+                    &self.request,
+                    &self.model,
+                    self.ocr_target.as_ref().ok_or(CoreError::InvalidBinding)?,
+                    &self.stop,
+                )
                 .await
             {
-                Ok(picture) => {
+                Ok((picture, continuation)) => {
                     history.ocr_engine_name = Some(picture.ocr_name);
                     history.source_language = picture.detected_source_language;
                     add_text(&mut history.source_text, &picture.source_text);
@@ -478,6 +566,7 @@ impl Job {
                     replacements.push(PdfImage {
                         id: image.id,
                         png: STANDARD.encode(picture.translated_png),
+                        continuation,
                     });
                 }
                 Err(DocsError::NoImageText) => {}
@@ -512,9 +601,64 @@ impl Job {
     }
 }
 
+impl Queue {
+    fn publish(
+        &self,
+        stem: &str,
+        extension: &str,
+        output: &Path,
+        stop: &CancellationToken,
+        history_enabled: bool,
+        mut history: NewHistoryEntry,
+    ) -> Result<(PathBuf, HistoryWrite), DocsError> {
+        let settings = self.settings.general()?;
+        check_cancel(stop)?;
+        let path = ResultExportService::save_file(
+            &settings.results_directory,
+            stem,
+            extension,
+            output,
+            || stop.is_cancelled(),
+        )
+        .map_err(|error| match error {
+            bs_storage::StorageError::Io(ref io)
+                if io.kind() == std::io::ErrorKind::Interrupted && stop.is_cancelled() =>
+            {
+                DocsError::Cancelled
+            }
+            error => error.into(),
+        })?;
+        // The file is published. Finish linking it to history when cancellation comes late.
+        history.result_file_path = Some(path.clone());
+        let write = self.published_history(
+            history_enabled && settings.history_retention != HistoryRetention::Off,
+            history,
+        );
+        Ok((path, write))
+    }
+
+    fn published_history(&self, allowed: bool, history: NewHistoryEntry) -> HistoryWrite {
+        // Copy and sync may take seconds. A change to Off during that time
+        // must not be bypassed by the settings used to choose the directory.
+        if !allowed {
+            return HistoryWrite::Finished(true);
+        }
+        match self.settings.general() {
+            Ok(settings) if settings.history_retention == HistoryRetention::Off => {
+                HistoryWrite::Finished(true)
+            }
+            Ok(settings) => (self.write_history)(history, settings.history_retention),
+            Err(_) => HistoryWrite::Finished(false),
+        }
+    }
+}
+
 fn add_text(acc: &mut String, text: &str) {
     if !acc.is_empty() {
         acc.push('\n');
     }
     acc.push_str(text);
 }
+
+#[cfg(test)]
+mod tests;

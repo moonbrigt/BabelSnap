@@ -1,0 +1,28 @@
+language	scene	target	first	second	check
+zh-Hans	prose	en	如果只想静音这次会议，	就别勾选“始终静音”。	只静音本次会议，否定的是勾选“始终静音”
+zh-Hans	menu	en	置顶对话	标为未读	两个独立动作，未读不能变成已读
+zh-Hans	notice	en	所选的6张照片中，2张已上传。		总数为6张，已上传2张
+zh-Hant	prose	en	若不想在鎖定畫面顯示訊息內容，	請關閉通知預覽。	隐藏锁定画面上的消息内容要关闭通知预览
+zh-Hant	menu	en	複製連結	開啟新分頁	复制链接与打开新标签页
+zh-Hant	notice	en	這個連結會在今晚九點失效。		当前链接今晚九点失效
+ja	prose	zh-Hans	この端末だけで使う場合は、	同期をオンにしないでください。	仅在本设备使用时，不要开启同步
+ja	menu	zh-Hans	履歴を表示	ページ内を検索	查看历史记录与在当前页面内搜索
+ja	notice	zh-Hans	あと3分で下書きが保存されます。		草稿将在3分钟后保存，不能译成每3分钟保存一次
+ko	prose	zh-Hans	이 채팅방만 조용히 하려면	앱 전체 알림은 끄지 마세요.	只想让当前聊天室静音时，不要关闭整个应用的通知
+ko	menu	zh-Hans	목록으로 보기	이름순으로 정렬	列表视图与按名称排序
+ko	notice	zh-Hans	보낸 뒤 5분 안에만 취소할 수 있어요.		仅在发送后的5分钟内可以撤回
+en	prose	zh-Hans	If the preview looks blurry,	don’t publish the image yet.	预览模糊时暂不要发布图片
+en	menu	zh-Hans	Merge layers	Flatten image	合并图层与拼合图像
+en	notice	zh-Hans	Only 3 of 12 files were uploaded.		共12个文件，仅上传了3个
+de	prose	zh-Hans	Wenn der Ton verzögert ist,	starte die Aufnahme noch nicht.	声音有延迟时暂不要开始录制
+de	menu	zh-Hans	Zeile einfügen	Spalte löschen	插入行与删除列
+de	notice	zh-Hans	Der Link läuft in 15 Minuten ab.		链接将在15分钟后失效
+fr	prose	zh-Hans	Si le voyant reste rouge,	ne relancez pas le serveur.	指示灯持续亮红灯时不要重启服务器
+fr	menu	zh-Hans	Masquer la grille	Afficher les règles	隐藏网格与显示标尺
+fr	notice	zh-Hans	Il reste 2 essais sur 5.		总共5次尝试机会，还剩2次
+es	prose	zh-Hans	Si aún no ves los cambios,	no cierres la pestaña.	如果仍看不到更改，不要关闭标签页
+es	menu	zh-Hans	Recortar imagen	Girar a la izquierda	裁剪图像与向左旋转
+es	notice	zh-Hans	La copia tardó 8 minutos más de lo usual.		复制耗时比平时多8分钟，不能译为总耗时8分钟
+ru	prose	zh-Hans	Если обновление ещё не завершено,	не выключайте компьютер.	更新尚未完成时不要关闭计算机
+ru	menu	zh-Hans	Закрепить вкладку	Закрыть другие вкладки	固定标签页与关闭其他标签页
+ru	notice	zh-Hans	До начала встречи осталось 7 минут.		距离会议开始还有7分钟

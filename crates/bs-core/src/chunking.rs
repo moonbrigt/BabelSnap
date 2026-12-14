@@ -38,6 +38,37 @@ pub fn split_for_translation(
     Ok(chunks)
 }
 
+/// A short last request can lose a pronoun's antecedent or the subject
+/// of a payment. Move a whole sentence group across the final boundary.
+/// The number of requests, whitespace and explicit paragraph breaks stay
+/// unchanged. This option is only for providers with UTF-16 limits.
+pub fn balance_sentence_tail(chunks: &mut [TranslationChunk], limit: usize) {
+    let [.., previous, last] = chunks else { return };
+    if previous.forced
+        || last.forced
+        || last.text.encode_utf16().count() >= limit / 8
+        || previous.text.contains(['\n', '\r'])
+        || last.text.contains(['\n', '\r'])
+        || !previous.text.ends_with(['.', '!', '?', '。', '！', '？'])
+    {
+        return;
+    }
+    let (_, end) = fit_chunk(
+        &previous.text,
+        limit - limit / 4,
+        ChunkBudgetKind::Characters,
+    );
+    let Some(cut) = end else { return };
+    if !previous.text[..cut].ends_with(['.', '!', '?', '。', '！', '？'])
+        || previous.text[..cut].encode_utf16().count() < limit / 2
+        || previous.text[cut..].encode_utf16().count() + last.text.encode_utf16().count() > limit
+    {
+        return;
+    }
+    last.text.insert_str(0, &previous.text[cut..]);
+    previous.text.truncate(cut);
+}
+
 fn fit_chunk(text: &str, limit: usize, budget: ChunkBudgetKind) -> (usize, Option<usize>) {
     let mut remaining = limit;
     let mut encoded_remaining = GOOGLE_ENCODED_QUERY_LIMIT;
@@ -83,4 +114,49 @@ fn fit_chunk(text: &str, limit: usize, budget: ChunkBudgetKind) -> (usize, Optio
         previous_newline = newline;
     }
     (fit, boundaries.into_iter().flatten().next())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn short_tail_keeps_neighboring_sentences_and_exact_text_within_the_limit() {
+        let intro = "First note. ".repeat(5);
+        let sentence = "Pay once. Do not charge twice.";
+        let text = format!("{intro}{sentence}");
+        let chunks = |s: &str| split_for_translation(s, 80, ChunkBudgetKind::Characters).unwrap();
+        let mut rows = chunks(&text);
+        // Only tails under one eighth of the budget are rebalanced.
+        let original = rows.clone();
+        balance_sentence_tail(&mut rows, 80);
+        assert_eq!(rows, original);
+        for (input, move_tail) in [
+            (format!("{intro}Pay once, $49. No more."), true),
+            (format!("{intro}Pay once, $49.\r\nNo more."), false),
+            (format!("{intro}支付 49 美元。只付一次。"), false),
+            ("😀".repeat(42), false),
+        ] {
+            let mut rows = chunks(&input);
+            let original = rows.clone();
+            balance_sentence_tail(&mut rows, 80);
+            assert_eq!(rows != original, move_tail, "{input}");
+            assert_eq!(rows.len(), original.len());
+            assert!(
+                rows.iter()
+                    .all(|r| !r.text.is_empty() && r.text.encode_utf16().count() <= 80)
+            );
+            assert_eq!(
+                rows.iter().map(|r| r.text.as_str()).collect::<String>(),
+                input
+            );
+            if move_tail {
+                assert!(
+                    rows.last()
+                        .unwrap()
+                        .text
+                        .contains("Pay once, $49. No more.")
+                );
+            }
+        }
+    }
 }

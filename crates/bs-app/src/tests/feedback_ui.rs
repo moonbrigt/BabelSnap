@@ -14,7 +14,10 @@ use slint::{
 
 use crate::{MainWindow, OcrResultWindow, OcrRow, SelectionPopup, UiPage};
 
-struct TestClock(Rc<Cell<u64>>);
+#[path = "overlay_shortcuts.rs"]
+mod overlay_shortcuts;
+
+struct TestClock(Rc<Cell<u64>>, Option<&'static str>);
 
 impl Platform for TestClock {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
@@ -23,13 +26,19 @@ impl Platform for TestClock {
     fn duration_since_start(&self) -> Duration {
         Duration::from_millis(self.0.get())
     }
+    fn clipboard_text(&self, _: platform::Clipboard) -> Option<String> {
+        self.1.map(str::to_owned)
+    }
 }
 
 impl TestClock {
     fn install() -> Self {
+        Self::with_clipboard(None)
+    }
+    fn with_clipboard(text: Option<&'static str>) -> Self {
         let time = Rc::new(Cell::new(0));
-        platform::set_platform(Box::new(Self(time.clone()))).unwrap();
-        Self(time)
+        platform::set_platform(Box::new(Self(time.clone(), text))).unwrap();
+        Self(time, text)
     }
     fn advance(&self, ms: u64) {
         platform::update_timers_and_animations();
@@ -65,6 +74,19 @@ fn click(window: &Window, x: f32, y: f32) {
 fn key(window: &Window, key: Key) {
     window.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
     window.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+}
+
+fn control_keys(window: &Window, keys: &[&str]) {
+    window.dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    for &text in keys {
+        window.dispatch_event(WindowEvent::KeyPressed { text: text.into() });
+        window.dispatch_event(WindowEvent::KeyReleased { text: text.into() });
+    }
+    window.dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
 }
 
 fn pixels(
@@ -148,6 +170,313 @@ fn recorder_clears_only_unmodified_delete_and_backspace() {
 }
 
 #[test]
+fn feature_search_opens_settings_without_switching_or_committing_a_draft() {
+    let clock = TestClock::install();
+    let ui = MainWindow::new().unwrap();
+    ui.set_ready(true);
+    ui.set_lab_categories(ModelRc::from(["All".into(), "Translation".into()]));
+    let selection = crate::LabCardItem {
+        page: UiPage::Selection,
+        title: "Selection translation".into(),
+        description: "Select text to translate.".into(),
+        enabled: false,
+        has_settings: true,
+        ..Default::default()
+    };
+    ui.set_lab_cards(ModelRc::from([selection.clone()]));
+    let toggled = Rc::new(Cell::new(false));
+    let signal = toggled.clone();
+    ui.on_toggle_lab(move |_, _| signal.set(true));
+    let weak = ui.as_weak();
+    ui.on_inspect_module(move |page| {
+        let ui = weak.unwrap();
+        ui.set_active_page(page);
+        ui.set_inspecting_disabled(true);
+    });
+    let weak = ui.as_weak();
+    ui.on_navigate(move |page| {
+        let ui = weak.unwrap();
+        ui.set_active_page(page);
+        ui.set_inspecting_disabled(false);
+    });
+    let targets = Rc::new(RefCell::new(Vec::new()));
+    let sink = targets.clone();
+    ui.on_module_target(move |index| sink.borrow_mut().push(index));
+    show(&ui);
+    let window = ui.window();
+    window.take_snapshot().unwrap();
+    click(window, 794., 38.);
+    window.dispatch_event(WindowEvent::KeyPressed {
+        text: "划词".into(),
+    });
+    window.dispatch_event(WindowEvent::KeyReleased {
+        text: "划词".into(),
+    });
+    assert_eq!(ui.get_lab_search(), "划词");
+    key(window, Key::Return);
+    clock.advance(1);
+    assert!(ui.get_inspecting_disabled());
+    assert_eq!(ui.get_active_page(), UiPage::Selection);
+    click(window, 940., 432.);
+    key(window, Key::DownArrow);
+    assert!(targets.borrow().is_empty());
+    click(window, 271., 35.);
+    assert_eq!(ui.get_active_page(), UiPage::Labs);
+    assert_eq!(ui.get_lab_search(), "划词");
+    ui.set_lab_cards(ModelRc::from([crate::LabCardItem {
+        enabled: true,
+        ..selection
+    }]));
+    window.take_snapshot().unwrap();
+    click(window, 860., 155.);
+    assert_eq!(ui.get_active_page(), UiPage::Selection);
+    assert!(!ui.get_inspecting_disabled());
+    window.take_snapshot().unwrap();
+    click(window, 940., 393.);
+    key(window, Key::DownArrow);
+    key(window, Key::DownArrow);
+    key(window, Key::DownArrow);
+    assert!(targets.borrow().is_empty());
+    key(window, Key::Return);
+    assert_eq!(&*targets.borrow(), &[3]);
+    assert!(!toggled.get(), "browsing must never change the switch");
+}
+
+#[test]
+fn popup_escape_dismisses_the_menu_before_the_window() {
+    let clock = TestClock::install();
+    let popup = SelectionPopup::new().unwrap();
+    let dismissed = Rc::new(Cell::new(false));
+    let flag = dismissed.clone();
+    popup.on_dismiss(move || flag.set(true));
+    show(&popup);
+    clock.advance(1);
+    let window = popup.window();
+    key(window, Key::Tab);
+    key(window, Key::Return);
+    key(window, Key::DownArrow);
+    key(window, Key::Escape);
+    assert_eq!(popup.get_target_index(), 0);
+    assert!(!dismissed.get(), "Esc must first discard the menu draft");
+    key(window, Key::Escape);
+    assert!(dismissed.get());
+}
+
+#[test]
+fn pin_actions_keep_shortcuts_after_clicking_the_title_bar() {
+    let clock = TestClock::install();
+    let pin = crate::PinWindow::new().unwrap();
+    pin.set_windows_chrome(true);
+    let copies = Rc::new(Cell::new(0));
+    let saves = Rc::new(Cell::new(0));
+    let closes = Rc::new(Cell::new(0));
+    let sink = copies.clone();
+    pin.on_copy(move || {
+        sink.set(sink.get() + 1);
+        true
+    });
+    let sink = saves.clone();
+    pin.on_save(move || sink.set(sink.get() + 1));
+    let sink = closes.clone();
+    pin.on_close_pin(move || sink.set(sink.get() + 1));
+    show(&pin);
+    let window = pin.window();
+    window.set_size(LogicalSize::new(284., 180.));
+    clock.advance(1);
+    window.take_snapshot().unwrap();
+    click(window, 17., 17.);
+    assert!(!pin.get_pinned());
+    control_keys(window, &["c", "s"]);
+    key(window, Key::Escape);
+    assert_eq!((copies.get(), saves.get(), closes.get()), (1, 1, 1));
+    click(window, 270., 17.);
+    assert_eq!(closes.get(), 2, "Close remains inside the narrow title bar");
+}
+
+#[test]
+fn narrow_history_has_an_accessible_delete_and_reversible_clear_confirmation() {
+    let clock = TestClock::install();
+    let ui = MainWindow::new().unwrap();
+    ui.global::<crate::I18n>().set_english(true);
+    ui.set_ready(true);
+    ui.set_active_page(UiPage::History);
+    ui.set_history_rows(ModelRc::from([crate::HistoryRowItem {
+        id: "1".into(),
+        preview: "A long preview of a history entry".into(),
+        ..Default::default()
+    }]));
+    ui.set_history_detail(crate::HistoryDetail {
+        id: "1".into(),
+        path: "sample.docx".into(),
+        translation: "A sample".into(),
+        ..Default::default()
+    });
+    let deleted = Rc::new(Cell::new(false));
+    let flag = deleted.clone();
+    ui.on_delete_history(move || flag.set(true));
+    show(&ui);
+    let window = ui.window();
+    window.set_size(LogicalSize::new(820., 560.));
+    clock.advance(1);
+    let frame = window.take_snapshot().unwrap();
+    // Follow the actual text position so this covers font and layout variations.
+    let mut location = (0, 0, 0);
+    for (i, p) in frame.as_slice().iter().enumerate() {
+        let x = i % 820;
+        let y = i / 820;
+        if x > 500 && (145..300).contains(&y) && p.r > 130 && p.g < 100 && p.b < 100 {
+            location = (location.0 + x, location.1 + y, location.2 + 1);
+        }
+    }
+    let (x, y, count) = location;
+    assert!(count > 0, "The Delete action is missing");
+    assert!(x / count < 770, "Delete must fit inside the detail pane");
+    click(window, (x / count) as f32, (y / count) as f32);
+    assert!(deleted.get());
+    click(window, 740., 38.);
+    assert!(ui.get_confirm_clear());
+    key(window, Key::Escape);
+    assert!(!ui.get_confirm_clear());
+    click(window, 740., 38.);
+    assert!(ui.get_confirm_clear());
+    ui.set_active_page(UiPage::General);
+    clock.advance(1);
+    assert!(
+        !ui.get_confirm_clear(),
+        "Leaving History expires the confirmation"
+    );
+}
+
+#[test]
+fn capture_overlay_keeps_escape_local_and_scopes_desktop_shortcuts() {
+    let clock = TestClock::install();
+    let overlay = crate::CaptureOverlay::new().unwrap();
+    overlay.set_tool(0);
+    overlay.set_pinned(true);
+    overlay.set_sw(1.);
+    overlay.set_sh(1.);
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let sink = actions.clone();
+    overlay.on_finish(move |action| sink.borrow_mut().push(action));
+    let undo = Rc::new(Cell::new(0));
+    let count = undo.clone();
+    overlay.on_undo(move || count.set(count.get() + 1));
+    show(&overlay);
+    let window = overlay.window();
+    clock.advance(1);
+    window.take_snapshot().unwrap();
+    // The first enabled control of this pinned-image fixture is the color menu.
+    key(window, Key::Tab);
+    key(window, Key::Return);
+    key(window, Key::DownArrow);
+    key(window, Key::Escape);
+    assert_eq!(overlay.get_color_index(), 0);
+    assert!(actions.borrow().is_empty());
+    let commands = || control_keys(window, &["s", "t", "z"]);
+    commands();
+    assert_eq!(undo.get(), 0);
+    assert!(
+        actions.borrow().is_empty(),
+        "Do not apply a pinned edit with desktop shortcuts"
+    );
+    overlay.set_pinned(false);
+    overlay.set_can_undo(true);
+    clock.advance(1);
+    commands();
+    assert_eq!(undo.get(), 1);
+    assert_eq!(&*actions.borrow(), &[1, 2]);
+    key(window, Key::Escape);
+    assert_eq!(&*actions.borrow(), &[1, 2, -1]);
+}
+
+#[test]
+fn monitoring_switch_waits_for_the_saved_setting_and_inverts_pause() {
+    let clock = TestClock::install();
+    let ui = MainWindow::new().unwrap();
+    ui.set_ready(true);
+    ui.set_active_page(UiPage::Selection);
+    ui.set_selection_paused(true);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let sink = requests.clone();
+    ui.on_selection_pause(move |pause| sink.borrow_mut().push(pause));
+    show(&ui);
+    let window = ui.window();
+    clock.advance(1);
+    let switch = || {
+        let frame = window.take_snapshot().unwrap();
+        pixels(&frame, [65, 67, 62], 940..1010, 198..247)
+    };
+    assert_eq!(switch(), 0);
+    click(window, 976., 222.);
+    assert_eq!(&*requests.borrow(), &[false], "Switch on requests a resume");
+    window.dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(10., 10.),
+    });
+    assert_eq!(
+        switch(),
+        0,
+        "Until an updated setting arrives, keep the saved state"
+    );
+    ui.set_selection_paused(false);
+    clock.advance(1);
+    assert!(switch() > 50);
+    key(window, Key::Space);
+    assert_eq!(
+        &*requests.borrow(),
+        &[false, true],
+        "Switch off requests a pause"
+    );
+}
+
+#[test]
+fn image_and_document_tabs_expose_ocr_scope_separately_from_translation() {
+    let clock = TestClock::install();
+    let ui = MainWindow::new().unwrap();
+    ui.global::<crate::I18n>().set_english(true);
+    ui.set_ready(true);
+    ui.set_active_page(UiPage::Io);
+    let requested = Rc::new(RefCell::new(Vec::new()));
+    let sink = requested.clone();
+    ui.on_open_pool(move |kind, bind| sink.borrow_mut().push((kind, bind)));
+    show(&ui);
+    let window = ui.window();
+    window.set_size(LogicalSize::new(820., 560.));
+    let ocr_heading = |scope: &str| {
+        ui.set_binding(crate::ActiveBindingInfo {
+            translation: "A translation service with a very long display name".into(),
+            scope: "On device".into(),
+            ocr: "A very long display name for the image recognition service".into(),
+            ocr_scope: scope.into(),
+            ..Default::default()
+        });
+        clock.advance(1);
+        let frame = window.take_snapshot().unwrap();
+        frame
+            .as_slice()
+            .as_chunks::<820>()
+            .0
+            .iter()
+            .skip(112)
+            .take(26)
+            .flat_map(|row| row[530..735].iter().copied())
+            .collect::<Vec<_>>()
+    };
+    for tab in [1, 2] {
+        ui.set_io_tab(tab);
+        let online = ocr_heading("Online");
+        assert!(
+            online != ocr_heading("On device"),
+            "The OCR location must be visible despite the model name"
+        );
+        click(window, 764., 134.);
+    }
+    assert_eq!(
+        &*requested.borrow(),
+        &[(crate::PoolKind::Ocr, true), (crate::PoolKind::Ocr, true)]
+    );
+}
+
+#[test]
 fn reused_selection_popup_moves_from_the_new_sessions_target() {
     let clock = TestClock::install();
     let popup = SelectionPopup::new().unwrap();
@@ -170,6 +499,86 @@ fn reused_selection_popup_moves_from_the_new_sessions_target() {
         1,
         "new session starts at Simplified Chinese"
     );
+}
+
+#[test]
+fn selection_popup_sizes_first_feedback_and_reused_content() {
+    TestClock::install();
+    let popup = SelectionPopup::new().unwrap();
+    popup.set_source("Hello".into());
+    popup.set_busy(true);
+    assert!(
+        popup.get_content_height() <= 210.,
+        "first feedback is compact"
+    );
+    show(&popup);
+    let window = popup.window();
+    window.set_size(LogicalSize::new(480., popup.get_content_height()));
+    popup.set_busy(false);
+    popup.set_translated("你好".into());
+    let compact = popup.get_content_height();
+    assert!(compact <= 210.);
+    popup.set_translated("这是较长的译文。".repeat(200).into());
+    assert!((400.0..=430.0).contains(&popup.get_content_height()));
+    popup.set_translated("再见".into());
+    popup.invoke_reset_session();
+    assert_eq!(popup.get_content_height(), compact);
+}
+
+#[test]
+fn selection_popup_commits_only_the_confirmed_row_and_ignores_retired_models() {
+    let clock = TestClock::install();
+    let popup = SelectionPopup::new().unwrap();
+    popup.set_translation_models(ModelRc::from(["One".into(), "Two".into()]));
+    popup.set_model_index(1);
+    let received = Rc::new(RefCell::new(Vec::new()));
+    let sink = received.clone();
+    popup.on_select_model(move |index| sink.borrow_mut().push(index));
+    show(&popup);
+    let window = popup.window();
+    clock.advance(1);
+    key(window, Key::Tab);
+    key(window, Key::Return);
+    key(window, Key::UpArrow);
+    assert!(received.borrow().is_empty());
+    key(window, Key::Escape);
+    assert!(received.borrow().is_empty());
+    key(window, Key::Return);
+    key(window, Key::UpArrow);
+    key(window, Key::Return);
+    assert_eq!(&*received.borrow(), &[0]);
+    popup.set_model_index(0);
+    clock.advance(1);
+    key(window, Key::Return);
+    key(window, Key::DownArrow);
+    popup.set_translation_models(ModelRc::from(["New".into()]));
+    popup.set_model_index(-1);
+    clock.advance(1);
+    key(window, Key::Return);
+    assert_eq!(&*received.borrow(), &[0], "old draft was discarded");
+    assert_eq!(popup.get_model_index(), -1);
+}
+
+#[test]
+fn popup_session_change_discards_an_open_language_menu_even_if_the_index_matches() {
+    let clock = TestClock::install();
+    let popup = SelectionPopup::new().unwrap();
+    popup.set_target_index(2);
+    let received = Rc::new(RefCell::new(Vec::new()));
+    let sink = received.clone();
+    popup.on_target(move |index| sink.borrow_mut().push(index));
+    show(&popup);
+    let window = popup.window();
+    clock.advance(1);
+    key(window, Key::Tab);
+    key(window, Key::Return);
+    key(window, Key::DownArrow);
+    popup.invoke_reset_session();
+    key(window, Key::Return);
+    assert!(received.borrow().is_empty());
+    key(window, Key::DownArrow);
+    key(window, Key::Return);
+    assert_eq!(&*received.borrow(), &[3]);
 }
 
 #[test]
@@ -285,18 +694,24 @@ fn tab_focus_and_pointer_focus_paint_different_switch_rings() {
     let index = snapshot
         .as_slice()
         .iter()
-        .position(|p| [p.r, p.g, p.b] == [37, 99, 235])
+        .enumerate()
+        .find(|(index, p)| {
+            // The primary action uses the same graphite fill above the form.
+            index % 1040 > 900 && index / 1040 > 120 && [p.r, p.g, p.b] == [65, 67, 62]
+        })
+        .map(|(index, _)| index)
         .expect("checked track");
     let x = index % 1040;
     let y = index / 1040;
     let ring = || {
         pixels(
             &window.take_snapshot().unwrap(),
-            [23, 60, 145],
+            [84, 86, 80],
             x.saturating_sub(20)..(x + 40).min(1040),
             y.saturating_sub(5)..y + 30,
         )
     };
+    assert_eq!(ring(), 0);
     let mut focused = false;
     for _ in 0..24 {
         key(window, Key::Tab);
@@ -309,6 +724,134 @@ fn tab_focus_and_pointer_focus_paint_different_switch_rings() {
     click(window, x as f32 + 2., y as f32 + 8.);
     clock.advance(200);
     assert_eq!(ring(), 0);
+}
+
+#[test]
+fn unavailable_vision_model_explains_its_reason_by_keyboard_without_being_selected() {
+    let clock = TestClock::install();
+    let ui = MainWindow::new().unwrap();
+    ui.set_ready(true);
+    ui.set_pool_open(true);
+    ui.set_pool_vision(true);
+    ui.set_pool_can_bind(true);
+    ui.set_pool_show_ocr(false);
+    ui.set_pool_groups(ModelRc::from([crate::ModelGroup {
+        title: "Local".into(),
+        rows: ModelRc::from([crate::ModelRowItem {
+            id: "text".into(),
+            name: "Text engine".into(),
+            ready: true,
+            selectable: false,
+            reason: "Only text input is supported".into(),
+            ..Default::default()
+        }]),
+    }]));
+    ui.on_choose_model(|_| panic!("a disabled row must never commit"));
+    show(&ui);
+    clock.advance(250);
+    let window = ui.window();
+    // The only focusable action in the row is the explanation button.
+    let focused = (0..24).any(|_| {
+        key(window, Key::Tab);
+        let frame = window.take_snapshot().unwrap();
+        pixels(&frame, [84, 86, 80], 780..1020, 174..320) > 50
+    });
+    assert!(focused, "the reason must be reachable with Tab");
+    let before = window.take_snapshot().unwrap();
+    key(window, Key::Return);
+    clock.advance(150);
+    let after = window.take_snapshot().unwrap();
+    // Opening the explanation changes the summary above the model list.
+    let band = 1040 * 98..1040 * 162;
+    assert!(before.as_slice()[band.clone()] != after.as_slice()[band]);
+    assert!(ui.get_pool_open());
+}
+
+#[test]
+fn selection_errors_do_not_change_the_registered_shortcut() {
+    use crate::{
+        commands::Event,
+        selection::{Display, Status},
+        ui_bridge::UiState,
+        ui_events::on_event,
+    };
+    let _clock = TestClock::install();
+    let ui = MainWindow::new().unwrap();
+    let mut state = UiState::default();
+    let mut emit = |display| on_event(&ui, &mut state, Event::Selection(display));
+    emit(Display::Status(Status::Notice("selection-hotkey")));
+    for reason in ["selection-target", "selection-apps-failed"] {
+        emit(Display::Notice(reason));
+        assert!(ui.get_selection_registered());
+        assert!(!ui.get_selection_registration_error());
+    }
+    emit(Display::Status(Status::Notice("selection-hotkey-failed")));
+    assert!(!ui.get_selection_registered());
+    assert!(ui.get_selection_registration_error());
+    emit(Display::Status(Status::Notice("selection-paused")));
+    assert!(!ui.get_selection_registration_error());
+}
+
+#[test]
+fn ocr_keyboard_tracks_the_line_and_editing_cancels_pending_translation() {
+    let clock = TestClock::install();
+    let ui = OcrResultWindow::new().unwrap();
+    ui.set_rows(ModelRc::from(["first", "second", "last"].map(|text| {
+        OcrRow {
+            text: text.into(),
+            ..Default::default()
+        }
+    })));
+    ui.set_source_text("first\nsecond\nlast".into());
+    let copied = Rc::new(RefCell::new(String::new()));
+    let sink = copied.clone();
+    ui.on_copy_line(move |text| {
+        sink.replace(text.to_string());
+        true
+    });
+    show(&ui);
+    let window = ui.window();
+    click(window, 710., 78.);
+    clock.advance(1);
+    for (move_key, expected) in [
+        (Key::DownArrow, 1),
+        (Key::End, 2),
+        (Key::UpArrow, 1),
+        (Key::Home, 0),
+        (Key::DownArrow, 1),
+    ] {
+        key(window, move_key);
+        clock.advance(1);
+        assert_eq!(ui.get_active_line(), expected);
+    }
+    key(window, Key::Return);
+    assert_eq!(*copied.borrow(), "second");
+    let cancelled = Rc::new(Cell::new(0));
+    let signal = cancelled.clone();
+    ui.on_cancel(move || signal.set(signal.get() + 1));
+    ui.set_translated_text("stale".into());
+    ui.set_can_pin_partial(true);
+    ui.set_busy(true);
+    click(window, 974., 38.);
+    assert!(ui.get_editing());
+    click(window, 710., 140.);
+    key(window, Key::End);
+    key(window, Key::Backspace);
+    assert_eq!(cancelled.get(), 1);
+    assert!(!ui.get_can_pin_partial());
+    assert_eq!(ui.get_translated_text(), "");
+    assert_eq!(ui.get_content(), ui.get_source_text());
+    ui.set_can_pin_partial(true);
+    ui.set_translated_text("draft!".into());
+    ui.set_reading_translation(true);
+    ui.set_busy(true);
+    clock.advance(1);
+    click(window, 710., 140.);
+    key(window, Key::End);
+    key(window, Key::Backspace);
+    assert_eq!(cancelled.get(), 2);
+    assert_eq!(ui.get_content(), "draft");
+    assert!(!ui.get_can_pin_partial());
 }
 
 #[test]
@@ -374,7 +917,7 @@ async fn target_language_reaches_the_request_and_stays_independent_per_module() 
     use std::sync::{Arc, Mutex};
     use tokio::net::TcpListener;
 
-    let _clock = TestClock::install();
+    let clock = TestClock::with_clipboard(Some("hello"));
     let fixture = Fixture::new(false);
     let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     configure_mock(&fixture, &server);
@@ -383,7 +926,12 @@ async fn target_language_reaches_the_request_and_stays_independent_per_module() 
     let (bus, mut events, controller) = fixture.start();
     let bridge = Bridge::new(&ui, bus.clone(), state.clone());
     bridge.bind(&ui);
-    bridge.bind_translation_history(&ui);
+    let copied = Rc::new(RefCell::new(String::new()));
+    let observed = copied.clone();
+    bridge.bind_translation_with_copy(&ui, move |_, _, text| {
+        observed.replace(text.to_owned());
+        true
+    });
     let reflect = |event| on_event(&ui, &mut state.lock().unwrap(), event);
     reflect(next(&mut events, |e| matches!(e, Event::Snapshot(_))).await);
     for (page, module, index, language) in [
@@ -406,13 +954,30 @@ async fn target_language_reaches_the_request_and_stays_independent_per_module() 
         );
         assert_eq!(ui.get_binding().target_index, index);
     }
-    ui.set_source_text("hello".into());
+    show(&ui);
+    clock.advance(1);
+    ui.window().take_snapshot().unwrap();
+    click(ui.window(), 350., 243.);
+    control_keys(ui.window(), &["v"]);
+    assert_eq!(ui.get_source_text(), "hello");
     ui.invoke_io_translate();
     let (mut stream, body) = accept_request_body(&server).await;
     assert!(body.contains("to fr."));
     reply(&mut stream, "bonjour").await;
     reflect(next(&mut events, |e| matches!(e, Event::Translation(_, _))).await);
     assert_eq!(ui.get_translated_text().as_str(), "bonjour");
+
+    clock.advance(1);
+    ui.window().take_snapshot().unwrap();
+    click(ui.window(), 904., 148.);
+    assert_eq!(*copied.borrow(), "bonjour");
+    ui.invoke_io_target(ui.get_target_index());
+    assert_eq!(ui.get_translated_text().as_str(), "bonjour");
+    assert!(state.lock().unwrap().result.is_some());
+    ui.set_source_text("edited".into());
+    ui.invoke_source_edited("edited".into());
+    assert!(ui.get_translated_text().is_empty());
+    assert!(state.lock().unwrap().result.is_none());
     ui.invoke_io_source(4);
     ui.invoke_io_swap();
     assert_eq!((ui.get_source_index(), ui.get_target_index()), (6, 3));
@@ -426,6 +991,128 @@ async fn target_language_reaches_the_request_and_stays_independent_per_module() 
     assert_eq!(ui.get_binding().target_index, 3);
     bus.send(Command::Stop).unwrap();
     controller.await.unwrap();
+}
+
+#[tokio::test]
+async fn changed_format_arguments_warn_without_rewriting_the_translation() {
+    use super::{
+        Fixture, configure_mock,
+        mock::{accept_request, reply},
+        next,
+    };
+    use crate::{
+        commands::{Command, Event},
+        ui_bridge::{Bridge, UiState},
+        ui_events::on_event,
+    };
+    use std::sync::{Arc, Mutex};
+    let _clock = TestClock::install();
+    let fixture = Fixture::new(false);
+    let server = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    configure_mock(&fixture, &server);
+    let ui = MainWindow::new().unwrap();
+    let state = Arc::new(Mutex::new(UiState::default()));
+    let (bus, mut events, controller) = fixture.start();
+    let bridge = Bridge::new(&ui, bus.clone(), state.clone());
+    bridge.bind(&ui);
+    bridge.bind_translation_history(&ui);
+    let reflect = |event| on_event(&ui, &mut state.lock().unwrap(), event);
+    reflect(next(&mut events, |e| matches!(e, Event::Snapshot(_))).await);
+    ui.invoke_navigate(UiPage::Io);
+    let source = "Processed %d rows in %.2f seconds.";
+    for (answer, warning) in [
+        ("在 %.2f 秒内处理了 %d 行。", true),
+        ("处理了 %d 行，用时 %.2f 秒。", false),
+    ] {
+        ui.set_source_text(source.into());
+        ui.invoke_source_edited(source.into());
+        assert!(ui.get_result_summary().is_empty());
+        ui.invoke_io_translate();
+        reply(&mut accept_request(&server, source).await, answer).await;
+        reflect(next(&mut events, |e| matches!(e, Event::Translation(..))).await);
+        assert_eq!(ui.get_translated_text().as_str(), answer);
+        assert_eq!(ui.get_result_summary().contains("占位符"), warning);
+    }
+    bus.send(Command::Stop).unwrap();
+    controller.await.unwrap();
+}
+
+#[tokio::test]
+async fn each_window_target_reaches_display_copy_history_and_export() {
+    use super::{
+        Fixture, configure_mock,
+        mock::{accept_request_body, reply},
+        next,
+    };
+    use crate::{
+        commands::{Command, Event},
+        ui_bridge::{Bridge, UiState},
+        ui_events::on_event,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let _clock = TestClock::install();
+    let fixture = Fixture::new(false);
+    let server = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    configure_mock(&fixture, &server);
+    let ui = MainWindow::new().unwrap();
+    let state = Arc::new(Mutex::new(UiState::default()));
+    let (bus, mut events, controller) = fixture.start();
+    let bridge = Bridge::new(&ui, bus.clone(), state.clone());
+    bridge.bind(&ui);
+    let copied = Rc::new(RefCell::new(String::new()));
+    let observed = copied.clone();
+    bridge.bind_translation_with_copy(&ui, move |_, _, text| {
+        observed.replace(text.to_owned());
+        true
+    });
+    let reflect = |event| on_event(&ui, &mut state.lock().unwrap(), event);
+    reflect(next(&mut events, |e| matches!(e, Event::Snapshot(_))).await);
+    ui.invoke_navigate(UiPage::Io);
+
+    for (index, &target) in bs_core::TRANSLATION_LANGUAGES[1..].iter().enumerate() {
+        let text = format!("source {index}");
+        let translated = format!("translation {target}");
+        if ui.get_target_index() != index as i32 {
+            ui.invoke_io_target(index as i32);
+            reflect(next(&mut events, |e| matches!(e, Event::Snapshot(s) if s.pool.bindings()[&bs_core::ModuleId::IoTranslate].target_language == target)).await);
+        }
+        ui.set_source_text(text.clone().into());
+        ui.invoke_source_edited(text.clone().into());
+        ui.invoke_io_translate();
+        let (mut stream, body) = accept_request_body(&server).await;
+        assert!(body.contains(&format!("to {target}.")) && body.contains(&text));
+        reply(&mut stream, &translated).await;
+        reflect(next(&mut events, |e| matches!(e, Event::Translation(_, _))).await);
+        assert_eq!(ui.get_translated_text().as_str(), translated);
+        assert!(ui.invoke_io_copy());
+        assert_eq!(*copied.borrow(), translated);
+        ui.invoke_io_save();
+        let Event::Exported(path) = next(&mut events, |e| matches!(e, Event::Exported(_))).await
+        else {
+            unreachable!()
+        };
+        assert!(path.starts_with(&fixture.paths.results_dir));
+        let file = std::fs::read_to_string(path).unwrap();
+        assert!(file.contains(&text) && file.contains(&translated));
+    }
+    bus.send(Command::Stop).unwrap();
+    controller.await.unwrap();
+    let rows = fixture
+        .service
+        .search_history(&bs_core::HistoryQuery::default())
+        .unwrap();
+    assert_eq!(rows.len(), 9);
+    for row in rows {
+        assert_eq!(
+            row.content.translated_text,
+            format!("translation {}", row.content.target_language)
+        );
+    }
 }
 
 #[tokio::test]
@@ -561,7 +1248,9 @@ async fn developer_mode_connects_labs_logging_and_sanitized_copy() {
         "diagnostic-fixture-private-clipboard",
         Instant::now(),
     );
-    diagnostics::record(|| DiagnosticEvent::frames(15, 8000, Ok(11000), 12500));
+    diagnostics::record(|| {
+        DiagnosticEvent::frames(Default::default(), 15, 8000, Ok(7200), Ok(11000), 12500)
+    });
 
     let network = fixture.service.network().unwrap();
     let request = request("diagnostic-fixture-private-source");
@@ -666,4 +1355,313 @@ async fn developer_mode_connects_labs_logging_and_sanitized_copy() {
     assert_eq!(fs::read(path).unwrap(), disabled_log);
     bus.send(Command::Stop).unwrap();
     controller.await.unwrap();
+}
+
+#[tokio::test]
+async fn search_inspect_enable_change_language_and_restart() {
+    use super::{Fixture, next, open};
+    use crate::{
+        commands::{Command, Event},
+        ui_bridge::{Bridge, UiState},
+        ui_events::on_event,
+    };
+    use bs_core::ModuleId;
+    use slint::Model;
+    use std::sync::{Arc, Mutex};
+
+    let _clock = TestClock::install();
+    let fixture = Fixture::new(false);
+    let id = ModuleId::SelectionTranslate;
+    fixture.service.set_lab(id, false).unwrap();
+    let ui = MainWindow::new().unwrap();
+    let state = Arc::new(Mutex::new(UiState::default()));
+    let (bus, mut events, controller) = fixture.start();
+    let bridge = Bridge::new(&ui, bus.clone(), state.clone());
+    bridge.bind(&ui);
+    bridge.bind_translation_history(&ui);
+    let reflect = |event| on_event(&ui, &mut state.lock().unwrap(), event);
+    reflect(next(&mut events, |e| matches!(e, Event::Snapshot(_))).await);
+    ui.set_lab_search("划词".into());
+    ui.invoke_filter_labs(ui.get_lab_search(), 0);
+    let row = ui.get_lab_cards().row_data(0).unwrap();
+    assert!(row.has_settings && !row.enabled);
+    assert_eq!(row.page, UiPage::Selection);
+    ui.invoke_inspect_module(row.page);
+    assert!(ui.get_inspecting_disabled());
+    let original = fixture.service.binding(id).unwrap();
+    ui.invoke_module_target(4);
+    assert!(!open(&fixture.paths).settings.labs().unwrap().is_enabled(id));
+    ui.invoke_navigate(UiPage::Labs);
+    ui.invoke_toggle_lab(row.page, true);
+    reflect(
+        next(
+            &mut events,
+            |e| matches!(e, Event::Snapshot(s) if s.labs.is_enabled(id)),
+        )
+        .await,
+    );
+    ui.invoke_navigate(row.page);
+    assert_eq!(original, fixture.service.binding(id).unwrap());
+    assert!(!ui.get_inspecting_disabled());
+    for (index, code) in crate::view_model::LANGUAGE_CODES.iter().skip(1).enumerate() {
+        ui.invoke_module_target(index as i32);
+        reflect(next(&mut events, |e| matches!(e, Event::Snapshot(s) if s.pool.bindings()[&id].target_language == *code)).await);
+        assert_eq!(ui.get_binding().target_index, index as i32);
+    }
+    ui.invoke_module_target(-1);
+    ui.invoke_module_target(i32::MAX);
+    ui.invoke_toggle_lab(row.page, false);
+    reflect(
+        next(
+            &mut events,
+            |e| matches!(e, Event::Snapshot(s) if !s.labs.is_enabled(id)),
+        )
+        .await,
+    );
+    assert_eq!(ui.get_active_page(), UiPage::Labs);
+    assert!(!ui.get_navigation().iter().any(|item| item.page == row.page));
+    bus.send(Command::Stop).unwrap();
+    controller.await.unwrap();
+    let saved = open(&fixture.paths);
+    assert!(!saved.settings.labs().unwrap().is_enabled(id));
+    assert_eq!(saved.binding(id).unwrap().target_language, "ru");
+    saved.set_lab(id, true).unwrap();
+    assert_eq!(
+        open(&fixture.paths).binding(id).unwrap().target_language,
+        "ru"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_model_choice_cannot_dismiss_the_picker_or_resubmit_to_the_previous_service() {
+    use super::{Fixture, next};
+    use crate::{
+        commands::{Command, Event},
+        ui_bridge::{Bridge, UiState},
+        ui_events::on_event,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let _clock = TestClock::install();
+    let fixture = Fixture::new(false);
+    let ui = MainWindow::new().unwrap();
+    let state = Arc::new(Mutex::new(UiState::default()));
+    let (bus, mut events, controller) = fixture.start();
+    let bridge = Bridge::new(&ui, bus.clone(), state.clone());
+    bridge.bind(&ui);
+    bridge.bind_pool(&ui);
+    bridge.bind_translation_history(&ui);
+    let reflect = |event| on_event(&ui, &mut state.lock().unwrap(), event);
+    reflect(next(&mut events, |e| matches!(e, Event::Snapshot(_))).await);
+    ui.invoke_navigate(UiPage::Io);
+    ui.set_source_text("private draft".into());
+    ui.invoke_open_pool(crate::PoolKind::Translation, true);
+    std::fs::create_dir_all(fixture.paths.settings_dir.join("model-pool.json")).unwrap();
+    ui.invoke_choose_model("bing-free".into());
+    assert!(ui.get_pool_saving());
+    ui.invoke_choose_model("volcengine-free".into());
+    ui.invoke_pool_tab(crate::PoolKind::Ocr);
+    ui.invoke_open_pool(crate::PoolKind::Ocr, false);
+    ui.invoke_configure_model("openai-compatible".into());
+    ui.invoke_import_local();
+    ui.invoke_create_model();
+    ui.invoke_close_pool();
+    assert!(ui.get_pool_open() && ui.get_pool_saving());
+    assert_eq!(ui.get_pool_kind(), crate::PoolKind::Translation);
+    assert_eq!(ui.get_editor_mode(), crate::EditorMode::List);
+    ui.invoke_io_translate();
+    assert!(!ui.get_translation_busy());
+    reflect(next(&mut events, |e| matches!(e, Event::ModelChosen(_, Err(_)))).await);
+    assert!(ui.get_pool_open() && !ui.get_pool_saving());
+    reflect(Event::SnapshotUnavailable);
+    assert!(!ui.get_ready());
+    ui.invoke_io_translate();
+    assert!(!ui.get_translation_busy());
+    assert_eq!(ui.get_source_text().as_str(), "private draft");
+    bus.send(Command::Stop).unwrap();
+    controller.await.unwrap();
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(
+            event,
+            Event::ModelChosen(..) | Event::Translation(..)
+        ));
+    }
+    assert!(fixture.service.current_network().is_none());
+}
+
+#[test]
+fn chinese_script_limitations_follow_the_selected_target_only() {
+    use crate::view_model::language_note;
+    for provider in ["deeplx", "yandex-free"] {
+        for lang in &bs_core::TRANSLATION_LANGUAGES[1..] {
+            for en in [false, true] {
+                assert_eq!(
+                    !language_note(Some(provider), "auto", lang, en).is_empty(),
+                    lang.starts_with("zh-")
+                );
+            }
+        }
+    }
+    assert!(language_note(Some("openai-compatible"), "auto", "zh-Hans", false).is_empty());
+    for en in [false, true] {
+        let note = |source, target| language_note(Some("youdao-free"), source, target, en);
+        for target in ["en", "ja", "ko", "fr", "es", "ru"] {
+            assert!(!note("auto", target).is_empty());
+            assert!(note("zh-Hans", target).is_empty());
+            assert!(note(target, "zh-Hans").is_empty());
+            assert!(!note("de", target).is_empty());
+        }
+        assert!(!note("auto", "de").is_empty());
+        assert!(!note("auto", "zh-Hant").is_empty());
+        assert!(note("auto", "zh-Hans").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn language_write_failure_restores_both_indices_without_erasing_the_source() {
+    use super::{Fixture, next};
+    use crate::{
+        commands::{Command, Event},
+        ui_bridge::{Bridge, UiState},
+        ui_events::on_event,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let _clock = TestClock::install();
+    let fixture = Fixture::new(false);
+    let ui = MainWindow::new().unwrap();
+    let state = Arc::new(Mutex::new(UiState::default()));
+    let (bus, mut events, controller) = fixture.start();
+    let bridge = Bridge::new(&ui, bus.clone(), state.clone());
+    bridge.bind(&ui);
+    bridge.bind_translation_history(&ui);
+    let reflect = |event| on_event(&ui, &mut state.lock().unwrap(), event);
+    reflect(next(&mut events, |e| matches!(e, Event::Snapshot(_))).await);
+    ui.invoke_navigate(UiPage::Io);
+    ui.set_source_text("unsaved text".into());
+    let before = (ui.get_source_index(), ui.get_target_index());
+    std::fs::create_dir_all(fixture.paths.settings_dir.join("model-pool.json")).unwrap();
+    let new_target = (before.1 + 1) % 9;
+    ui.set_target_index(new_target);
+    ui.invoke_io_target(new_target);
+    ui.invoke_io_translate();
+    assert!(!ui.get_translation_busy());
+    reflect(next(&mut events, |e| matches!(e, Event::RestoreIoLanguages(..))).await);
+    reflect(next(&mut events, |e| matches!(e, Event::Error(_))).await);
+    assert_eq!(before, (ui.get_source_index(), ui.get_target_index()));
+    assert_eq!(ui.get_source_text().as_str(), "unsaved text");
+    assert!(ui.get_toast_warning());
+    bus.send(Command::Stop).unwrap();
+    controller.await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_feature_switch_preserves_pending_work_until_disable_is_confirmed() {
+    use super::{Fixture, next};
+    use crate::{
+        IoFiles,
+        commands::{Command, Event},
+        ui_bridge::{Bridge, UiState},
+        ui_events::on_event,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let _clock = TestClock::install();
+    let fixture = Fixture::new(false);
+    let ui = MainWindow::new().unwrap();
+    let state = Arc::new(Mutex::new(UiState::default()));
+    let (bus, mut events, controller) = fixture.start();
+    let bridge = Bridge::new(&ui, bus.clone(), state.clone());
+    bridge.bind(&ui);
+    let reflect = |event| on_event(&ui, &mut state.lock().unwrap(), event);
+    reflect(next(&mut events, |e| matches!(e, Event::Snapshot(_))).await);
+    let path = fixture.paths.settings_dir.join("labs.json");
+    std::fs::create_dir_all(&path).unwrap();
+    ui.set_source_text("input".into());
+    ui.set_translation_busy(true);
+    ui.global::<IoFiles>().set_image_busy(true);
+    ui.invoke_toggle_lab(UiPage::Io, false);
+    reflect(next(&mut events, |e| matches!(e, Event::Error(_))).await);
+    assert!(ui.get_translation_busy() && ui.global::<IoFiles>().get_image_busy());
+    std::fs::remove_dir(path).unwrap();
+    ui.invoke_toggle_lab(UiPage::Io, false);
+    reflect(next(&mut events, |e| matches!(e, Event::Snapshot(s) if !s.labs.is_enabled(bs_core::ModuleId::IoTranslate))).await);
+    assert!(!ui.get_translation_busy() && !ui.global::<IoFiles>().get_image_busy());
+    assert_eq!(ui.get_source_text(), "input");
+    bus.send(Command::Stop).unwrap();
+    controller.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "local loopback and SQLite timing. Run this test by itself"]
+async fn translation_delivery_timing() {
+    use super::{Fixture, accept_request, configure_mock, next, reply};
+    use crate::{
+        commands::{Command, Event},
+        ui_bridge::{Bridge, UiState},
+        ui_events::on_event,
+    };
+    use bs_platform::diagnostics;
+    use std::{
+        sync::{Arc, Mutex},
+        time::Instant,
+    };
+    let _clock = TestClock::install();
+    let fixture = Fixture::new(false);
+    let session = diagnostics::start(&fixture.paths.data_root).unwrap();
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    configure_mock(&fixture, &server);
+    let ui = MainWindow::new().unwrap();
+    let state = Arc::new(Mutex::new(UiState::default()));
+    let (bus, mut events, controller) = fixture.start();
+    let bridge = Bridge::new(&ui, bus.clone(), state.clone());
+    bridge.bind(&ui);
+    bridge.bind_translation_history(&ui);
+    let reflect = |event| on_event(&ui, &mut state.lock().unwrap(), event);
+    reflect(next(&mut events, |e| matches!(e, Event::Snapshot(_))).await);
+    ui.invoke_navigate(UiPage::Io);
+    show(&ui);
+    ui.window().take_snapshot().unwrap();
+    for i in 0..31 {
+        ui.set_source_text("Open file".into());
+        ui.invoke_source_edited("Open file".into());
+        let start = Instant::now();
+        ui.invoke_io_translate();
+        let mut stream = accept_request(&server, "Open file").await;
+        let arrived = start.elapsed().as_micros();
+        reply(&mut stream, "打开文件").await;
+        let returned = start.elapsed().as_micros();
+        reflect(next(&mut events, |e| matches!(e, Event::Translation(_, _))).await);
+        let ready = start.elapsed().as_micros();
+        assert_eq!(ui.get_translated_text(), "打开文件");
+        assert!(!ui.get_translation_busy());
+        ui.window().take_snapshot().unwrap();
+        let frame = start.elapsed().as_micros();
+        eprintln!(
+            "iteration={i} arrival_us={arrived} return_us={returned} ready_us={ready} frame_us={frame}"
+        );
+    }
+    bus.send(Command::Stop).unwrap();
+    controller.await.unwrap();
+    let query = bs_core::HistoryQuery {
+        limit: 50,
+        ..Default::default()
+    };
+    assert_eq!(fixture.service.search_history(&query).unwrap().len(), 31);
+    drop(session);
+    let path = diagnostics::log_path(&fixture.paths.data_root);
+    if path.exists() {
+        let log = std::fs::read_to_string(path).unwrap();
+        for forbidden in [
+            "Open file",
+            "打开文件",
+            "fake-credential-fixture",
+            fixture.paths.data_root.to_str().unwrap(),
+        ] {
+            assert!(!log.contains(forbidden));
+        }
+        for line in log.lines().filter(|l| l.starts_with("timing ")) {
+            eprintln!("{line}");
+        }
+    }
 }

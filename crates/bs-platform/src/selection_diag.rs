@@ -55,6 +55,7 @@ pub(super) fn event(stage: &'static str, outcome: &'static str, start: Instant) 
         | "uia_init"
         | "uia_initial_focus"
         | "focus_check"
+        | "edit_selection"
         | "uia_selection"
         | "uia_selection_after_release"
         | "conflicting_keys"

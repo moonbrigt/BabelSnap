@@ -1,22 +1,13 @@
 use super::{
     Mode, Result,
-    annotations::{self, EMOJI, Gesture, STROKES, TOOL_LABELS, TOOLS, Tool},
+    annotations::{self, EMOJI, Gesture, STROKES, TOOLS, Tool},
     coordinator::{Output, SessionLease},
     image::{self, SelectionImage, Source},
 };
-use crate::{CaptureOverlay, PinWindow, view_model};
+use crate::{CaptureOverlay, I18n, PinWindow, view_model};
 use bs_core::{AnnotationStyle, IntPoint, IntRect};
 use bs_platform::CapturedFrame;
-use slint::{
-    ComponentHandle, SharedString,
-    winit_030::{
-        EventResult, WinitWindowAccessor,
-        winit::{
-            event::{ElementState, WindowEvent},
-            keyboard::{Key, NamedKey},
-        },
-    },
-};
+use slint::{ComponentHandle, SharedString};
 use std::{
     cell::RefCell,
     path::Path,
@@ -77,7 +68,14 @@ impl Editor {
                     _ => SharedString::default(),
                 };
                 if matches!(tool, Tool::Text | Tool::Emoji) && content.is_empty() {
-                    ui.set_error("请先输入文字或选择表情".into());
+                    ui.set_error(
+                        view_model::tr(
+                            ui.global::<I18n>().get_english(),
+                            "请先输入文字或选择表情",
+                            "Enter text or choose an emoji first.",
+                        )
+                        .into(),
+                    );
                     return Ok(());
                 }
                 self.gesture = Some(Gesture {
@@ -133,8 +131,9 @@ impl Editor {
     }
 }
 
-async fn edit(source: Source, mode: Mode) -> Result<Option<(i32, SelectionImage)>> {
+async fn edit(source: Source, mode: Mode, english: bool) -> Result<Option<(i32, SelectionImage)>> {
     let ui = CaptureOverlay::new().map_err(|e| e.to_string())?;
+    ui.global::<I18n>().set_english(english);
     let bounds = source.bounds();
     let pinned = matches!(source, Source::Pinned(_));
     let rgba = match &source {
@@ -149,7 +148,9 @@ async fn edit(source: Source, mode: Mode) -> Result<Option<(i32, SelectionImage)
     ui.set_aspect(bounds.width as f32 / bounds.height as f32);
     ui.set_pinned(pinned);
     ui.set_one_step(mode != Mode::Normal);
-    ui.set_tools(view_model::list(TOOL_LABELS.map(SharedString::from)));
+    ui.set_tools(view_model::list(
+        TOOLS.map(|tool| SharedString::from(tool.label(english))),
+    ));
     ui.set_glyphs(view_model::list(EMOJI.map(SharedString::from)));
     ui.set_emoji(EMOJI[0].into());
     if pinned {
@@ -176,7 +177,7 @@ async fn edit(source: Source, mode: Mode) -> Result<Option<(i32, SelectionImage)
             if let Err(e) = state.pointer(&ui, phase, x, y) {
                 ui.set_error(e.into());
             } else if phase == 2 && mode != Mode::Normal && !state.image.rect.is_empty() {
-                ui.invoke_finish(if mode == Mode::QuickPin { 2 } else { 5 });
+                ui.invoke_finish(5);
             }
         }
     });
@@ -210,19 +211,6 @@ async fn edit(source: Source, mode: Mode) -> Result<Option<(i32, SelectionImage)
         }
         slint::CloseRequestResponse::HideWindow
     });
-    let weak = ui.as_weak();
-    ui.window().on_winit_window_event(move |_, ev| {
-        if let WindowEvent::KeyboardInput { event, .. } = ev
-            && event.state == ElementState::Pressed
-            && event.logical_key == Key::Named(NamedKey::Escape)
-        {
-            if let Some(ui) = weak.upgrade() {
-                ui.invoke_finish(-1);
-            }
-            return EventResult::PreventDefault;
-        }
-        EventResult::Propagate
-    });
     ui.window().set_fullscreen(!pinned);
     ui.show().map_err(|e| e.to_string())?;
     let action = rx.await.unwrap_or(-1);
@@ -235,8 +223,13 @@ async fn edit(source: Source, mode: Mode) -> Result<Option<(i32, SelectionImage)
     Ok(Some((action, state.image)))
 }
 
-pub(super) async fn capture(source: Source, directory: &Path, mode: Mode) -> Result<Output> {
-    let Some((action, mut selected)) = edit(source, mode).await? else {
+pub(super) async fn capture(
+    source: Source,
+    directory: &Path,
+    mode: Mode,
+    english: bool,
+) -> Result<Output> {
+    let Some((action, mut selected)) = edit(source, mode, english).await? else {
         return Ok(Output::Cancelled);
     };
     let origin = match &selected.source {
@@ -252,13 +245,18 @@ pub(super) async fn capture(source: Source, directory: &Path, mode: Mode) -> Res
     Ok(match action {
         0 => {
             image::copy(&selected.materialize()?)?;
-            Output::Notice("已复制截图".into())
+            Output::Notice(view_model::tr(english, "已复制截图", "Screenshot copied").into())
         }
         1 => Output::Notice(format!(
-            "已保存到 {}",
+            "{} {}",
+            view_model::tr(english, "已保存到", "Saved to"),
             image::save(directory, |out| selected.write(out))?.display()
         )),
-        2 => Output::Pin(selected.materialize()?, IntPoint::new(bounds.x, bounds.y)),
+        2 => Output::Pin(
+            selected.materialize()?,
+            None,
+            IntPoint::new(bounds.x, bounds.y),
+        ),
         3 | 4 => {
             let frame = selected.materialize()?;
             if action == 3 {
@@ -267,13 +265,19 @@ pub(super) async fn capture(source: Source, directory: &Path, mode: Mode) -> Res
                 Output::Translate(frame)
             }
         }
-        5 => Output::SilentOcr(selected.materialize()?, bounds),
+        5 => Output::SilentOcr(
+            selected.materialize()?,
+            bounds,
+            super::silent_ocr::ConfirmedClipboard::capture(),
+        ),
         _ => Output::Cancelled,
     })
 }
 pub(super) fn bind_pin_editor(ui: &PinWindow, frame: Rc<RefCell<Arc<CapturedFrame>>>) {
     let weak = ui.as_weak();
     ui.on_edit(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let english = ui.global::<I18n>().get_english();
         let Some(lease) = SessionLease::acquire() else {
             return;
         };
@@ -281,7 +285,7 @@ pub(super) fn bind_pin_editor(ui: &PinWindow, frame: Rc<RefCell<Arc<CapturedFram
         let frame = frame.clone();
         let weak = weak.clone();
         let _ = slint::spawn_local(async move {
-            let result = edit(source, Mode::Normal)
+            let result = edit(source, Mode::Normal, english)
                 .await
                 .and_then(|selected| selected.map(|(_, image)| image.materialize()).transpose());
             if let Some(ui) = weak.upgrade() {

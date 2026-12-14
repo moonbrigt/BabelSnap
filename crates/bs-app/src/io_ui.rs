@@ -26,6 +26,7 @@ pub(crate) struct FileUiState {
     #[cfg(windows)]
     ocr_engine: String,
     ocr_lines: Vec<bs_core::OcrLine>,
+    overflow_translation: Option<String>,
     documents: Vec<DocumentView>,
 }
 
@@ -69,6 +70,9 @@ impl DocumentView {
                 DocumentStage::Extracting => tr(en, "正在提取文档", "Extracting document").into(),
                 DocumentStage::Translating => tr(en, "正在翻译", "Translating").into(),
                 DocumentStage::Writing => tr(en, "正在生成译文", "Writing document").into(),
+                DocumentStage::Completed if progress.history_warning => {
+                    tr(en, "已导出，历史未写入", "Exported, history not saved").into()
+                }
                 DocumentStage::Completed => tr(en, "已完成", "Completed").into(),
                 DocumentStage::Cancelled => tr(en, "已取消", "Cancelled").into(),
                 DocumentStage::Failed => progress.error.as_deref().map_or_else(
@@ -81,6 +85,21 @@ impl DocumentView {
 }
 
 impl FileUiState {
+    pub(crate) fn invalidate_image(&mut self, ui: &MainWindow) {
+        self.cancel_pending_image(ui);
+        clear_translation(&ui.global::<IoFiles>(), self);
+    }
+
+    pub(crate) fn cancel_pending_image(&mut self, ui: &MainWindow) -> bool {
+        let files = ui.global::<IoFiles>();
+        if !files.get_image_busy() {
+            return false;
+        }
+        self.image_ticket = self.image_ticket.wrapping_add(1);
+        files.set_image_busy(false);
+        true
+    }
+
     fn add_document(&mut self, path: PathBuf) {
         self.document_ticket = self.document_ticket.wrapping_add(1);
         self.documents.push(DocumentView {
@@ -159,6 +178,10 @@ impl Bridge {
             if let Some(original) = captured_frame(files.get_original_image()) {
                 let state = bridge.state.lock().expect("UI state poisoned");
                 let recognized = crate::capture::RecognizedText {
+                    #[cfg(windows)]
+                    partial: None,
+                    translation: state.files.overflow_translation.clone(),
+                    trace: Default::default(),
                     text: text.to_string(),
                     lines: state.files.ocr_lines.clone(),
                     #[cfg(windows)]
@@ -170,7 +193,9 @@ impl Bridge {
                     recognized,
                     bs_core::ModuleId::IoTranslate,
                     bridge.sender.clone(),
-                ) {
+                )
+                .map(|w| w.global::<crate::I18n>().set_english(english(ui)))
+                {
                     toast(ui, error, true);
                 }
             }
@@ -234,7 +259,9 @@ impl Bridge {
                 bs_core::IntPoint::new(pos.x + 36, pos.y + 72),
                 directory,
                 bridge.sender.clone(),
-            ) {
+            )
+            .map(|w| w.global::<crate::I18n>().set_english(english(ui)))
+            {
                 toast(ui, error, true);
             }
         }));
@@ -329,11 +356,13 @@ impl Bridge {
     }
 
     fn stop_image(&self, ui: &MainWindow) {
-        let files = ui.global::<IoFiles>();
-        if files.get_image_busy() {
-            let mut state = self.state.lock().expect("UI state poisoned");
-            state.files.image_ticket = state.files.image_ticket.wrapping_add(1);
-            files.set_image_busy(false);
+        if self
+            .state
+            .lock()
+            .expect("UI state poisoned")
+            .files
+            .cancel_pending_image(ui)
+        {
             self.send(ui, Command::Io(IoCommand::CancelImage));
         }
     }
@@ -422,6 +451,10 @@ impl Bridge {
             files.set_original_image(Image::from_rgba8(original));
             state.files.file_bytes = Some(bytes);
         }
+        if ui.get_pool_saving() || state.pending_languages.is_some() {
+            crate::translation_ui::show_pending(ui);
+            return;
+        }
         if ui.get_binding().unconfirmed {
             files.set_image_status(
                 tr(
@@ -462,6 +495,10 @@ impl Bridge {
 
     fn start_document(&self, ui: &MainWindow, ticket: i32) {
         let mut state = self.state.lock().expect("UI state poisoned");
+        if ui.get_pool_saving() || state.pending_languages.is_some() {
+            crate::translation_ui::show_pending(ui);
+            return;
+        }
         if ui.get_binding().unconfirmed || !state.files.can_submit() {
             return;
         }
@@ -622,6 +659,8 @@ fn clear_translation(files: &IoFiles<'_>, state: &mut FileUiState) {
     files.set_image_status("".into());
     files.set_translated_image(Image::default());
     state.ocr_lines.clear();
+    state.overflow_translation = None;
+    files.set_has_overflow(false);
     files.set_image_source("".into());
 }
 
@@ -647,11 +686,13 @@ pub(crate) fn on_io_event(ui: &MainWindow, state: &mut FileUiState, event: IoEve
                     {
                         state.ocr_engine = result.ocr_name;
                     }
-                    files.set_image_status("".into());
+                    state.overflow_translation =
+                        (result.omitted_blocks > 0).then_some(result.translated_text);
+                    files.set_has_overflow(state.overflow_translation.is_some());
+                    files.set_image_status(if state.overflow_translation.is_some() {
+                        tr(en, "部分译文放不下，导出保留对应原文。点「完整译文」查看。", "Some translations did not fit. Export keeps the original in those areas. Open Full text to read them.")
+                    } else { "" }.into());
                     state.image_export = Some(outcome.export);
-                    if outcome.history_warning {
-                        history_warning(ui);
-                    }
                 }
                 Err(error) => files.set_image_status(feedback::error(&error, en).into()),
             }
@@ -664,7 +705,9 @@ pub(crate) fn on_io_event(ui: &MainWindow, state: &mut FileUiState, event: IoEve
                 if progress.history_warning {
                     history_warning(ui);
                 }
-                if progress.cleanup_warning {
+                if progress.cleanup_warning
+                    && !job.progress().is_some_and(|old| old.cleanup_warning)
+                {
                     toast(
                         ui,
                         tr(

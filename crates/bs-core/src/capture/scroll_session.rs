@@ -1,4 +1,7 @@
-use super::{FrameView, IntRect, PixelFormat, ScrollMatchOutcome, ScrollMatcher};
+use super::{
+    FrameView, IntRect, PixelFormat, ScrollMatchOutcome, ScrollMatcher,
+    scroll_matcher::AnchorConflict,
+};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -25,20 +28,33 @@ impl ScrollStrip {
         FrameView::rgba(self.width, self.height, &self.pixels_rgba)
     }
     fn copy(frame: FrameView<'_>, start: u32) -> Self {
-        let mut pixels_rgba =
-            Vec::with_capacity((frame.height - start) as usize * frame.width as usize * 4);
-        for row in frame.rows().skip(start as usize) {
-            pixels_rgba.extend_from_slice(row)
-        }
-        if frame.format == PixelFormat::Bgra {
-            for p in pixels_rgba.as_chunks_mut::<4>().0 {
-                p.swap(0, 2)
-            }
-        }
-        Self {
-            pixels_rgba,
+        let mut strip = Self {
+            pixels_rgba: Vec::new(),
             width: frame.width,
             height: frame.height - start,
+        };
+        strip.read(frame, start);
+        strip
+    }
+
+    fn read(&mut self, frame: FrameView<'_>, start: u32) {
+        let stride = self.width as usize * 4;
+        let length = self.height as usize * stride;
+        self.pixels_rgba.clear();
+        self.pixels_rgba.reserve(length);
+        if frame.stride == stride {
+            let offset = start as usize * stride;
+            self.pixels_rgba
+                .extend_from_slice(&frame.pixels[offset..offset + length]);
+        } else {
+            for row in frame.rows().skip(start as usize) {
+                self.pixels_rgba.extend_from_slice(row);
+            }
+        }
+        if frame.format == PixelFormat::Bgra {
+            for p in self.pixels_rgba.as_chunks_mut::<4>().0 {
+                p.swap(0, 2)
+            }
         }
     }
 
@@ -125,9 +141,9 @@ impl ScrollSession {
             return Err(ScrollError::InvalidFrame);
         }
         let mut reference = self.position;
-        let (mut outcome, mut viewport) =
-            ScrollMatcher::match_regions(self.last.view(), frame, self.viewport);
-        if outcome == ScrollMatchOutcome::NoOverlap {
+        let mut alignment = ScrollMatcher::match_regions(self.last.view(), frame, self.viewport);
+        let disputed = matches!(alignment, Err(AnchorConflict::DisputedColumns));
+        if disputed || matches!(alignment, Ok((ScrollMatchOutcome::NoOverlap, _))) {
             let tail = i64::from(self.height - frame.height);
             let moving_height = self.viewport.map_or(frame.height, |r| r.height as u32);
             // Reconstruct two overlapping views from committed strips on demand.
@@ -137,18 +153,28 @@ impl ScrollSession {
                     continue;
                 }
                 let anchor = self.retained_view(origin as u32);
-                let matched = ScrollMatcher::match_regions(anchor.view(), frame, self.viewport);
-                if matched.0 != ScrollMatchOutcome::NoOverlap {
+                alignment = ScrollMatcher::match_regions(anchor.view(), frame, self.viewport);
+                let Ok((outcome, _)) = alignment else {
+                    break;
+                };
+                if outcome != ScrollMatchOutcome::NoOverlap {
+                    // Sparse chat bubbles may disagree in individual bands
+                    // after a long rollback. Only rejoin that case at an
+                    // already committed, byte-identical viewport.
+                    if disputed && !self.has_retained_view(origin, outcome, frame) {
+                        alignment = Err(AnchorConflict::DisputedColumns);
+                        break;
+                    }
                     reference = origin;
-                    (outcome, viewport) = matched;
                     if outcome == ScrollMatchOutcome::Stationary {
                         self.position = origin;
-                        self.last = ScrollStrip::copy(frame, 0);
+                        self.last.read(frame, 0);
                     }
                     break;
                 }
             }
         }
+        let (outcome, viewport) = alignment.unwrap_or((ScrollMatchOutcome::NoOverlap, None));
         match outcome {
             ScrollMatchOutcome::Matched {
                 seam_in_prev,
@@ -182,7 +208,7 @@ impl ScrollSession {
                 self.viewport = Some(viewport);
                 self.position = position;
                 self.height = i64::from(self.height).max(end) as u32;
-                self.last = ScrollStrip::copy(frame, 0);
+                self.last.read(frame, 0);
                 self.stationary = 0;
             }
             ScrollMatchOutcome::Stationary => {
@@ -206,6 +232,40 @@ impl ScrollSession {
         }
         Ok(outcome)
     }
+    fn has_retained_view(
+        &self,
+        origin: i64,
+        outcome: ScrollMatchOutcome,
+        frame: FrameView<'_>,
+    ) -> bool {
+        let Some(rect) = self.viewport else {
+            return false;
+        };
+        let mut position = origin;
+        if let ScrollMatchOutcome::Matched {
+            seam_in_prev,
+            seam_in_next,
+            ..
+        } = outcome
+        {
+            position += i64::from(seam_in_prev) - i64::from(seam_in_next);
+        }
+        if frame.format != PixelFormat::Rgba
+            || position < 0
+            || position + i64::from(frame.height) > i64::from(self.height)
+        {
+            return false;
+        }
+        let bytes = rect.x as usize * 4..rect.right() as usize * 4;
+        self.strips
+            .iter()
+            .flat_map(|s| s.pixels_rgba.chunks_exact(self.width() as usize * 4))
+            .skip(position as usize + rect.y as usize)
+            .zip(frame.rows().skip(rect.y as usize))
+            .take(rect.height as usize)
+            .all(|(a, b)| a[bytes.clone()] == b[bytes.clone()])
+    }
+
     fn retained_view(&self, origin: u32) -> ScrollStrip {
         let h = self.last.height;
         let (top, bottom) = self

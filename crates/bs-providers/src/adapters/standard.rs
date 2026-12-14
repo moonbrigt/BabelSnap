@@ -139,12 +139,54 @@ async fn openai_chat(
     key: Option<&str>,
     timeout: Option<Duration>,
 ) -> Result<Segment, ProviderError> {
-    let request = c.http.request(Method::POST, url).json(&json!({
-        "model": model, "stream": false, "messages": [
+    let mut body = json!({"model": model, "stream": false});
+    body["messages"] = match hymt_prompt_for_input(
+        &c.model.id,
+        &c.request.source_language,
+        &c.request.target_language,
+        c.text,
+        c.image_label,
+    ) {
+        Some(input) if crate::hymt_trial_enabled(c.model) => {
+            // Greedy decoding keeps retries of a short instruction reproducible.
+            body["temperature"] = json!(0);
+            json!([{"role":"user","content":input}])
+        }
+        _ => json!([
             {"role": "system", "content": prompt(c)},
             {"role": "user", "content": c.text}
-        ]
-    }));
+        ]),
+    };
+    send_chat(c, url, key, timeout, body).await
+}
+
+pub(crate) async fn image_chat(
+    c: &Context<'_>,
+    png: &[u8],
+    instruction: &str,
+) -> Result<Segment, ProviderError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let url = c.url("chat/completions")?;
+    // Never send a direct screenshot to a text-only or non-local destination.
+    bs_core::validate_endpoint_url(url.as_str(), true)?;
+    let body = json!({
+        "model": c.model.remote_model_name, "stream": false,
+        "messages": [{"role":"user","content":[
+            {"type":"text","text":instruction},
+            {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}", STANDARD.encode(png))}}
+        ]}]
+    });
+    send_chat(c, url, c.optional_key("apiKey"), None, body).await
+}
+
+async fn send_chat(
+    c: &Context<'_>,
+    url: Url,
+    key: Option<&str>,
+    timeout: Option<Duration>,
+    body: serde_json::Value,
+) -> Result<Segment, ProviderError> {
+    let request = c.http.request(Method::POST, url).json(&body);
     let mut request = bearer(request, key);
     if let Some(timeout) = timeout {
         request = request.timeout(timeout);
@@ -264,6 +306,101 @@ impl TranslationAdapter for Anthropic {
     }
 }
 
+// HY-MT 1.5 uses a single instruction + segment in the user turn.
+// A bare BCP 47 tag in a system message can reverse Simplified/Traditional.
+fn hymt_prompt_for_input(
+    id: &str,
+    source: &str,
+    target: &str,
+    text: &str,
+    image_label: bool,
+) -> Option<String> {
+    if id != bs_core::catalog::HY_MT {
+        return None;
+    }
+    let (zh, en) = match target {
+        "zh-Hans" => ("简体中文", "Simplified Chinese"),
+        "zh-Hant" => ("繁体中文", "Traditional Chinese"),
+        "en" => ("英语", "English"),
+        "ja" => ("日语", "Japanese"),
+        "ko" => ("韩语", "Korean"),
+        "fr" => ("法语", "French"),
+        "de" => ("德语", "German"),
+        "es" => ("西班牙语", "Spanish"),
+        "ru" => ("俄语", "Russian"),
+        _ => return None,
+    };
+    // This is an instruction choice, not a detection result. Do not change
+    // the language recorded in history when the engine returns no code.
+    let auto_han =
+        source == "auto" && matches!(target, "en" | "ja" | "ko") && predominantly_han(text);
+    if target == "en" && (source == "zh-Hans" || auto_han) {
+        // Repeating an instruction in the input can make the small model
+        // translate the instruction itself ("keep the original file" became
+        // "keep the original format and meaning of the file").
+        return Some(
+            if ["保留", "原文", "格式", "含义", "原意"]
+                .iter()
+                .any(|term| text.contains(term))
+            {
+                format!("请将以下内容翻译成英语。只输出译文。\n\n{text}")
+            } else if text.contains('次') {
+                format!(
+                    "请将以下内容翻译成英语，准确保留原意及格式，尤其注意否定、条件和次数。只输出译文。\n\n{text}"
+                )
+            } else {
+                format!("请将以下内容翻译成英语，保留原文的格式和含义。只输出译文。\n\n{text}")
+            },
+        );
+    }
+    if image_label && matches!(source, "en" | "auto") && target == "zh-Hans" && short_label(text) {
+        return Some(format!(
+            "将以下软件界面文字翻译成简体中文，保留产品名称、快捷键和占位符，只输出译文：\n\n{text}"
+        ));
+    }
+    // For an explicit count in a predominantly Han input, the Chinese
+    // template better preserves who performs the action. Do not apply it to
+    // generic time markers such as "next time" or to all CJK scripts.
+    let counted = auto_han
+        && text.match_indices('次').any(|(at, _)| {
+            text[..at].trim_end().ends_with(|c: char| {
+                c.is_numeric() || "一二两兩三四五六七八九十百千万萬".contains(c)
+            })
+        });
+    Some(
+        if source.starts_with("zh") || target.starts_with("zh") || counted {
+            format!("将以下文本翻译为{zh}，注意只需要输出翻译后的结果，不要额外解释：\n\n{text}")
+        } else {
+            format!(
+                "Translate the following segment into {en}, without additional explanation.\n\n{text}"
+            )
+        },
+    )
+}
+
+fn predominantly_han(text: &str) -> bool {
+    let mut han = 0;
+    let mut letters = 0;
+    for c in text.chars().filter(|c| c.is_alphabetic()) {
+        if matches!(c, '\u{3040}'..='\u{30ff}' | '\u{ac00}'..='\u{d7af}' | '\u{ff66}'..='\u{ff9f}')
+        {
+            return false;
+        }
+        letters += 1;
+        han += usize::from(matches!(c, '\u{3400}'..='\u{9fff}'));
+    }
+    han >= 3 && han * 2 > letters
+}
+
+fn short_label(text: &str) -> bool {
+    text.len() <= 48
+        && text.split_whitespace().count() <= 5
+        && text.starts_with(|c: char| c.is_ascii_uppercase())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || matches!(c, ' ' | '…' | '-'))
+}
+
 fn prompt(c: &Context<'_>) -> String {
     let source = match c.request.source_language.as_str() {
         "auto" => "the detected language",
@@ -374,5 +511,110 @@ impl TranslationAdapter for Azure {
             "text",
             row["detectedLanguage"]["language"].as_str(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hymt_prompt_for_input;
+    fn hymt_prompt(id: &str, source: &str, target: &str, text: &str) -> Option<String> {
+        hymt_prompt_for_input(id, source, target, text, false)
+    }
+
+    #[test]
+    fn label_context_does_not_reinterpret_sentences_code_or_plain_text() {
+        let image = |t| hymt_prompt_for_input(HY_MT, "auto", "zh-Hans", t, true).unwrap();
+        assert!(image("Save as").contains("软件界面"));
+        assert!(image("Open in private window").ends_with("Open in private window"));
+        for input in [
+            "Do not retry.",
+            "X = 2",
+            "New\nFile",
+            "S再試行",
+            "Use this file to review your changes",
+        ] {
+            assert!(!image(input).contains("软件界面"));
+        }
+        assert!(
+            !hymt_prompt(HY_MT, "en", "zh-Hans", "Save as")
+                .unwrap()
+                .contains("软件界面")
+        );
+        for input in ["仅允许一次", "每天最多三次。"] {
+            assert!(
+                hymt_prompt(HY_MT, "auto", "en", input)
+                    .unwrap()
+                    .contains("次数")
+            );
+        }
+        for input in ["一度だけ返金します", "지불한 금액", "foo()"] {
+            assert!(
+                hymt_prompt(HY_MT, "auto", "en", input)
+                    .unwrap()
+                    .starts_with("Translate")
+            );
+        }
+    }
+    use bs_core::catalog::HY_MT;
+
+    #[test]
+    fn language_hints_do_not_repeat_the_request_or_turn_time_markers_into_counts() {
+        for text in ["请保留原文件！", "保留原文", "这个格式正确吗？"] {
+            let p = hymt_prompt(HY_MT, "zh-Hans", "en", text).unwrap();
+            assert_eq!(p.matches(text).count(), 1);
+            assert!(!p.contains("格式和含义"));
+        }
+        for target in ["ja", "ko"] {
+            for text in ["只允许一次。", "每隔两次更新", "请检查 3 次。"] {
+                assert_eq!(
+                    hymt_prompt(HY_MT, "auto", target, text),
+                    hymt_prompt(HY_MT, "zh-Hans", target, text)
+                );
+            }
+            for text in [
+                "下次登录时重试。",
+                "本次更新",
+                "一度だけ返金します",
+                "지불한 금액",
+                "version 1.0",
+            ] {
+                assert!(
+                    hymt_prompt(HY_MT, "auto", target, text)
+                        .unwrap()
+                        .starts_with("Translate")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn local_translation_spells_out_targets_only_for_hymt() {
+        let text = "Do not disconnect the cable\nuntil the update is complete.";
+        for (target, script) in [("zh-Hans", "简体中文"), ("zh-Hant", "繁体中文")] {
+            let prompt = hymt_prompt(HY_MT, "en", target, text).unwrap();
+            assert!(prompt.contains(script));
+            assert!(prompt.ends_with(text));
+            assert_eq!(prompt.matches(text).count(), 1);
+            assert_eq!(hymt_prompt("openai-compatible", "en", target, text), None);
+        }
+        for target in bs_core::registry::TRANSLATION_LANGUAGES.iter().skip(1) {
+            assert!(hymt_prompt(HY_MT, "auto", target, text).is_some());
+        }
+        assert!(
+            hymt_prompt(HY_MT, "en", "ja", text)
+                .unwrap()
+                .contains("Japanese")
+        );
+        assert!(
+            hymt_prompt(HY_MT, "en", "ko", text)
+                .unwrap()
+                .contains("Korean")
+        );
+        assert!(
+            hymt_prompt(HY_MT, "zh-Hans", "ja", text)
+                .unwrap()
+                .contains("日语")
+        );
+        assert_eq!(hymt_prompt(HY_MT, "en", "auto", text), None);
     }
 }

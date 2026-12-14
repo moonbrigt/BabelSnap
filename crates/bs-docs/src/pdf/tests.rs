@@ -39,7 +39,7 @@ fn text_pdf() -> String {
     ])
 }
 
-fn raster_pdf(pages: usize, side: usize) -> String {
+pub(crate) fn raster_pdf(pages: usize, side: usize) -> String {
     let ids = (3..3 + pages)
         .map(|i| format!("{i} 0 R"))
         .collect::<Vec<_>>()
@@ -118,6 +118,51 @@ async fn offline_worker_roundtrip_and_utf8_korean() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(text.contains("한글") && text.contains("译 Hello"), "{text}");
+}
+
+#[tokio::test]
+async fn narrow_scan_puts_undrawn_image_translations_on_the_following_page() {
+    let root = tempfile::tempdir().unwrap();
+    let Some(worker) = runtime(root.path()) else {
+        return;
+    };
+    let stop = CancellationToken::new();
+    fs::write(root.path().join("input.pdf"), raster_pdf(1, 96)).unwrap();
+    let mut document = worker.extract(root.path(), &stop, |_, _| {}).await.unwrap();
+    assert_eq!(document.images.len(), 1);
+    assert!(document.images[0].continuation.is_empty());
+    document.images[0].continuation =
+        vec!["Full translation 17".into(), "Read the final row.".into()];
+    let plan = PdfPlan {
+        text: document.units,
+        images: document.images,
+    };
+    worker
+        .refill(root.path(), plan, &stop, |_, _| {})
+        .await
+        .unwrap();
+    fs::copy(
+        root.path().join("output.pdf"),
+        root.path().join("input.pdf"),
+    )
+    .unwrap();
+    let mut total = 0;
+    let recovered = worker
+        .extract(root.path(), &stop, |_, pages| total = pages)
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    let notes = recovered
+        .units
+        .iter()
+        .filter(|unit| unit.page == 1)
+        .map(|unit| unit.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        notes.contains("Full translation 17") && notes.contains("Read the final row."),
+        "{notes}"
+    );
 }
 
 async fn run_fixture(

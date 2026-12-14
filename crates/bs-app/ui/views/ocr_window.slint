@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { TabStrip, SegmentedTab, ActionIcon, Glyph, IconChoiceButton, ChoiceButton, Card, Divider, Metrics, Palette, WorkbenchText, CopyButton, ActivityStrip } from "../theme.slint";
+import { I18n, Hint, TabStrip, SegmentedTab, ActionIcon, Glyph, IconChoiceButton, ChoiceButton, Card, Divider, Metrics, Palette, WorkbenchText, CopyButton } from "../theme.slint";
 
 export struct OcrRow {
     text: string, left: float, top: float, w: float, h: float, paragraph: bool,
@@ -31,6 +31,11 @@ export component OcrResultWindow inherits Window {
     private property <int> hovered-row: -1;
     private property <int> hovered-box: -1;
     private property <int> selected: -1;
+    function focus-row(i: int) {
+        root.hovered-row = -1;
+        root.hovered-box = -1;
+        root.selected = clamp(i, 0, root.rows.length - 1);
+    }
     out property <int> active-line: hovered-box >= 0 ? hovered-box : hovered-row >= 0 ? hovered-row : selected;
     callback copy-line(string) -> bool;
     in property <image> original;
@@ -38,19 +43,29 @@ export component OcrResultWindow inherits Window {
     in property <image> translated;
     in property <bool> has-translation;
     in-out property <bool> show-translation: true;
+    in property <bool> text-only;
+    in property <bool> full-translation;
+    in-out property <bool> can-pin-partial;
+    callback discard-partial();
+    public function invalidate-partial() {
+        if root.can-pin-partial { root.can-pin-partial = false; root.discard-partial(); }
+    }
+    callback pin-partial();
     in-out property <bool> reading-translation;
     in-out property <string> source-text;
     in-out property <string> translated-text;
     out property <string> content: reading-translation ? translated-text : source-text;
-    in property <string> status: "识别完成";
+    in property <string> status: text-only ? I18n.t("视觉模型仅提供文字译文", "This vision model returns text only.") :
+        full-translation ? I18n.t("部分译文无法放入原图，已显示全文", "Some text did not fit. Showing the full translation.") : I18n.t("识别完成", "Text recognized");
     in property <string> engine-label;
     out property <length> preview-width: preview.width;
     out property <length> preview-height: preview.height;
     in property <bool> busy;
     callback copy-all() -> bool;
     callback translate-text();
+    callback cancel();
     icon: @image-url("../../assets/icon.png");
-    title: root.has-translation ? "原位译图 · BabelSnap" : "提取文字 · BabelSnap";
+    title: (root.full-translation ? I18n.t("翻译结果", "Translation") : root.has-translation ? I18n.t("原位译图", "Translated image") : I18n.t("提取文字", "Extract text")) + " · BabelSnap";
     preferred-width: 1040px; preferred-height: 600px;
     min-width: 720px; min-height: 400px;
     background: Palette.canvas;
@@ -61,7 +76,7 @@ export component OcrResultWindow inherits Window {
             width: root.has-translation ? parent.width - 24px : (parent.width - 36px) * 0.58;
             VerticalLayout {
                 padding: 10px; spacing: 6px;
-                PanelHeader { glyph: Glyph.picture; label: root.has-translation && root.show-translation ? "译图预览" : "原图预览"; }
+                PanelHeader { glyph: Glyph.picture; label: root.has-translation && root.show-translation ? I18n.t("译图预览", "Translated image") : I18n.t("原图预览", "Original image"); }
                 Divider {}
                 preview := Rectangle {
                     background: Palette.canvas;
@@ -79,12 +94,18 @@ export component OcrResultWindow inherits Window {
                         visible: root.comparing && line.w > 0 && line.h > 0;
                         x: photo.x + line.left * photo.width; y: photo.y + line.top * photo.height;
                         width: line.w * photo.width; height: line.h * photo.height;
-                        border-width: root.active-line == i ? 1.5px : 1px;
-                        border-color: root.active-line == i ? #2563EB : #2563EB38;
-                        background: root.active-line == i ? #2563EB2E : transparent;
-                        animate background, border-color { duration: 90ms; easing: ease-out; }
+                        border-width: root.active-line == i ? 2px : 1px;
+                        border-color: root.active-line == i ? Palette.accent : #54565038;
+                        background: root.active-line == i ? #ccd7a94d : transparent;
+                        // A light inner edge keeps the active box visible on dark screenshots.
+                        if root.active-line == i: Rectangle {
+                            width: max(0px, parent.width - 4px);
+                            height: max(0px, parent.height - 4px);
+                            border-width: 1px; border-color: Palette.paper;
+                        }
                         TouchArea {
                             accessible-role: button; accessible-label: line.text;
+                            accessible-action-default => { root.focus-row(i); }
                             changed has-hover => {
                                 if self.has-hover { root.hovered-box = i; }
                                 else if root.hovered-box == i { root.hovered-box = -1; }
@@ -93,30 +114,34 @@ export component OcrResultWindow inherits Window {
                         }
                     }
                 }
+                if root.can-pin-partial: ChoiceButton {
+                    label: I18n.t("钉住部分译图 · 放不下的区域保留原文", "Pin partial translation · Unfitted text stays unchanged");
+                    outlined: true;
+                    activated => { root.pin-partial(); }
+                }
                 if root.has-translation: ChoiceButton {
-                    label: root.show-translation ? "恢复原图" : "查看译图"; outlined: true;
+                    label: root.show-translation ? I18n.t("恢复原图", "Show original") : I18n.t("查看译图", "Show translation"); outlined: true;
                     activated => { root.show-translation = !root.show-translation; }
                 }
             }
         }
         if !root.has-translation: Card {
-            if root.busy: ActivityStrip { width: parent.width - 24px; }
             VerticalLayout {
                 padding: 10px; spacing: 6px;
                 HorizontalLayout {
                     cross-axis-alignment: center;
-                    PanelHeader { glyph: Glyph.ocr-scan; label: root.reading-translation ? "翻译文本" : "识别文本"; }
+                    PanelHeader { glyph: Glyph.ocr-scan; label: root.reading-translation ? I18n.t("翻译文本", "Translation") : I18n.t("识别文本", "OCR text"); }
                     Rectangle { horizontal-stretch: 1; }
                     if root.line-comparison-available && !root.reading-translation: TabStrip {
-                        SegmentedTab { compact: true; label: "逐行对照"; selected: !root.editing; activated => { root.show-comparison(); } }
-                        SegmentedTab { compact: true; label: "全文编辑"; selected: root.editing; activated => { root.editing = true; } }
+                        SegmentedTab { compact: true; label: I18n.t("逐行对照", "Lines"); selected: !root.editing; activated => { root.show-comparison(); } }
+                        SegmentedTab { compact: true; label: I18n.t("全文编辑", "Edit"); selected: root.editing; activated => { root.editing = true; } }
                     }
                 }
                 Divider {}
-                if root.translated-text != "" || root.reading-translation: HorizontalLayout {
+                if !root.text-only && (root.translated-text != "" || root.reading-translation): HorizontalLayout {
                     alignment: start;
-                    ChoiceButton { label: "识别原文"; selected: !root.reading-translation; activated => { root.reading-translation = false; } }
-                    ChoiceButton { label: "翻译结果"; selected: root.reading-translation; activated => { root.reading-translation = true; } }
+                    ChoiceButton { label: I18n.t("识别原文", "Source text"); selected: !root.reading-translation; activated => { root.reading-translation = false; } }
+                    ChoiceButton { label: I18n.t("翻译结果", "Translation"); selected: root.reading-translation; activated => { root.reading-translation = true; } }
                 }
                 if root.comparing: scroll := ScrollView {
                     vertical-stretch: 1; content-width: self.visible-width;
@@ -125,7 +150,7 @@ export component OcrResultWindow inherits Window {
                         for line[i] in root.rows: row := Rectangle {
                             private property <length> gap: line.paragraph ? 10px : 0px;
                             height: max(36px, label.preferred-height + 20px) + gap;
-                            private property <bool> reveal: root.hovered-box == i;
+                            private property <bool> reveal: root.hovered-box == i || self.selected-line;
                             private property <bool> selected-line: root.selected == i;
                             changed selected-line => { if self.selected-line { keys.focus(); } }
                             changed reveal => {
@@ -139,21 +164,30 @@ export component OcrResultWindow inherits Window {
                             Rectangle {
                                 y: row.gap; height: parent.height - row.gap; border-radius: 6px;
                                 background: root.active-line == i ? Palette.tint : transparent;
-                                animate background { duration: 90ms; easing: ease-out; }
+                                border-width: keys.has-focus ? 2px : 0px;
+                                border-color: Palette.accent;
                                 label := Text {
                                     x: 10px; width: max(1px, parent.width - 48px); height: parent.height;
                                     text: line.text; font-size: 15px; color: Palette.ink;
                                     wrap: word-wrap; vertical-alignment: center;
                                 }
                                 keys := FocusScope {
-                                    focus-changed-event => { if self.has-focus { root.selected = i; } }
+                                    focus-changed-event => { if self.has-focus { root.focus-row(i); } }
                                     key-pressed(e) => {
-                                        if e.text == Key.Return { copy-row.activated(); return accept; }
+                                        if e.text == Key.Return || e.text == " " {
+                                            if !e.repeat { copy-row.activated(); }
+                                            return accept;
+                                        }
+                                        if e.text == Key.UpArrow { root.focus-row(i - 1); return accept; }
+                                        if e.text == Key.DownArrow { root.focus-row(i + 1); return accept; }
+                                        if e.text == Key.Home { root.focus-row(0); return accept; }
+                                        if e.text == Key.End { root.focus-row(root.rows.length - 1); return accept; }
                                         return reject;
                                     }
                                 }
                                 touch := TouchArea {
                                     accessible-role: button; accessible-label: line.text;
+                                    accessible-action-default => { root.focus-row(i); }
                                     changed has-hover => {
                                         if self.has-hover { root.hovered-row = i; }
                                         else if root.hovered-row == i { root.hovered-row = -1; }
@@ -164,7 +198,8 @@ export component OcrResultWindow inherits Window {
                                         icon-only: true;
                                         width: 28px; height: 28px;
                                         x: parent.width - self.width - 4px; y: (parent.height - self.height) / 2;
-                                        label: "复制此行"; copy-requested => { root.selected = i; return root.copy-line(line.text); }
+                                        feedback-key: line.text;
+                                        label: I18n.t("复制此行", "Copy line"); copy-requested => { root.selected = i; return root.copy-line(line.text); }
                                     }
                                 }
                             }
@@ -173,24 +208,40 @@ export component OcrResultWindow inherits Window {
                 }
                 if !root.comparing && !root.reading-translation: WorkbenchText {
                     text-size: 15px;
-                    text <=> root.source-text; read-only: root.busy;
-                    field-label: "识别原文";
-                    edited => { root.translated-text = ""; }
+                    text <=> root.source-text;
+                    field-label: I18n.t("识别原文", "Source text");
+                    edited => {
+                        root.invalidate-partial();
+                        if root.busy { root.cancel(); }
+                        root.reading-translation = false;
+                        root.translated-text = "";
+                    }
                 }
                 if root.reading-translation: WorkbenchText {
                     text-size: 15px;
-                    text <=> root.translated-text; 
-                    field-label: "翻译结果";
+                    text <=> root.translated-text;
+                    field-label: I18n.t("翻译结果", "Translation");
+                    edited => { root.invalidate-partial(); if root.busy { root.cancel(); } }
                 }
                 Divider {}
                 if root.engine-label != "": Text {
                     text: root.engine-label; color: Palette.muted; font-size: Metrics.hint-type; wrap: word-wrap;
                 }
+                Hint { text: root.status; }
                 HorizontalLayout {
-                    spacing: 6px; cross-axis-alignment: center;
-                    Text { text: root.status; horizontal-stretch: 1; color: Palette.muted; font-size: Metrics.hint-type; overflow: elide; }
-                    CopyButton { outlined: true; label: "复制全文"; enabled: root.content != ""; copy-requested => { return root.copy-all(); } }
-                    IconChoiceButton { glyph: Glyph.translate; label: "翻译文字"; primary: true; enabled: !root.busy && root.source-text != ""; activated => { root.translate-text(); } }
+                    spacing: 6px; alignment: end; cross-axis-alignment: center;
+                    CopyButton {
+                        feedback-key: root.content;
+                        outlined: true; label: I18n.t("复制全文", "Copy all"); enabled: root.content != "";
+                        copy-requested => { return root.copy-all(); }
+                    }
+                    if !root.text-only: IconChoiceButton {
+                        glyph: root.busy ? Glyph.close : Glyph.translate;
+                        label: root.busy ? I18n.t("取消", "Cancel") : I18n.t("翻译文字", "Translate");
+                        primary: !root.busy;
+                        enabled: root.busy || root.source-text != "";
+                        activated => { if root.busy { root.cancel(); } else { root.translate-text(); } }
+                    }
                 }
             }
         }

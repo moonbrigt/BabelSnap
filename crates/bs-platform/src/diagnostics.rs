@@ -369,6 +369,95 @@ impl ErrorCode {
 
 pub struct Event(EventData);
 
+/// Milestones count from the initiating action; intervals are measured separately.
+/// Only fixed labels and process-local sequence numbers cross this boundary.
+#[derive(Clone, Copy, Debug)]
+pub enum Stage {
+    WindowShow,
+    WindowReady,
+    WindowRequest,
+    WindowResponse,
+    WindowDelivered,
+    NetworkRequest,
+    NetworkResponse,
+    NetworkBody,
+    ModelLoad,
+    ModelJobUnavailable,
+    HistoryWrite,
+    SelectionQueue,
+    SelectionKeysHeld,
+    SelectionAcquired,
+    SelectionFeedback,
+    SelectionRequest,
+    SelectionResponse,
+    SelectionDelivered,
+    CaptureDispatch,
+    DesktopGrab,
+    WindowCandidates,
+    OverlayInputReady,
+    OverlayFirstPointer,
+    OverlayPointerPaint,
+    OverlayFirstPaint,
+    ImageQueue,
+    ImageTranslated,
+    ImageDelivered,
+    OcrQueue,
+    OcrModelQueue,
+    OcrModelLoad,
+    OcrInfer,
+    OcrLayout,
+    OcrRecognized,
+    OcrEditable,
+    OcrReused,
+    OcrTranslateRequest,
+    OcrTranslateResponse,
+    OcrTranslateDelivered,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Trace(Option<(u64, Instant)>);
+
+impl Trace {
+    pub fn start() -> Self {
+        if enabled() {
+            Self::since(Instant::now())
+        } else {
+            Self::default()
+        }
+    }
+
+    pub fn since(start: Instant) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(enabled().then(|| (NEXT.fetch_add(1, Relaxed), start)))
+    }
+
+    pub fn step(self, stage: Stage) {
+        if let Some((id, start)) = self.0 {
+            record(|| {
+                Event(EventData::Timing {
+                    id,
+                    stage,
+                    elapsed: start.elapsed(),
+                    interval: false,
+                })
+            });
+        }
+    }
+
+    pub fn duration(self, stage: Stage, elapsed: Duration) {
+        if let Some((id, _)) = self.0 {
+            record(|| {
+                Event(EventData::Timing {
+                    id,
+                    stage,
+                    elapsed,
+                    interval: true,
+                })
+            });
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum UpdateStage {
     Check,
@@ -378,6 +467,12 @@ pub enum UpdateStage {
 }
 
 enum EventData {
+    Timing {
+        id: u64,
+        stage: Stage,
+        elapsed: Duration,
+        interval: bool,
+    },
     Update {
         stage: UpdateStage,
         outcome: ErrorCode,
@@ -394,8 +489,10 @@ enum EventData {
         elapsed: Duration,
     },
     Frames {
+        id: Option<u64>,
         count: u64,
         avg_us: u64,
+        p50_us: Result<u64, u64>,
         p95_us: Result<u64, u64>,
         max_us: u64,
     },
@@ -435,10 +532,19 @@ impl Event {
         Self(EventData::Windows { count, elapsed })
     }
 
-    pub fn frames(count: u64, avg_us: u64, p95_us: Result<u64, u64>, max_us: u64) -> Self {
+    pub fn frames(
+        trace: Trace,
+        count: u64,
+        avg_us: u64,
+        p50_us: Result<u64, u64>,
+        p95_us: Result<u64, u64>,
+        max_us: u64,
+    ) -> Self {
         Self(EventData::Frames {
+            id: trace.0.map(|(id, _)| id),
             count,
             avg_us,
+            p50_us,
             p95_us,
             max_us,
         })
@@ -454,6 +560,22 @@ impl Event {
             .unwrap_or_default()
             .as_millis();
         match self.0 {
+            EventData::Timing {
+                id,
+                stage,
+                elapsed,
+                interval,
+            } => {
+                let field = if interval {
+                    "interval_us"
+                } else {
+                    "elapsed_us"
+                };
+                format!(
+                    "timing unix_ms={unix_ms} id={id} stage={stage:?} {field}={}\n",
+                    elapsed.as_micros()
+                )
+            }
             EventData::Update {
                 stage,
                 outcome,
@@ -485,17 +607,22 @@ impl Event {
                 elapsed.as_millis()
             ),
             EventData::Frames {
+                id,
                 count,
                 avg_us,
+                p50_us,
                 p95_us,
                 max_us,
             } => {
-                let p95 = match p95_us {
-                    Ok(value) => format!("p95_us={value}"),
-                    Err(bound) => format!("p95_us>{bound}"),
+                let value = |rank| match rank {
+                    Ok(value) => format!("={value}"),
+                    Err(bound) => format!(">{bound}"),
                 };
+                let trace = id.map_or_else(String::new, |id| format!(" id={id}"));
                 format!(
-                    "capture unix_ms={unix_ms} stage=overlay_frames count={count} avg_us={avg_us} {p95} max_us={max_us}\n"
+                    "capture unix_ms={unix_ms} stage=overlay_frames count={count} avg_us={avg_us} p50_us{} p95_us{} max_us={max_us}{trace}\n",
+                    value(p50_us),
+                    value(p95_us)
                 )
             }
             EventData::CaptureOcr { outcome, elapsed } => format!(
@@ -536,6 +663,23 @@ mod tests {
     use super::*;
     use crate::selection_diag;
     use bs_core::selection::GestureMiss;
+
+    #[test]
+    fn timings_distinguish_interval_and_milestone_without_user_data() {
+        for (interval, field) in [(false, "elapsed_us"), (true, "interval_us")] {
+            let line = Event(EventData::Timing {
+                id: 11,
+                stage: Stage::SelectionKeysHeld,
+                elapsed: Duration::from_micros(202145),
+                interval,
+            })
+            .line(SystemTime::UNIX_EPOCH);
+            assert_eq!(
+                line,
+                format!("timing unix_ms=0 id=11 stage=SelectionKeysHeld {field}=202145\n")
+            );
+        }
+    }
 
     #[test]
     fn silent_ocr_diagnostics_have_only_sanitized_metadata() {

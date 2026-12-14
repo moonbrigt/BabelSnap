@@ -52,6 +52,8 @@ struct Running {
     model_id: String,
     path: PathBuf,
     child: Child,
+    #[cfg(windows)]
+    _job: Option<bs_platform::ChildJob>,
     endpoint: Url,
     api_key: Zeroizing<String>,
 }
@@ -164,7 +166,15 @@ impl LocalLlamaRuntime {
             let result = state.stop().await;
             publish(&self.status, state.snapshot());
             result?;
-            state.model = Some(self.start(&asset.id, &path).await?);
+            let started = Instant::now();
+            // Readiness probes are included in ModelLoad. They must not be
+            // counted as translation requests in the same trace.
+            let loaded = crate::with_trace(Default::default(), self.start(&asset.id, &path)).await;
+            crate::current_trace().duration(
+                bs_platform::diagnostics::Stage::ModelLoad,
+                started.elapsed(),
+            );
+            state.model = Some(loaded?);
         }
         state.touch();
         publish(&self.status, state.snapshot());
@@ -240,7 +250,27 @@ impl LocalLlamaRuntime {
                     ]);
                 #[cfg(windows)]
                 command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                #[cfg(windows)]
+                let job = bs_platform::ChildJob::create();
                 let mut child = command.spawn().map_err(|_| runtime_error())?;
+                #[cfg(windows)]
+                let job = {
+                    use std::os::windows::io::BorrowedHandle;
+                    let raw = child.raw_handle().ok_or_else(runtime_error)?;
+                    // SAFETY: the freshly spawned child owns this live handle
+                    // until it is waited on or dropped. No await before attach.
+                    let borrowed = unsafe { BorrowedHandle::borrow_raw(raw) };
+                    match job.and_then(|job| job.attach(borrowed)) {
+                        Ok(job) => Some(job),
+                        Err(_) => {
+                            // A restricted host may forbid nested jobs. Preserve
+                            // kill_on_drop and explicit unload in that case.
+                            use bs_platform::diagnostics::{Stage, Trace};
+                            Trace::start().step(Stage::ModelJobUnavailable);
+                            None
+                        }
+                    }
+                };
                 let pid = child.id().ok_or_else(runtime_error)?;
                 let health = join_url(&endpoint, "health")?;
                 loop {
@@ -268,6 +298,8 @@ impl LocalLlamaRuntime {
                                 model_id: model_id.into(),
                                 path: path.into(),
                                 child,
+                                #[cfg(windows)]
+                                _job: job,
                                 endpoint,
                                 api_key,
                             });

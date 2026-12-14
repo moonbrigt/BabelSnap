@@ -1,5 +1,5 @@
 #[cfg(windows)]
-pub use bs_capture::overlay_ui::{EMOJI, TOOLS, color};
+pub use bs_capture::overlay_ui::{EMOJI, color};
 pub use bs_capture::overlay_ui::{STROKES, Tool};
 use bs_core::{AnnotationItem, AnnotationKind, AnnotationStyle, IntPoint, IntRect};
 #[cfg(not(windows))]
@@ -15,7 +15,6 @@ mod slint_palette {
         Tool::Text,
         Tool::Emoji,
     ];
-    pub const TOOL_LABELS: [&str; 7] = ["矩形", "椭圆", "箭头", "画笔", "马赛克", "文字", "表情"];
     pub const EMOJI: [&str; 5] = ["👍", "❤️", "😀", "⭐", "✅"];
     pub const COLORS: [(u8, u8, u8); 5] = [
         (246, 66, 60),
@@ -30,7 +29,7 @@ mod slint_palette {
     }
 }
 #[cfg(not(windows))]
-pub use slint_palette::{EMOJI, TOOL_LABELS, TOOLS, color};
+pub use slint_palette::{EMOJI, TOOLS, color};
 pub struct Gesture {
     pub tool: Tool,
     pub points: Vec<IntPoint>,

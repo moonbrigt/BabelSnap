@@ -356,7 +356,9 @@ fn annotation_desktop_review() {
     });
     let window = NativeWindow::popup(area, 0).unwrap();
     let hwnd = window.0 as usize;
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/verify-071");
+    let dir = std::env::var_os("BABELSNAP_ANNOTATION_REVIEW_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/verify-071"));
     fs::create_dir_all(&dir).unwrap();
     let target = dir.clone();
     let driver = thread::spawn(move || {
@@ -413,7 +415,16 @@ fn annotation_desktop_review() {
                 assert_eq!(&frame.rgba[..3], &[119, 122, 125]);
                 image::encode(fs::File::create(target.join(name)).unwrap(), &frame).unwrap();
             };
-            let text_editor = || unsafe { FindWindowExW(hwnd, null_mut(), w!("EDIT"), null()) };
+            let text_editor = || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                loop {
+                    let child = unsafe { FindWindowExW(hwnd, null_mut(), w!("EDIT"), null()) };
+                    if !child.is_null() || std::time::Instant::now() >= deadline {
+                        break child;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            };
 
             wait();
             drag(100, 130, 260, 240);
@@ -919,13 +930,36 @@ fn cancelled_save_keeps_translated_pixels_and_the_selection() {
     editor.cache_translation(frame);
     assert!(editor.visible_translation().is_some());
     let result = editor.export_visible(Action::Save, None, &mut |_, image, _| {
-        assert_eq!(image.translated.as_ref().unwrap().rgba.as_ptr(), pixels);
+        assert_eq!(image.translated.as_ref().unwrap().0.rgba.as_ptr(), pixels);
+        assert!(image.translated.as_ref().unwrap().1);
         Ok(Export::Cancelled)
     });
     assert!(matches!(result, Ok(Export::Cancelled)));
     assert_eq!(editor.image.rect, original);
     assert_eq!(editor.visible_translation().unwrap().rgba.as_ptr(), pixels);
     assert!(editor.image.translated.is_none());
+}
+
+#[test]
+fn pin_transfers_both_versions_without_retranslating_or_losing_the_active_side() {
+    for show in [true, false] {
+        let mut editor = fixture(IntRect::new(0, 0, 900, 620));
+        let region = editor.image.rect;
+        let frame = CapturedFrame {
+            width: region.width as u32,
+            height: region.height as u32,
+            rgba: [10, 15, 20, 255].repeat((region.width * region.height) as usize),
+        };
+        let pixels = frame.rgba.as_ptr();
+        editor.cache_translation(frame);
+        editor.set_translation_visible(show);
+        let result = editor.export_visible(Action::Pin, None, &mut |_, _, _| Ok(Export::Done));
+        assert!(matches!(result, Ok(Export::Done)));
+        let (translated, visible) = editor.image.translated.take().unwrap();
+        assert_eq!(visible, show);
+        assert_eq!(translated.rgba.as_ptr(), pixels);
+        assert_ne!(editor.image.materialize().unwrap().rgba, translated.rgba);
+    }
 }
 
 #[test]
