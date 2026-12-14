@@ -445,3 +445,228 @@ fn unchanged_labels_do_not_create_duplicate_pdf_continuations() {
     );
     assert_ne!(source, output);
 }
+
+fn fixed_glyphs(text: &str) -> Vec<Character> {
+    text.chars().map(|ch| Character::new(ch, None)).collect()
+}
+
+// The font-independent fallback advances exactly eight pixels at size ten.
+fn wrapped(text: &str, columns: usize, capacity: usize) -> Vec<String> {
+    let glyphs = fixed_glyphs(text);
+    let width = columns as f32 * 8.;
+    let (rows, complete) = Layout::wrap(&glyphs, width, 10., capacity);
+    assert!(complete, "{text} {columns}x{capacity}: {rows:?}");
+    assert!(rows.len() <= capacity);
+    let mut cursor = 0;
+    let mut lines = Vec::new();
+    for row in rows {
+        assert!(
+            glyphs[cursor..row.start]
+                .iter()
+                .all(|g| g.ch.is_whitespace())
+        );
+        cursor = row.end;
+        let slice = &glyphs[row];
+        assert!(RowWidth::measure(slice, 10.).width() <= width);
+        let line: String = slice.iter().map(|g| g.ch).collect();
+        assert_eq!(line, line.trim());
+        lines.push(line);
+    }
+    assert_eq!(cursor, glyphs.len());
+    lines
+}
+
+#[test]
+fn precomposed_and_decomposed_letters_stay_intact_at_wrap_boundaries() {
+    // The fixed font charges one cell per scalar, even for combining marks.
+    assert_eq!(wrapped("こんばんは", 3, 2), ["こんば", "んは"]);
+    assert_eq!(
+        wrapped("こんは\u{3099}んは", 3, 3),
+        ["こん", "は\u{3099}", "んは"]
+    );
+    assert!(!Layout::wrap(&fixed_glyphs("こんは\u{3099}んは"), 24., 10., 2).1);
+    assert_eq!(wrapped("Café设置", 4, 2), ["Café", "设置"]);
+    assert_eq!(wrapped("Cafe\u{301}设置", 5, 2), ["Cafe\u{301}", "设置"]);
+    assert_eq!(wrapped("Cafe\u{301}设置", 4, 2), ["Caf", "e\u{301}设置"]);
+}
+
+#[test]
+fn oversized_words_split_only_between_complete_clusters() {
+    let text = fixed_glyphs("ABe\u{301}\u{323}CD\n设置");
+    let parts = units(&text, 10., 24.);
+    let tokens: Vec<String> = parts
+        .iter()
+        .map(|u| text[u.start..u.end].iter().map(|g| g.ch).collect())
+        .collect();
+    assert_eq!(tokens, ["A", "B", "e\u{301}\u{323}", "C", "D", "设", "置"]);
+    assert!(parts[4].hard_break);
+    assert_eq!(
+        wrapped("ABe\u{301}\u{323}CD\n设置", 3, 4),
+        ["AB", "e\u{301}\u{323}", "CD", "设置"]
+    );
+}
+
+#[test]
+fn joined_and_modified_clusters_never_split_even_in_a_one_cell_box() {
+    for cluster in [
+        "は\u{309a}",
+        "葛\u{e0100}",
+        "✈\u{fe0f}",
+        "🇯🇵",
+        "👩🏽\u{200d}💻",
+        "👨\u{200d}👩\u{200d}👧",
+    ] {
+        let text = format!("甲乙{cluster}丙丁");
+        let rows = wrapped(&text, cluster.chars().count(), 3);
+        assert!(rows.iter().any(|s| s.contains(cluster)), "{rows:?}");
+        let (rows, complete) = Layout::wrap(&fixed_glyphs(&text), 8., 10., text.chars().count());
+        assert!(!complete, "{cluster}");
+        assert_eq!(rows, [0..1, 1..2]);
+    }
+}
+
+#[test]
+fn minimize_forbidden_breaks_within_the_available_rows() {
+    let text = "请确认，插入USB。";
+    assert_eq!(wrapped(text, 3, 5), ["请确", "认，", "插入", "USB", "。"]);
+    assert_eq!(wrapped(text, 3, 4), ["请确认", "，插入", "USB", "。"]);
+    assert!(!Layout::wrap(&fixed_glyphs(text), 24., 10., 3).1);
+}
+
+#[test]
+fn reserve_room_for_a_prefix_when_the_cleanest_suffix_uses_all_rows() {
+    // The heading needs one row. Exactly one of the notices can use five.
+    // Keeping only the cleanest suffix loses the nine-row alternative, while
+    // greedy wrapping would leave both commas at the start of a line.
+    let text = "提示\n请确认，插入USB。\n请确认，插入USB。";
+    let rows = wrapped(text, 3, 10);
+    assert_eq!(rows.len(), 10);
+    assert_eq!(rows[0], "提示");
+    assert_eq!(rows.iter().filter(|s| s.starts_with('，')).count(), 1);
+    assert_eq!(rows.iter().filter(|s| s.as_str() == "。").count(), 2);
+}
+
+#[test]
+fn keep_paired_and_trailing_punctuation_on_the_correct_side_of_a_break() {
+    for close in "，。！？、；：）》】”’…,.!?;:)]}」』".chars() {
+        let text = format!("甲乙丙{close}丁戊");
+        let rows = wrapped(&text, 3, 3);
+        assert!(rows.iter().all(|row| !row.starts_with(close)), "{rows:?}");
+    }
+    for open in "（《【“‘([「『".chars() {
+        let text = format!("甲乙{open}丙丁戊");
+        let rows = wrapped(&text, 3, 3);
+        assert!(rows.iter().all(|row| !row.ends_with(open)), "{rows:?}");
+    }
+    assert_eq!(
+        wrapped("确认保存。”继续编辑", 6, 2),
+        ["确认保存。”", "继续编辑"]
+    );
+}
+
+#[test]
+fn clause_breaks_keep_the_spanish_tab_notice_and_other_ui_phrases_together() {
+    // Si aún no ves los cambios, no cierres la pestaña.
+    assert_eq!(
+        wrapped("如果仍看不到更改，不要关闭标签页", 11, 2),
+        ["如果仍看不到更改，", "不要关闭标签页"]
+    );
+    assert_eq!(
+        wrapped("打开页面，检查设置，完成更新，重新登录后查看新变化", 6, 5),
+        [
+            "打开页面，",
+            "检查设置，",
+            "完成更新，",
+            "重新登录后",
+            "查看新变化"
+        ]
+    );
+    assert_eq!(
+        wrapped("更新完成后，请稍候。", 7, 2),
+        ["更新完成后，", "请稍候。"]
+    );
+}
+
+#[test]
+fn balance_all_rows_at_the_requested_scale_without_a_one_character_tail() {
+    for text in ["请查看最新变化", "更新後に再起動", "설정을확인하세요"] {
+        let cols = text.chars().count() - 1;
+        let rows = wrapped(text, cols, 2);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].chars().count().abs_diff(rows[1].chars().count()) <= 1);
+    }
+    for cols in 3usize..=10 {
+        for count in cols + 1..=cols * 6 {
+            let rows = wrapped(&"字".repeat(count), cols, count.div_ceil(cols));
+            assert!(rows.iter().all(|s| s.chars().count() >= 2), "{rows:?}");
+        }
+    }
+    let glyphs = fixed_glyphs("打开标签页后查看变化");
+    let rect = Rect {
+        left: 0,
+        top: 0,
+        right: 72,
+        bottom: 18,
+    };
+    let layout = Layout::fit_height(&glyphs, rect, 0.75, 7.5);
+    assert_eq!(layout.size, 10.);
+    assert_eq!(layout.rows, [0..5, 5..10]);
+}
+
+#[test]
+fn mixed_script_keeps_words_numbers_and_interior_spacing() {
+    assert_eq!(
+        wrapped("保留 15 分钟后的变化", 6, 2),
+        ["保留 15", "分钟后的变化"]
+    );
+    assert_eq!(wrapped("iOS 更新设置", 5, 2), ["iOS", "更新设置"]);
+    assert_eq!(wrapped("启用iOS更新设置", 5, 2), ["启用iOS", "更新设置"]);
+    assert_eq!(wrapped("保留  15   分钟", 6, 2), ["保留  15", "分钟"]);
+    for token in ["iPhone", "ABC123", "15.75", "12:30", "1,000", "don't"] {
+        let rows = wrapped(&format!("请保留{token}分钟"), 6, 3);
+        assert!(rows.iter().any(|r| r.contains(token)), "{rows:?}");
+    }
+    assert_eq!(
+        wrapped("更新设置\n\n保留 15 分钟", 6, 4),
+        ["更新设置", "", "保留", "15 分钟"]
+    );
+}
+
+#[test]
+fn one_column_and_oversized_words_make_progress_without_claiming_extra_space() {
+    assert_eq!(wrapped("字。甲", 1, 3), ["字", "。", "甲"]);
+    assert_eq!(wrapped("字ABCDEF甲", 2, 4), ["字A", "BC", "DE", "F甲"]);
+    let glyphs = fixed_glyphs("甲乙丙");
+    for (width, capacity) in [(7., 5), (8., 2), (8., 0)] {
+        let (rows, complete) = Layout::wrap(&glyphs, width, 10., capacity);
+        assert!(!complete);
+        assert!(rows.len() <= capacity);
+        assert!(rows.iter().all(|r| r.len() == 1));
+    }
+    assert_eq!(wrapped("unbreakable", 4, 3), ["unbr", "eaka", "ble"]);
+    assert_eq!(wrapped("café au lait", 7, 2), ["café au", "lait"]);
+}
+
+#[test]
+fn cjk_wrapping_cannot_borrow_a_verbatim_neighbors_pixels() {
+    let mut source = RgbaImage::from_pixel(116, 64, Rgba([255; 4]));
+    let ink = Rgba([20, 20, 20, 255]);
+    solid(&mut source, 4, 4, 54, 16, ink);
+    solid(&mut source, 4, 26, 105, 16, ink);
+    let label = line("Save", 4, 4, 54, 16);
+    let protected = line("USB", 4, 26, 105, 16);
+    let translation = "保留 15 分钟后查看所有标签页的最新变化";
+    let blocks = [
+        Block {
+            lines: std::slice::from_ref(&label),
+            text: Some(translation),
+        },
+        Block {
+            lines: std::slice::from_ref(&protected),
+            text: Some("USB"),
+        },
+    ];
+    let (output, omitted) = paint(source.clone(), &blocks, &CancellationToken::new()).unwrap();
+    assert_eq!(omitted, [translation]);
+    assert_eq!(source, output);
+}
