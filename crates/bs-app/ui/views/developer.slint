@@ -1,3 +1,4 @@
+import { ScrollView } from "std-widgets.slint";
 import { DiagnosticRow } from "../types.slint";
 import { ActionButton, Card, CopyButton, Hint, I18n, Metrics, PageHeader, Palette, RowLabel, SectionTitle, WorkbenchText } from "../theme.slint";
 
@@ -61,22 +62,29 @@ export component DeveloperView inherits VerticalLayout {
 
     Card {
         vertical-stretch: 0;
-        VerticalLayout {
-            padding: Metrics.card-inset;
-            spacing: 6px;
-            SectionTitle { text: I18n.t("运行环境摘要", "Environment"); }
-            Rectangle { height: 2px; }
-            EnvironmentRow { label: I18n.t("版本", "Version"); value: "v" + root.version; }
-            EnvironmentRow {
-                label: I18n.t("平台与模式", "Platform & mode");
-                value: root.architecture + " · " + (root.isolated ? I18n.t("隔离模式", "Isolated") : I18n.t("标准模式", "Standard"));
+        // Long file paths and a full feature list must leave room for diagnostics.
+        min-height: 124px;
+        preferred-height: min(environment.preferred-height, 340px);
+        ScrollView {
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+            environment := VerticalLayout {
+                padding: Metrics.card-inset;
+                spacing: 6px;
+                SectionTitle { text: I18n.t("运行环境摘要", "Environment"); }
+                Rectangle { height: 2px; }
+                EnvironmentRow { label: I18n.t("版本", "Version"); value: "v" + root.version; }
+                EnvironmentRow {
+                    label: I18n.t("平台与模式", "Platform & mode");
+                    value: root.architecture + " · " + (root.isolated ? I18n.t("隔离模式", "Isolated") : I18n.t("标准模式", "Standard"));
+                }
+                EnvironmentRow { label: I18n.t("内存", "Memory"); value: "RSS " + (root.rss == "" ? "—" : root.rss); }
+                for row in root.environment-rows: EnvironmentRow {
+                    label: row.label;
+                    value: row.value;
+                }
+                EnvironmentRow { label: I18n.t("日志路径", "Log path"); value: root.log-path; }
             }
-            EnvironmentRow { label: I18n.t("内存", "Memory"); value: "RSS " + (root.rss == "" ? "—" : root.rss); }
-            for row in root.environment-rows: EnvironmentRow {
-                label: row.label;
-                value: row.value;
-            }
-            EnvironmentRow { label: I18n.t("日志路径", "Log path"); value: root.log-path; }
         }
     }
     Card {

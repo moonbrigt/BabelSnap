@@ -15,7 +15,7 @@ impl AppService {
             self.rapid_ocr
                 .update_base_files(self.downloads.attach_local_file(id, path))
                 .await?;
-            return self.activate_installed_rapid(id);
+            return Ok(self.rapid_package_ready(id));
         }
         if asset.kind == ModelKind::Ocr {
             self.rapid_ocr.invalidate_extension().await;
@@ -24,39 +24,31 @@ impl AppService {
         Ok(false)
     }
 
-    pub(crate) fn activate_installed_rapid(&self, id: &str) -> AppResult<bool> {
-        self.activate_rapid(id, false)
+    // Import/download has already verified the files and persisted Ready.
+    // A success notice describes the package, never a change of module binding.
+    pub(super) fn rapid_package_ready(&self, id: &str) -> bool {
+        cfg!(windows)
+            && rapid_package(id)
+                .is_some_and(|manifest| self.rapid_ocr.missing_files(manifest).next().is_none())
     }
 
-    pub(super) fn restore_installed_rapid(&self) -> AppResult<()> {
-        if cfg!(windows)
-            && self.rapid_ocr.base_files_present()
-            && self.settings.pool()?.asset(RAPID_DEFAULT)?.install_state != ModelInstallState::Ready
+    pub(super) fn restore_installed_rapid(&self) -> AppResult<bool> {
+        if !self.rapid_package_ready(RAPID_DEFAULT)
+            || self.settings.pool()?.asset(RAPID_DEFAULT)?.install_state == ModelInstallState::Ready
         {
-            self.activate_rapid(RAPID_DEFAULT, true)?;
-        }
-        Ok(())
-    }
-
-    fn activate_rapid(&self, id: &str, legacy_only: bool) -> AppResult<bool> {
-        if !cfg!(windows) || id != RAPID_DEFAULT || !self.rapid_ocr.base_files_present() {
             return Ok(false);
         }
-        let mut switched = false;
+        let mut restored = false;
         self.settings.update_pool(|pool| {
             let mut asset = pool.asset(RAPID_DEFAULT)?.clone();
-            if legacy_only && asset.install_state == ModelInstallState::Ready {
+            if asset.install_state == ModelInstallState::Ready {
                 return Ok(pool.clone());
             }
+            restored = true;
             asset.install_state = ModelInstallState::Ready;
-            let mut next = pool.upsert_asset(asset)?;
-            if pool.defaults().default_ocr_binding.is_none() {
-                next = next.with_default(ModelKind::Ocr, RAPID_DEFAULT)?;
-                switched = true;
-            }
-            Ok(next)
+            pool.upsert_asset(asset)
         })?;
-        Ok(switched)
+        Ok(restored)
     }
 
     pub async fn import_model_file(&self, kind: ModelKind, path: &Path) -> AppResult<bool> {

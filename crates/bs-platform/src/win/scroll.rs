@@ -1,9 +1,76 @@
 use crate::{PlatformBundle, PlatformError, ScrollInjector};
-use bs_core::IntPoint;
+use bs_core::{IntPoint, IntRect};
+use std::{cell::Cell, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT},
+    System::LibraryLoader::GetModuleHandleW,
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
+
+// Only the system wheel dispatched by a long capture carries this tag. Touchpad
+// drivers and accessibility tools may also inject events and must take priority.
+const AUTOMATIC_WHEEL: usize = 0x4253_5748;
+thread_local! {
+    static LISTENING: Cell<Option<IntRect>> = const { Cell::new(None) };
+    static TAKEN_OVER: Cell<bool> = const { Cell::new(false) };
+}
+
+fn manual_wheel(region: IntRect, event: &MSLLHOOKSTRUCT) -> bool {
+    region.contains(IntPoint::new(event.pt.x, event.pt.y))
+        && (event.flags & LLMHF_INJECTED == 0 || event.dwExtraInfo != AUTOMATIC_WHEEL)
+}
+
+unsafe extern "system" fn wheel_hook(code: i32, message: usize, data: isize) -> isize {
+    if code == HC_ACTION as i32
+        && matches!(message as u32, WM_MOUSEWHEEL | WM_MOUSEHWHEEL)
+        && let Some(region) = LISTENING.get()
+        // SAFETY: HC_ACTION in WH_MOUSE_LL supplies an MSLLHOOKSTRUCT until return.
+        && manual_wheel(region, unsafe { &*(data as *const MSLLHOOKSTRUCT) })
+    {
+        TAKEN_OVER.set(true);
+    }
+    unsafe { CallNextHookEx(null_mut(), code, message, data) }
+}
+
+/// Thread-local, non-blocking wheel observation scoped to a single automatic run.
+/// Dropped before opening a dialog, returning to manual mode or closing the host.
+pub struct WheelTakeover {
+    hook: HHOOK,
+    foreground: HWND,
+}
+impl WheelTakeover {
+    pub fn watch(region: IntRect) -> Option<Self> {
+        if region.is_empty() || LISTENING.get().is_some() {
+            return None;
+        }
+        let hook = unsafe {
+            SetWindowsHookExW(
+                WH_MOUSE_LL,
+                Some(wheel_hook),
+                GetModuleHandleW(std::ptr::null()),
+                0,
+            )
+        };
+        if hook.is_null() {
+            return None;
+        }
+        TAKEN_OVER.set(false);
+        LISTENING.set(Some(region));
+        Some(Self {
+            hook,
+            foreground: unsafe { GetForegroundWindow() },
+        })
+    }
+    pub fn requested(&self) -> bool {
+        TAKEN_OVER.get() || unsafe { GetForegroundWindow() } != self.foreground
+    }
+}
+impl Drop for WheelTakeover {
+    fn drop(&mut self) {
+        LISTENING.set(None);
+        unsafe { UnhookWindowsHookEx(self.hook) };
+    }
+}
 
 fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> INPUT {
     INPUT {
@@ -109,7 +176,8 @@ impl ScrollTarget {
                 || send_mouse(inputs),
             )
         };
-        let wheel = mouse(MOUSEEVENTF_WHEEL, 0, 0, delta as u32);
+        let mut wheel = mouse(MOUSEEVENTF_WHEEL, 0, 0, delta as u32);
+        wheel.Anonymous.mi.dwExtraInfo = AUTOMATIC_WHEEL;
         if start == target {
             return send(&[wheel]);
         }
@@ -148,6 +216,24 @@ impl ScrollTarget {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn takeover_observes_only_wheels_in_the_region_except_our_injected_wheel() {
+        let area = IntRect::new(-510, 50, 500, 300);
+        let mut event = MSLLHOOKSTRUCT {
+            pt: POINT { x: -200, y: 110 },
+            ..Default::default()
+        };
+        assert!(manual_wheel(area, &event));
+        event.flags = LLMHF_INJECTED;
+        assert!(manual_wheel(area, &event));
+        event.dwExtraInfo = AUTOMATIC_WHEEL;
+        assert!(!manual_wheel(area, &event));
+        event.flags = 0;
+        assert!(manual_wheel(area, &event));
+        event.pt.x = 350;
+        assert!(!manual_wheel(area, &event));
+    }
 
     #[test]
     fn changed_hit_or_foreground_sends_zero_wheel_inputs() {

@@ -44,6 +44,9 @@ pub struct ModelAsset {
     pub local_file_path: Option<PathBuf>,
     pub endpoint: Option<String>,
     pub remote_model_name: Option<String>,
+    /// A model owner's declaration, independent of the transport and probe result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_input: Option<bool>,
     #[serde(default)]
     pub requires_api_key: bool,
     #[serde(skip)]
@@ -67,6 +70,14 @@ impl ModelAsset {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureTranslationMode {
+    #[default]
+    Ocr,
+    Vision,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleBinding {
     pub module_id: ModuleId,
@@ -74,6 +85,13 @@ pub struct ModuleBinding {
     pub translation_model_id: Option<String>,
     #[serde(default)]
     pub ocr_model_id: Option<String>,
+    #[serde(default)]
+    pub capture_mode: CaptureTranslationMode,
+    #[serde(default)]
+    pub vision_model_id: Option<String>,
+    /// Legacy silent OCR only allowed native fallback on an inherited route.
+    #[serde(default)]
+    pub allow_native_fallback: bool,
     pub source_language: String,
     pub target_language: String,
 }
@@ -110,6 +128,9 @@ impl ModuleBinding {
             module_id,
             translation_model_id: None,
             ocr_model_id: None,
+            capture_mode: CaptureTranslationMode::Ocr,
+            vision_model_id: None,
+            allow_native_fallback: false,
             source_language: "auto".into(),
             target_language: "zh-Hans".into(),
         })
@@ -261,6 +282,46 @@ impl ModelPoolState {
         Ok(self)
     }
 
+    /// Resolve legacy nulls once, without confirming a damaged route. The
+    /// original file is left intact until the next ordinary settings write.
+    pub fn into_module_bindings(mut self) -> Self {
+        for module in ModuleBinding::MODULES
+            .into_iter()
+            .chain([ModuleId::SilentOcr])
+        {
+            let text = self
+                .resolve_module_translation(module)
+                .map(|b| b.asset.id.clone());
+            let ocr = self.resolve_module_ocr(module).map(|b| b.asset.id.clone());
+            let binding = self.bindings.get_mut(&module).expect("validated module");
+            if binding.translation_model_id.is_none() {
+                binding.translation_model_id = text;
+            }
+            if binding.ocr_model_id.is_none() {
+                binding.allow_native_fallback = module == ModuleId::SilentOcr && ocr.is_some();
+                if ocr.is_none() && ModuleBinding::supports(module, ModelKind::Ocr) {
+                    self.unconfirmed_ocr.insert(module);
+                }
+                binding.ocr_model_id = ocr;
+            }
+        }
+        self
+    }
+
+    pub fn capture_vision_model(&self) -> Option<&ModelAsset> {
+        let binding = self.bindings.get(&ModuleId::Capture)?;
+        // The text model guard must never be cleared by a visual choice and
+        // never invalidate a separately selected local visual service.
+        if binding.capture_mode != CaptureTranslationMode::Vision {
+            return None;
+        }
+        let model = self.asset(binding.vision_model_id.as_deref()?).ok()?;
+        crate::ProviderRegistry::vision_support(model)
+            .is_ok()
+            .then_some(model)
+    }
+
+    /// For decoding and testing legacy profiles. No product action sets a default.
     pub fn with_default(&self, kind: ModelKind, id: &str) -> Result<Self, CoreError> {
         if !self.matches_kind(id, kind) {
             return Err(CoreError::InvalidBinding);
@@ -341,19 +402,28 @@ impl ModelPoolState {
             || binding.translation_model_id.as_deref().is_some_and(|id| {
                 module == ModuleId::SilentOcr || !self.matches_kind(id, ModelKind::Translation)
             })
+            || (module != ModuleId::Capture
+                && (binding.capture_mode != CaptureTranslationMode::Ocr
+                    || binding.vision_model_id.is_some()))
+            || binding
+                .vision_model_id
+                .as_deref()
+                .is_some_and(|id| !self.matches_kind(id, ModelKind::Translation))
             || binding.source_language.trim().is_empty()
-            || !matches!(
-                binding.target_language.as_str(),
-                "zh-Hans" | "zh-Hant" | "en" | "ja" | "ko" | "fr" | "de" | "es" | "ru"
-            )
+            || !crate::TRANSLATION_LANGUAGES[1..].contains(&binding.target_language.as_str())
         {
             return Err(CoreError::InvalidBinding);
         }
         Ok(())
     }
 
-    pub fn bind_module(&self, binding: ModuleBinding) -> Result<Self, CoreError> {
+    pub fn bind_module(&self, mut binding: ModuleBinding) -> Result<Self, CoreError> {
         self.validate_binding(&binding)?;
+        if binding.module_id != ModuleId::SilentOcr
+            || self.bindings[&binding.module_id].ocr_model_id != binding.ocr_model_id
+        {
+            binding.allow_native_fallback = false;
+        }
         let mut pool = self.clone();
         pool.bindings.insert(binding.module_id, binding);
         Ok(pool)
@@ -378,7 +448,19 @@ impl ModelPoolState {
             }
             assets.push(asset);
         }
-        self.with_assets(assets)
+        let mut pool = self.with_assets(assets)?;
+        if let Some(binding) = pool.bindings.get_mut(&ModuleId::Capture)
+            && let Some(id) = binding.vision_model_id.as_deref()
+            && let (Ok(old), Some(new)) = (self.asset(id), pool.assets.iter().find(|a| a.id == id))
+            && (old.endpoint != new.endpoint
+                || old.provider_key != new.provider_key
+                || old.source != new.source
+                || old.remote_model_name != new.remote_model_name
+                || old.image_input != new.image_input)
+        {
+            binding.vision_model_id = None;
+        }
+        Ok(pool)
     }
 
     pub fn remove_custom_asset(&self, id: &str) -> Result<Self, CoreError> {
@@ -396,19 +478,24 @@ impl ModelPoolState {
         if default.as_deref() == Some(id) {
             *default = None;
         }
-        let fallback = pool.asset(pool.defaults.binding(kind))?;
-        if matches!(
-            asset.source,
-            ModelSource::LocalManaged | ModelSource::LocalExternal
-        ) && matches!(fallback.source, ModelSource::Cloud | ModelSource::Free)
-        {
-            let guard = match kind {
-                ModelKind::Translation => &mut pool.unconfirmed,
-                ModelKind::Ocr => &mut pool.unconfirmed_ocr,
-            };
-            guard.extend(self.modules_using_asset(asset));
-        }
+        // Removing a service is never consent to send content to another one.
+        // A removed visual choice must not disturb the independent OCR path.
+        let guard = match kind {
+            ModelKind::Translation => &mut pool.unconfirmed,
+            ModelKind::Ocr => &mut pool.unconfirmed_ocr,
+        };
+        guard.extend(self.bindings.values().filter_map(|binding| {
+            (ModuleBinding::supports(binding.module_id, kind)
+                && binding
+                    .model_id(kind)
+                    .unwrap_or_else(|| self.defaults.binding(kind))
+                    == id)
+                .then_some(binding.module_id)
+        }));
         for binding in pool.bindings.values_mut() {
+            if binding.vision_model_id.as_deref() == Some(id) {
+                binding.vision_model_id = None;
+            }
             let model_id = match kind {
                 ModelKind::Translation => &mut binding.translation_model_id,
                 ModelKind::Ocr => &mut binding.ocr_model_id,
@@ -429,8 +516,9 @@ impl ModelPoolState {
             let id = binding
                 .model_id(asset.kind)
                 .unwrap_or_else(|| self.defaults.binding(asset.kind));
-            (ModuleBinding::supports(binding.module_id, asset.kind) && id == asset.id)
-                .then_some(binding.module_id)
+            ((ModuleBinding::supports(binding.module_id, asset.kind) && id == asset.id)
+                || binding.vision_model_id.as_deref() == Some(asset.id.as_str()))
+            .then_some(binding.module_id)
         })
     }
 }

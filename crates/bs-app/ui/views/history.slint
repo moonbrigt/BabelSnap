@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { HistoryDetail, HistoryRowItem } from "../types.slint";
-import { I18n, Palette, Metrics, Card, ChoiceButton, ActionButton, PageHeader, SettingInput, SettingPicker, Divider, WorkbenchText, SectionTitle, Badge, Hint, CopyButton } from "../theme.slint";
+import { I18n, Palette, Metrics, Card, ChoiceButton, ActionButton, PageHeader, SearchField, ChoiceField, SettingPicker, Divider, WorkbenchText, SectionTitle, Badge, Hint, CopyButton } from "../theme.slint";
 
 component ReadingWell inherits Rectangle {
     in property <string> title;
@@ -31,16 +31,18 @@ component HistoryRow inherits Rectangle {
             border-radius: Metrics.r-sm;
             background: root.active ? Palette.canvas : transparent;
             VerticalLayout {
-                padding: 10px; spacing: 4px;
-                HorizontalLayout {
+                padding: 8px; spacing: 3px;
+                if root.width >= 260px: HorizontalLayout {
                     spacing: 6px; cross-axis-alignment: center;
-                    Badge { label: root.item.source; }
+                    Badge { label: root.item.source; max-width: 120px; }
                     Hint { text: root.item.date; horizontal-stretch: 1; horizontal-alignment: right; wrap: no-wrap; overflow: elide; }
                 }
+                if root.width < 260px: Hint { text: root.item.source; wrap: no-wrap; overflow: elide; }
                 Text {
                     text: root.item.preview; color: Palette.ink; overflow: elide;
-                    font-size: Metrics.body-type; font-weight: root.active ? 700 : 500;
+                    font-size: Metrics.body-type; font-weight: root.active ? 600 : 500;
                 }
+                if root.width < 260px: Hint { text: root.item.date; wrap: no-wrap; overflow: elide; }
             }
         }
     }
@@ -54,6 +56,7 @@ export component HistoryView inherits VerticalLayout {
     in property <[HistoryRowItem]> rows;
     in property <HistoryDetail> detail;
     in property <bool> has-more;
+    private property <bool> filtered: root.search != "" || root.filter-index != 0;
     callback query(string, int);
     callback retent(int);
     callback select(string);
@@ -69,10 +72,10 @@ export component HistoryView inherits VerticalLayout {
         if root.confirming: Hint {
             text: I18n.t("清空全部记录？已导出的文件会保留。", "Clear all entries? Exported files are kept.");
         }
-        if !root.confirming: SettingPicker {
+        if !root.confirming: ChoiceField {
             width: 124px; field-label: I18n.t("历史保留期", "History retention");
-            model: I18n.retention; current-index: root.retention-index;
-            selected => { root.retent(self.current-index); }
+            model: I18n.retention; index: root.retention-index;
+            chosen(i) => { root.retent(i); }
         }
         if root.confirming: ChoiceButton { label: I18n.t("取消", "Cancel"); activated => { root.confirming = false; } }
         ActionButton {
@@ -86,11 +89,15 @@ export component HistoryView inherits VerticalLayout {
     }
     HorizontalLayout {
         spacing: 12px; cross-axis-alignment: center;
-        SettingInput {
+        search := SearchField {
             text <=> root.search;
             placeholder-text: I18n.t("搜索原文、译文或模型…", "Search source, translation or model…");
             field-label: self.placeholder-text;
-            edited(text) => { root.query(text, root.filter-index); }
+            edited(text) => {
+                root.confirming = false;
+                root.query(text, root.filter-index);
+            }
+            accepted => { if root.rows.length > 0 { root.select(root.rows[0].id); } }
         }
         SettingPicker {
             width: 226px; field-label: I18n.t("翻译来源", "Translation source");
@@ -101,27 +108,40 @@ export component HistoryView inherits VerticalLayout {
                 I18n.t("窗口翻译 · 文档", "Window Translate · Document"),
                 I18n.t("划词", "Selection"),
             ];
-            current-index: root.filter-index;
-            selected => { root.filter-index = self.current-index; root.query(root.search, self.current-index); }
+            current-index <=> root.filter-index;
+            selected => {
+                root.confirming = false;
+                root.query(root.search, self.current-index);
+            }
         }
     }
-    if root.rows.length == 0: Card {
+    if root.rows.length == 0: VerticalLayout {
         vertical-stretch: 1;
-        VerticalLayout {
-            alignment: center; spacing: 6px;
-            SectionTitle { text: I18n.t("暂无历史记录", "No history entries"); horizontal-alignment: center; }
-            Hint {
-                text: root.search != "" || root.filter-index != 0
-                    ? I18n.t("试试其他关键词或类别。", "Try a different search or category.")
-                    : I18n.t("开启历史保留后，完成的翻译会显示在这里。", "With history retention enabled, completed translations appear here.");
-                horizontal-alignment: center;
+        alignment: center; spacing: 8px;
+        SectionTitle {
+            text: root.filtered ? I18n.t("没有匹配的记录", "No matching entries")
+                : I18n.t("暂无历史记录", "No history entries");
+            horizontal-alignment: center;
+        }
+        Hint {
+            text: root.filtered ? I18n.t("试试其他关键词或类别。", "Try a different search or category.")
+                : root.retention-index == 0 ? I18n.t("历史记录已关闭。选择保留期后，将开始记录新的翻译。",
+                    "History is off. Choose a retention period to save future translations.")
+                : I18n.t("完成的翻译会显示在这里。", "Completed translations appear here.");
+            horizontal-alignment: center;
+        }
+        if root.filtered: HorizontalLayout {
+            alignment: center;
+            ActionButton {
+                label: I18n.t("清除筛选", "Clear filters");
+                activated => { root.filter-index = 0; search.clear(); }
             }
         }
     }
     if root.rows.length > 0: HorizontalLayout {
         vertical-stretch: 1; spacing: 12px;
         Card {
-            min-width: 174px; preferred-width: 0px; max-width: 300px; horizontal-stretch: 1;
+            min-width: 180px; preferred-width: 220px; max-width: 300px; horizontal-stretch: 1;
             VerticalLayout {
                 padding: 6px;
                 ScrollView {
@@ -138,7 +158,7 @@ export component HistoryView inherits VerticalLayout {
             }
         }
         Card {
-            horizontal-stretch: 2; preferred-width: 0px;
+            min-width: 334px; preferred-width: 400px; horizontal-stretch: 2;
             if root.detail.id == "": Hint {
                 text: I18n.t("选择一条记录以查看详情。", "Select an entry to see its details.");
                 vertical-alignment: center; horizontal-alignment: center;
@@ -152,8 +172,17 @@ export component HistoryView inherits VerticalLayout {
                 }
                 HorizontalLayout {
                     spacing: 6px;
-                    CopyButton { outlined: true; compact: false; label: I18n.t("复制译文", "Copy translation"); enabled: root.detail.translation != ""; copy-requested => { return root.copy(); } }
-                    ActionButton { label: I18n.t("打开文件", "Open file"); enabled: root.detail.path != ""; activated => { root.open-file(); } }
+                    CopyButton {
+                        outlined: true; compact: false;
+                        label: I18n.t("复制译文", "Copy translation");
+                        enabled: root.detail.translation != "";
+                        feedback-key: root.detail.id;
+                        copy-requested => { return root.copy(); }
+                    }
+                    if root.detail.path != "": ActionButton {
+                        label: I18n.t("打开文件", "Open file");
+                        activated => { root.open-file(); }
+                    }
                     Rectangle { horizontal-stretch: 1; }
                     ChoiceButton { label: I18n.t("删除", "Delete"); danger: true; activated => { root.delete(); } }
                 }

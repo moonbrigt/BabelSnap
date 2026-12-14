@@ -4,24 +4,51 @@ use super::{
     win_text::{Surface, edit_viewport},
 };
 use bs_capture::CaptureRenderer;
-use bs_capture::overlay_ui::{Backdrop, OverlayPainter, Pixmap, Scene};
+use bs_capture::overlay_ui::{Backdrop, Layout, OverlayPainter, Pixmap, Scene};
 use bs_core::{AnnotationItem, IntPoint, IntRect};
 use std::collections::BTreeMap;
-use windows_sys::Win32::{Foundation::HWND, Graphics::Gdi::*};
+use windows_sys::Win32::{
+    Foundation::HWND, Graphics::Gdi::*, UI::WindowsAndMessaging::IsWindowVisible,
+};
 
 struct Painted {
     preview: IntRect,
     selection: IntRect,
+    initial_drag: bool,
     items: BTreeMap<u64, AnnotationItem>,
+}
+
+/// The frozen window border and its handles do not change when only the lens
+/// moves. Retain precisely the rectangle obscured by the last lens and shadow.
+struct LensPatch {
+    monitor: IntRect,
+    scale: f32,
+    area: IntRect,
+    pixels: Vec<u8>,
+}
+
+impl LensPatch {
+    fn remember(&mut self, frame: &Pixmap, area: IntRect) {
+        self.area = area;
+        let stride = frame.width() as usize * 4;
+        self.pixels.clear();
+        for y in area.y..area.bottom() {
+            let start = y as usize * stride + area.x as usize * 4;
+            self.pixels
+                .extend_from_slice(&frame.data()[start..start + area.width as usize * 4]);
+        }
+    }
 }
 
 pub struct Canvas {
     painter: OverlayPainter,
     offset: Option<(i32, i32)>,
-    backdrop: Option<Backdrop>,
+    preview_pixels: Vec<u8>,
     frame: Pixmap,
     surface: Surface,
     previous: Option<Painted>,
+    pub(super) toolbar: Option<(IntRect, Layout)>,
+    lens: Option<LensPatch>,
     decorations: Vec<IntRect>,
     damage: Vec<IntRect>,
     #[cfg(test)]
@@ -34,17 +61,24 @@ impl Canvas {
             frame,
             painter: Default::default(),
             offset: None,
-            backdrop: None,
+            preview_pixels: Vec::new(),
             surface: Surface::new(area.width, area.height)?,
             previous: None,
+            toolbar: None,
+            lens: None,
             decorations: Vec::with_capacity(10),
             damage: Vec::with_capacity(28),
             #[cfg(test)]
             composited_pixels: 0,
         })
     }
-    pub fn sample(&self, p: IntPoint) -> Option<[u8; 3]> {
-        self.backdrop.as_ref()?.sample(p)
+    pub fn sample(&self, s: &Editor) -> Option<[u8; 3]> {
+        let view = s.image.source.bounds();
+        let p = IntPoint::new(s.pointer.x + s.offset_x, s.pointer.y + s.offset);
+        view.contains(p).then(|| {
+            let pixels = s.image.source.pixels(IntRect::new(p.x, p.y, 1, 1));
+            [pixels[0], pixels[1], pixels[2]]
+        })
     }
     #[cfg(test)]
     pub(super) fn review_frame(&self) -> bs_platform::CapturedFrame {
@@ -54,10 +88,46 @@ impl Canvas {
             rgba: self.frame.data().to_vec(),
         }
     }
-    pub fn paint(&mut self, hwnd: HWND, s: &Editor) -> Result<()> {
+    pub(super) fn needs_full_exposure(&self, s: &Editor) -> bool {
+        if !matches!(s.image.source, super::image::Source::Desktop(_)) {
+            return false;
+        }
+        self.offset.is_none()
+            || self.previous.as_ref().is_some_and(|old| {
+                let selection = s.local_selection();
+                // The system can deliver a move while the popup is appearing.
+                // In that case the first paint already has a non-empty drag.
+                (old.initial_drag && !s.dragging_selection())
+                    || (old.selection.is_empty()
+                        && !selection.is_empty()
+                        && old.preview != selection)
+            })
+    }
+
+    /// Returns whether a fresh window DC should be checked after this paint.
+    pub fn paint(&mut self, hwnd: HWND, s: &Editor) -> Result<bool> {
+        let expose = self.needs_full_exposure(s);
         self.render(s, true)?;
         self.update_surface();
         unsafe {
+            if expose && IsWindowVisible(hwnd) != 0 {
+                // A fast press and release can straddle two paints. Both the
+                // initial popup and the first mask replacing a window preview
+                // need a complete destination, even if the update region was
+                // clipped. Reuse the incrementally composed surface.
+                ValidateRect(hwnd, std::ptr::null());
+                let dc = GetDC(hwnd);
+                if dc.is_null() {
+                    return Err("截图画布不可用".into());
+                }
+                let bounds =
+                    IntRect::new(0, 0, self.frame.width() as i32, self.frame.height() as i32);
+                let displayed = self.present(dc, bounds);
+                ReleaseDC(hwnd, dc);
+                return displayed
+                    .then_some(true)
+                    .ok_or_else(|| "截图画布绘制失败".into());
+            }
             // The message loop requests an internal paint, which carries no update
             // rectangle. Merge our damage with any real window exposure.
             for &area in &self.damage {
@@ -67,21 +137,91 @@ impl Canvas {
             let dc = BeginPaint(hwnd, &mut ps);
             let r = ps.rcPaint;
             let displayed = if r.right > r.left && r.bottom > r.top {
-                let displayed = self.blit(
+                self.present(
                     dc,
-                    self.surface.dc,
                     IntRect::new(r.left, r.top, r.right - r.left, r.bottom - r.top),
-                );
-                GdiFlush();
-                displayed
+                )
             } else {
                 true
             };
             EndPaint(hwnd, &ps);
             displayed
-                .then_some(())
+                .then_some(false)
                 .ok_or_else(|| "截图画布绘制失败".into())
         }
+    }
+
+    fn present(&mut self, dc: HDC, area: IntRect) -> bool {
+        let displayed = self.blit(dc, self.surface.dc, area);
+        if unsafe { GdiFlush() } != 0 {
+            return displayed;
+        }
+        // BitBlt may have been accepted into a batch which later failed.
+        self.present_dib(dc, area)
+    }
+
+    fn present_dib(&mut self, dc: HDC, area: IntRect) -> bool {
+        let displayed = self.stretch(dc, area);
+        unsafe { GdiFlush() != 0 && displayed }
+    }
+
+    /// Check the redirected window surface on a fresh DC after exposure.
+    /// A successful GDI call can still leave the previous desktop there.
+    pub(super) fn verify_exposure(&mut self, hwnd: HWND) -> Result<()> {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return Ok(());
+            }
+            let dc = GetDC(hwnd);
+            if dc.is_null() {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                return Ok(());
+            }
+            let result = self.repair_exposure(dc);
+            ReleaseDC(hwnd, dc);
+            result.map(|_| ())
+        }
+    }
+
+    pub(super) fn repair_exposure(&mut self, dc: HDC) -> Result<bool> {
+        let bounds = IntRect::new(0, 0, self.frame.width() as i32, self.frame.height() as i32);
+        let Some(previous) = &self.previous else {
+            return Ok(false);
+        };
+        let r = previous.preview;
+        let probes = [
+            IntPoint::new(r.x, r.y),
+            IntPoint::new(bounds.width / 16, bounds.height / 16),
+            IntPoint::new(bounds.width / 2, bounds.height / 2),
+            IntPoint::new(bounds.width * 15 / 16, bounds.height * 15 / 16),
+        ];
+        // A small off-centre window may miss every fixed point. Probe the
+        // largest changed area too, unless the initial frame already covers it.
+        let changed = self
+            .damage
+            .iter()
+            .max_by_key(|a| i64::from(a.width) * i64::from(a.height))
+            .filter(|&&area| area != bounds)
+            .map(|a| IntPoint::new(a.x + a.width / 2, a.y + a.height / 2));
+        let stale = probes
+            .into_iter()
+            .chain(changed)
+            .filter(|p| bounds.contains(*p))
+            .any(|p| {
+                let offset = (p.y as usize * self.frame.width() as usize + p.x as usize) * 4;
+                let data = self.frame.data();
+                let actual = unsafe { GetPixel(dc, p.x, p.y) };
+                actual != CLR_INVALID
+                    && actual != rgb(data[offset], data[offset + 1], data[offset + 2])
+            });
+        if !stale {
+            return Ok(false);
+        }
+        // Submit the cached pixels directly instead of repeating the transfer
+        // from the compatible DC. No rerender or new invalidation is needed.
+        self.present_dib(dc, bounds)
+            .then_some(true)
+            .ok_or_else(|| "截图画布绘制失败".into())
     }
 
     fn blit(&mut self, dc: HDC, source: HDC, r: IntRect) -> bool {
@@ -89,6 +229,12 @@ impl Canvas {
             if BitBlt(dc, r.x, r.y, r.width, r.height, source, r.x, r.y, SRCCOPY) != 0 {
                 return true;
             }
+        }
+        self.stretch(dc, r)
+    }
+
+    fn stretch(&mut self, dc: HDC, r: IntRect) -> bool {
+        unsafe {
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -140,14 +286,19 @@ impl Canvas {
         self.update_surface();
         // A null source DC makes the real BitBlt fail while keeping the destination valid.
         assert!(self.blit(dc, std::ptr::null_mut(), area));
-        unsafe { GdiFlush() };
+        assert_ne!(unsafe { GdiFlush() }, 0);
     }
 
     #[cfg(test)]
     pub(super) fn paint_test_frame(&mut self, dc: HDC, s: &Editor, partial: bool) {
+        let expose = self.offset.is_none() || self.needs_full_exposure(s);
         self.render(s, partial).unwrap();
         if partial {
             self.update_surface();
+            if expose {
+                assert!(self.present(dc, IntRect::new(0, 0, s.screen.width, s.screen.height)));
+                return;
+            }
             for i in 0..self.damage.len() {
                 assert!(self.blit(dc, self.surface.dc, self.damage[i]));
             }
@@ -158,27 +309,30 @@ impl Canvas {
             }
             dib(dc, s.screen.width, s.screen.height, self.frame.data());
         }
-        unsafe { GdiFlush() };
+        assert_ne!(unsafe { GdiFlush() }, 0);
     }
 
     fn render(&mut self, s: &Editor, allow_partial: bool) -> Result<()> {
+        self.toolbar = None;
         let bounds = IntRect::new(0, 0, s.screen.width, s.screen.height);
-        if self.offset != Some((s.offset_x, s.offset)) {
-            let view = IntRect::new(s.offset_x, s.offset, s.screen.width, s.screen.height)
-                .clamp_to(s.image.source.bounds());
-            self.backdrop = Some(
-                Backdrop::new(
-                    s.screen,
-                    view.width as _,
-                    view.height as _,
-                    s.image.source.pixels(view),
-                )
-                .map_err(|e| e.to_string())?,
-            );
+        let view = IntRect::new(s.offset_x, s.offset, s.screen.width, s.screen.height)
+            .clamp_to(s.image.source.bounds());
+        let changed = self.offset != Some((s.offset_x, s.offset));
+        if changed {
             self.offset = Some((s.offset_x, s.offset));
             self.previous = None;
         }
-        let backdrop = self.backdrop.as_ref().ok_or("截图画布不可用")?;
+        let pixels = match &s.image.source {
+            super::image::Source::Desktop(snap) if view == s.image.source.bounds() => &snap.rgba,
+            source => {
+                if changed {
+                    self.preview_pixels = source.pixels(view);
+                }
+                &self.preview_pixels
+            }
+        };
+        let backdrop = Backdrop::new(s.screen, view.width as _, view.height as _, pixels)
+            .map_err(|e| e.to_string())?;
         let r = s.local_selection();
         let preview = s.preview_region();
         let doc = s.preview_doc();
@@ -186,7 +340,7 @@ impl Canvas {
         let layout = s.toolbar();
         let local = doc.offset_copy(-s.offset_x, -s.offset);
         let scale = s.scale();
-        let scene = Scene {
+        let mut scene = Scene {
             screen: s.monitor(),
             region: preview,
             screen_pointer: s.screen_pointer(),
@@ -203,7 +357,11 @@ impl Canvas {
                 viewport.y..viewport.bottom()
             }),
             status: if s.status.is_empty() && s.crop_bounds.is_some() {
-                "拖动上下边缘裁剪"
+                crate::view_model::tr(
+                    s.english,
+                    "拖动上下边缘裁剪",
+                    "Drag the top or bottom edge to crop",
+                )
             } else {
                 &s.status
             },
@@ -213,6 +371,8 @@ impl Canvas {
         let current = Painted {
             preview: if s.pinned() { bounds } else { preview },
             selection: r,
+            initial_drag: s.dragging_selection()
+                && self.previous.as_ref().is_none_or(|old| old.initial_drag),
             items: local
                 .items()
                 .iter()
@@ -233,6 +393,33 @@ impl Canvas {
                         .filter_map(|area| area.intersect(bounds)),
                 );
             }
+        }
+        let hover = partial
+            && r.is_empty()
+            && !s.dragging()
+            && scene.status.is_empty()
+            && scene.edit.is_none()
+            && current.items.is_empty()
+            && matches!(s.image.source, super::image::Source::Desktop(_));
+        let lens = hover
+            .then(|| OverlayPainter::lens_damage(&scene).intersect(bounds))
+            .flatten();
+        if let Some(area) = lens
+            && let Some(patch) = &mut self.lens
+            && patch.monitor == scene.screen
+            && patch.scale == scale
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|old| old.preview == current.preview)
+        {
+            self.damage.clear();
+            self.damage.extend([patch.area, area]);
+            copy_marked(&mut self.frame, patch.area, patch.area, &patch.pixels);
+            patch.remember(&self.frame, area);
+            self.painter
+                .lens(&mut self.frame, &scene, |p| backdrop.sample(p));
+            return Ok(());
         }
         if let Some(previous) = self.previous.as_ref().filter(|_| partial) {
             self.damage.extend_from_slice(&self.decorations);
@@ -316,8 +503,28 @@ impl Canvas {
             self.painter
                 .crop_edges(&mut self.frame, full, r, scene.scale);
         }
-        self.painter
-            .overlay(&mut self.frame, &scene, |p| backdrop.sample(p));
+        if let Some(area) = lens {
+            scene.magnifier = false;
+            self.painter
+                .overlay(&mut self.frame, &scene, |p| backdrop.sample(p));
+            let mut patch = LensPatch {
+                monitor: scene.screen,
+                scale,
+                area,
+                pixels: Vec::new(),
+            };
+            patch.remember(&self.frame, area);
+            self.lens = Some(patch);
+            self.painter
+                .lens(&mut self.frame, &scene, |p| backdrop.sample(p));
+        } else {
+            self.lens = None;
+            self.painter
+                .overlay(&mut self.frame, &scene, |p| backdrop.sample(p));
+        }
+        if scene.toolbar {
+            self.toolbar = Some((r, layout));
+        }
         Ok(())
     }
 
@@ -347,7 +554,11 @@ impl Canvas {
                     .iter_mut()
                     .zip(src[row].as_chunks::<4>().0)
                 {
-                    *dst = [src[2], src[1], src[0], src[3]];
+                    // RGBA → ABGR → BGRA in one word, preserving alpha.
+                    *dst = u32::from_le_bytes(*src)
+                        .swap_bytes()
+                        .rotate_right(8)
+                        .to_le_bytes();
                 }
             }
         }
@@ -457,4 +668,41 @@ fn merge_annotation_region(regions: &mut Vec<IntRect>, mut area: IntRect) {
 
 fn translate_rect(r: IntRect, dx: i32, dy: i32) -> IntRect {
     IntRect::new(r.x + dx, r.y + dy, r.width, r.height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_reorders_only_damaged_pixels_without_changing_alpha() {
+        let mut canvas = Canvas::new(IntRect::new(0, 0, 259, 6)).unwrap();
+        for (i, p) in canvas
+            .frame
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let v = i as u8;
+            *p = [v, v.rotate_left(2), !v, v.reverse_bits()];
+        }
+        let patch = IntRect::new(1, 1, 257, 4);
+        canvas.damage.push(patch);
+        canvas.surface.pixels().fill(7);
+        canvas.update_surface();
+        let source = canvas.frame.data().as_chunks::<4>().0;
+        let pixels = canvas.surface.pixels().as_chunks::<4>().0;
+        for (i, pixel) in pixels.iter().enumerate() {
+            let p = IntPoint::new((i % 259) as i32, (i / 259) as i32);
+            let [r, g, b, a] = source[i];
+            let expected = if patch.contains(p) {
+                [b, g, r, a]
+            } else {
+                [7; 4]
+            };
+            assert_eq!(*pixel, expected, "{p:?}");
+        }
+    }
 }

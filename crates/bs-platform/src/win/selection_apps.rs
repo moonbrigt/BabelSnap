@@ -1,9 +1,13 @@
-use crate::{PlatformError, SelectionSample, SelectionTarget, clamp_to_work_area};
+use crate::{PlatformError, SelectionFocus, SelectionSample, SelectionTarget, clamp_to_work_area};
 use bs_core::{
-    IntPoint, IntRect,
+    IntPoint, IntRect, SelectionTriggerMode,
     selection::{ForegroundAppInfo, SelectionInput},
 };
-use std::{ptr::null_mut, time::Instant};
+use std::{
+    ptr::null_mut,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
+};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
@@ -22,6 +26,67 @@ pub(super) fn target(hwnd: HWND) -> SelectionTarget {
         pid,
     }
 }
+
+// A second press can precede the controller's handling of the first release.
+// Never wait on the controller or call a UIA provider from a low-level hook.
+static PRESS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn invalidate_drag() {
+    PRESS.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(super) fn focused_hwnd(root: SelectionTarget) -> HWND {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as _,
+        ..Default::default()
+    };
+    // Hosted controls can receive focus on a thread other than the frame's.
+    unsafe {
+        if GetGUIThreadInfo(0, &mut info) == 0
+            || GetAncestor(info.hwndFocus, GA_ROOT) != root.window as HWND
+        {
+            return null_mut();
+        }
+    }
+    info.hwndFocus
+}
+
+impl SelectionFocus {
+    fn capture(root: SelectionTarget) -> Option<Self> {
+        let press = PRESS.load(Ordering::SeqCst);
+        let control = target(focused_hwnd(root));
+        (control.pid != 0).then_some(Self { control, press })
+    }
+
+    pub(super) fn superseded(self) -> bool {
+        self.press != PRESS.load(Ordering::SeqCst)
+    }
+}
+
+impl SelectionSample {
+    pub(super) fn requires_immediate_focus(self, mode: SelectionTriggerMode) -> bool {
+        matches!(
+            (self.input, mode),
+            (
+                SelectionInput::Up { .. },
+                SelectionTriggerMode::HoldModifierDrag | SelectionTriggerMode::AutoOnSelect
+            ) | (
+                SelectionInput::Hotkey,
+                SelectionTriggerMode::SelectThenHotkey
+            )
+        )
+    }
+
+    pub fn selection_focus_current(self, mode: SelectionTriggerMode) -> bool {
+        !self.requires_immediate_focus(mode)
+            || self.focus.is_some_and(|focus| {
+                still_foreground(self.target)
+                    && target(focused_hwnd(self.target)) == focus.control
+                    && !focus.superseded()
+            })
+    }
+}
+
 pub(super) fn sample(
     target: SelectionTarget,
     input: SelectionInput,
@@ -32,6 +97,13 @@ pub(super) fn sample(
         input,
         point,
         time: Instant::now(),
+        focus: match input {
+            // The pointer can be over a same-process popup while focus remains
+            // in the original document. Bind to the actual foreground frame.
+            SelectionInput::Up { .. } => SelectionFocus::capture(foreground_target()),
+            SelectionInput::Hotkey => SelectionFocus::capture(target),
+            _ => None,
+        },
         clipboard_sequence: if input == SelectionInput::Copy {
             unsafe { GetClipboardSequenceNumber() }
         } else {
@@ -185,5 +257,40 @@ pub fn popup_work_area(p: IntPoint) -> Option<IntRect> {
             w.right - w.left,
             w.bottom - w.top,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_drag_is_stale_as_soon_as_the_next_press_arrives() {
+        let focus = SelectionFocus {
+            control: SelectionTarget {
+                window: 10,
+                pid: 42,
+            },
+            press: PRESS.load(Ordering::SeqCst),
+        };
+        let sample = SelectionSample {
+            target: SelectionTarget { window: 1, pid: 42 },
+            point: IntPoint::default(),
+            input: SelectionInput::Up { held: false },
+            time: Instant::now(),
+            clipboard_sequence: 0,
+            focus: None,
+        };
+        assert!(!sample.selection_focus_current(SelectionTriggerMode::HoldModifierDrag));
+        assert!(!sample.selection_focus_current(SelectionTriggerMode::AutoOnSelect));
+        assert!(sample.selection_focus_current(SelectionTriggerMode::SelectionHoverIcon));
+        let hotkey = SelectionSample {
+            input: SelectionInput::Hotkey,
+            ..sample
+        };
+        assert!(!hotkey.selection_focus_current(SelectionTriggerMode::SelectThenHotkey));
+        assert!(!focus.superseded());
+        invalidate_drag();
+        assert!(focus.superseded());
     }
 }

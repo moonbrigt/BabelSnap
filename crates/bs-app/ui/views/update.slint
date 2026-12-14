@@ -54,17 +54,13 @@ export component UpdateDialog inherits PopupWindow {
     callback download();
     callback cancel();
     callback open-page();
-    Timer {
-        interval: 1ms;
-        running: true;
-        triggered => { self.stop(); keys.focus(); }
-    }
+    forward-focus: keys;
 
     close-policy: PopupClosePolicy.no-auto-close;
     Rectangle {
         width: parent.width;
         height: parent.height;
-        background: #20293658;
+        background: #25241f58;
         TouchArea { clicked => { root.dismissed(); } }
         Rectangle {
             width: min(parent.width - 48px, 530px);
@@ -73,14 +69,15 @@ export component UpdateDialog inherits PopupWindow {
             background: Palette.paper;
             drop-shadow-blur: 24px;
             drop-shadow-offset-y: 8px;
-            drop-shadow-color: #17213635;
+            drop-shadow-color: #211e1635;
             accessible-role: groupbox;
             accessible-label: I18n.t("发现新版本 ", "Update available ") + root.version;
             TouchArea {}
             keys := FocusScope {
+                focus-on-tab-navigation: false;
                 key-pressed(event) => {
                     if event.text == Key.Escape {
-                        root.dismissed();
+                        if !event.repeat { root.dismissed(); }
                         return accept;
                     }
                     return reject;
@@ -156,7 +153,6 @@ export component UpdateDialog inherits PopupWindow {
                                     height: parent.height;
                                     border-radius: 4px;
                                     background: Palette.accent;
-                                    animate width { duration: 130ms; easing: ease-out; }
                                 }
                             }
                             Hint {

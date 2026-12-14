@@ -8,6 +8,7 @@ use crate::{controller::AppError, view_model::tr};
 
 pub(crate) fn notice(code: &str, english: bool) -> &'static str {
     let (zh, en) = match code {
+        "format-arguments" => ("占位符有变化，请核对", "Check changed placeholders"),
         "selection-paused" => ("划词监听已暂停", "Selection monitoring paused"),
         "selection-shortcut-retained" => (
             "无法注册新快捷键，已保留原设置，请录制其他组合",
@@ -70,8 +71,8 @@ pub(crate) fn notice(code: &str, english: bool) -> &'static str {
             "The clipboard contents are too large. Your clipboard was preserved.",
         ),
         "selection-clipboard" => (
-            "无法安全读取选区，请重新划选",
-            "Could not safely read the selection. Select the text again.",
+            "无法安全取词，请手动复制后粘贴到窗口翻译",
+            "Could not safely read the selection. Copy it manually and paste into Translate.",
         ),
         "selection-confirm" => (
             "请先在划词设置中重新确认翻译模型",
@@ -86,14 +87,22 @@ pub(crate) fn notice(code: &str, english: bool) -> &'static str {
             "Check selection settings and history storage, then retry.",
         ),
         "rapid-activated" => (
-            "RapidOCR 已安装并自动切换为当前 OCR 服务",
-            "RapidOCR installed and set as active OCR",
+            "RapidOCR 已安装，可在各功能中选择",
+            "RapidOCR installed. Choose it in each feature.",
         ),
         "model-saved" => ("模型配置已保存", "Model configuration saved"),
         "model-downloaded" => ("模型下载完成", "Model downloaded"),
         "download-cancelled" => ("已取消模型下载", "Model download cancelled"),
         "model-removed" => ("已移除模型", "Model removed"),
         "model-unloaded" => ("本地模型已卸载", "Local model unloaded"),
+        "history-write" => (
+            "译文已保留，历史写入失败。请检查磁盘空间和目录权限。",
+            "Translation kept. Could not save history. Check disk space and permissions.",
+        ),
+        "history-busy" => (
+            "历史任务繁忙，请稍后重试。",
+            "History is busy. Try again shortly.",
+        ),
         "history-cleared" => ("已清空历史", "History cleared"),
         "copied" => ("已复制", "Copied"),
         "clipboard" => (
@@ -112,6 +121,22 @@ pub(crate) fn notice(code: &str, english: bool) -> &'static str {
             "该模型不支持手动配置",
             "This model does not support configuration",
         ),
+        "vision-unavailable" => (
+            "请在翻译截图设置中选择支持图片输入的本机专用模型，或切换到 OCR 翻译",
+            "Choose a local image translation model in Capture settings or switch to OCR translation.",
+        ),
+        "vision-sample" => (
+            "未正确读出样图文字，请确认模型与后端均支持图片输入",
+            "Sample text did not match. Check image support in both model and server.",
+        ),
+        "vision-text" => (
+            "当前使用视觉翻译。要翻译提取的文字，请在截图设置中切换到 OCR 翻译。",
+            "Switch to OCR translation in Capture settings to translate extracted text.",
+        ),
+        "vision-encode" => (
+            "无法编码选区，请缩小选区后重试",
+            "Could not encode the selection. Try a smaller area.",
+        ),
         "ocr-not-ready" => (
             "请先安装文件或完成配置，再选择此 OCR 服务",
             "Install the files or complete setup before selecting this OCR service",
@@ -122,7 +147,12 @@ pub(crate) fn notice(code: &str, english: bool) -> &'static str {
         ),
         "model-name-required" => ("请填写远程模型名称", "Enter the remote model name"),
         "invalid-model-value" => ("模型名称或区域格式无效", "Invalid model name or region"),
-        "module-disabled" => ("请先在实验室启用该模块", "Enable this module in Labs first"),
+        "settings-unavailable" => (
+            "暂时无法确认服务配置，已暂停发送，正在重试",
+            "Cannot verify service settings. Sending paused. Retrying…",
+        ),
+        "capture-changed" => ("配置已变更，请重新操作", "Settings changed. Try again."),
+        "module-disabled" => ("请先在功能中心启用此功能", "Enable this in Features first"),
         "missing-path" => ("文件或目录已不存在", "The file or folder no longer exists"),
         "open-path" => (
             "无法通过系统打开路径",

@@ -46,6 +46,37 @@ impl Drop for Selected {
     }
 }
 
+impl ScreenDc {
+    fn acquire(region: IntRect) -> Result<Self, PlatformError> {
+        if region.is_empty()
+            || region.intersect(PlatformBundle.virtual_desktop_bounds()?) != Some(region)
+        {
+            return Err(PlatformError::Unavailable("截图区域无效"));
+        }
+        let dc = unsafe { GetDC(null_mut()) };
+        if dc.is_null() {
+            return Err(last_gdi_error("GetDC"));
+        }
+        Ok(Self(dc))
+    }
+}
+
+impl PlatformBundle {
+    /// Reuse the destination DIB on the calling thread. Reacquire the desktop
+    /// each time so display changes and loss of access still stop sampling.
+    pub fn region_capturer(
+        &self,
+        region: IntRect,
+    ) -> Result<impl FnMut() -> Result<CapturedFrame, PlatformError>, PlatformError> {
+        let dc = ScreenDc::acquire(region)?;
+        let mut surface = CaptureSurface::new(dc.0, region.width, region.height)?;
+        Ok(move || {
+            let source = ScreenDc::acquire(region)?;
+            surface.read(source.0, region.x, region.y, SRCCOPY | CAPTUREBLT)
+        })
+    }
+}
+
 impl ScreenCapturer for PlatformBundle {
     fn virtual_desktop_bounds(&self) -> Result<IntRect, PlatformError> {
         let r = unsafe {
@@ -71,17 +102,13 @@ impl ScreenCapturer for PlatformBundle {
         }
     }
     fn capture_region_rgba(&self, r: IntRect) -> Result<CapturedFrame, PlatformError> {
-        let invalid = || PlatformError::Unavailable("截图区域无效");
-        if r.is_empty() || r.intersect(self.virtual_desktop_bounds()?) != Some(r) {
-            return Err(invalid());
-        }
-        unsafe {
-            let source = ScreenDc(GetDC(null_mut()));
-            if source.0.is_null() {
-                return Err(last_gdi_error("GetDC"));
-            }
-            bitblt_dc_to_rgba(source.0, r.x, r.y, r.width, r.height, SRCCOPY | CAPTUREBLT)
-        }
+        let source = ScreenDc::acquire(r)?;
+        CaptureSurface::new(source.0, r.width, r.height)?.read(
+            source.0,
+            r.x,
+            r.y,
+            SRCCOPY | CAPTUREBLT,
+        )
     }
 }
 
@@ -94,71 +121,110 @@ fn last_gdi_error(api: &str) -> PlatformError {
     ))
 }
 
-unsafe fn bitblt_dc_to_rgba(
-    source: HDC,
-    src_x: i32,
-    src_y: i32,
+// Fields drop in declaration order: deselect before deleting the bitmap or DC.
+struct CaptureSurface {
+    _selected: Selected,
+    _bitmap: Bitmap,
+    destination: MemoryDc,
+    bits: *const [u8; 4],
+    len: usize,
     width: i32,
     height: i32,
-    rop: u32,
-) -> Result<CapturedFrame, PlatformError> {
-    let invalid = || PlatformError::Unavailable("截图区域无效");
-    if width <= 0 || height <= 0 {
-        return Err(invalid());
-    }
-    let len = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-        .filter(|n| *n <= isize::MAX as usize)
-        .ok_or_else(invalid)?;
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as _,
-            biWidth: width,
-            biHeight: -height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
+}
+
+impl CaptureSurface {
+    fn new(source: HDC, width: i32, height: i32) -> Result<Self, PlatformError> {
+        let invalid = || PlatformError::Unavailable("截图区域无效");
+        if width <= 0 || height <= 0 {
+            return Err(invalid());
+        }
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .filter(|n| *n <= isize::MAX as usize)
+            .ok_or_else(invalid)?;
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as _,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
-    };
-    unsafe {
-        let dst = MemoryDc(CreateCompatibleDC(source));
-        if dst.0.is_null() {
-            return Err(last_gdi_error("CreateCompatibleDC"));
+        };
+        unsafe {
+            let dst = MemoryDc(CreateCompatibleDC(source));
+            if dst.0.is_null() {
+                return Err(last_gdi_error("CreateCompatibleDC"));
+            }
+            let mut bits = null_mut();
+            let bitmap = Bitmap(CreateDIBSection(
+                source,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                null_mut(),
+                0,
+            ));
+            if bitmap.0.is_null() || bits.is_null() {
+                return Err(last_gdi_error("CreateDIBSection"));
+            }
+            let old = SelectObject(dst.0, bitmap.0);
+            if old.is_null() || old as isize == -1 {
+                return Err(last_gdi_error("SelectObject"));
+            }
+            Ok(Self {
+                _selected: Selected(dst.0, old),
+                _bitmap: bitmap,
+                destination: dst,
+                bits: bits.cast(),
+                len: len / 4,
+                width,
+                height,
+            })
         }
-        let mut bits = null_mut();
-        let bitmap = Bitmap(CreateDIBSection(
-            source,
-            &info,
-            DIB_RGB_COLORS,
-            &mut bits,
-            null_mut(),
-            0,
-        ));
-        if bitmap.0.is_null() || bits.is_null() {
-            return Err(last_gdi_error("CreateDIBSection"));
-        }
-        let old = SelectObject(dst.0, bitmap.0);
-        if old.is_null() || old as isize == -1 {
-            return Err(last_gdi_error("SelectObject"));
-        }
-        let _selected = Selected(dst.0, old);
-        if BitBlt(dst.0, 0, 0, width, height, source, src_x, src_y, rop) == 0 {
-            return Err(last_gdi_error("BitBlt"));
-        }
-        if GdiFlush() == 0 {
-            return Err(last_gdi_error("GdiFlush"));
-        }
-        let mut rgba = std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec();
-        for p in rgba.as_chunks_mut::<4>().0 {
-            p.swap(0, 2);
-            p[3] = 255;
-        }
+    }
+
+    fn read(
+        &mut self,
+        source: HDC,
+        src_x: i32,
+        src_y: i32,
+        rop: u32,
+    ) -> Result<CapturedFrame, PlatformError> {
+        // SAFETY: this DIB is selected into destination for the lifetime of self.
+        // The mutable borrow excludes another blit while the pixels are read.
+        let pixels = unsafe {
+            if BitBlt(
+                self.destination.0,
+                0,
+                0,
+                self.width,
+                self.height,
+                source,
+                src_x,
+                src_y,
+                rop,
+            ) == 0
+            {
+                return Err(last_gdi_error("BitBlt"));
+            }
+            if GdiFlush() == 0 {
+                return Err(last_gdi_error("GdiFlush"));
+            }
+            std::slice::from_raw_parts(self.bits, self.len)
+        };
+        let rgba = pixels
+            .iter()
+            .map(|p| [p[2], p[1], p[0], 255])
+            .collect::<Vec<_>>()
+            .into_flattened();
         Ok(CapturedFrame {
-            width: width as u32,
-            height: height as u32,
+            width: self.width as u32,
+            height: self.height as u32,
             rgba,
         })
     }
@@ -211,7 +277,10 @@ mod tests {
                     pixels[i + 3] = 0x00; // A (zero in source, must become 255)
                 }
             }
-            let frame = bitblt_dc_to_rgba(src_dc.0, 4, 3, 12, 10, SRCCOPY).unwrap();
+            let mut surface = CaptureSurface::new(src_dc.0, 12, 10).unwrap();
+            let frame = surface.read(src_dc.0, 4, 3, SRCCOPY).unwrap();
+            let second = surface.read(src_dc.0, 1, 2, SRCCOPY).unwrap();
+            assert_eq!(&second.rgba[..4], &[0xAB, 18, 7, 255]);
             assert_eq!((frame.width, frame.height), (12, 10));
             assert_eq!(frame.rgba.len(), 12 * 10 * 4);
             for y in 0..10 {

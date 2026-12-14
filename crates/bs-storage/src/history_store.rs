@@ -131,26 +131,68 @@ impl SqliteHistoryStore {
         retention: HistoryRetention,
         now_utc_ms: i64,
     ) -> Result<Option<String>, StorageError> {
+        self.record_with_id(Uuid::new_v4(), entry, retention, now_utc_ms)
+    }
+
+    /// Reserve the same identifier for a pending write and a subsequent export.
+    pub fn record_with_id(
+        &self,
+        id: Uuid,
+        entry: &NewHistoryEntry,
+        retention: HistoryRetention,
+        now_utc_ms: i64,
+    ) -> Result<Option<String>, StorageError> {
         if retention == HistoryRetention::Off {
             return Ok(None);
         }
-        let id = Uuid::new_v4().to_string();
-        let result_path = entry
-            .result_file_path
-            .as_ref()
-            .map(|path| {
-                path.to_str().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "result path is not UTF-8")
-                })
-            })
-            .transpose()?;
-        self.connect()?.execute(
-            &format!("INSERT INTO translation_history ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
-            params![id, now_utc_ms, source_kind_name(entry.source_kind), entry.source_app, entry.source_language,
-                entry.target_language, entry.source_text, entry.translated_text, entry.translation_model,
-                entry.ocr_engine_name, entry.latency_ms, result_path],
-        )?;
-        Ok(Some(id))
+        self.record_batch([(id, entry, now_utc_ms)], retention)?;
+        Ok(Some(id.to_string()))
+    }
+
+    /// Consecutive writes share one durable commit. The caller keeps intervening
+    /// reads, exports, deletes and retention changes outside this transaction.
+    pub fn record_batch<'a>(
+        &self,
+        entries: impl IntoIterator<Item = (Uuid, &'a NewHistoryEntry, i64)>,
+        retention: HistoryRetention,
+    ) -> Result<(), StorageError> {
+        if retention == HistoryRetention::Off {
+            return Ok(());
+        }
+        let mut connection = self.connect()?;
+        let tx = connection.transaction()?;
+        {
+            let mut statement = tx.prepare(
+                &format!("INSERT INTO translation_history ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+            )?;
+            for (id, entry, now_utc_ms) in entries {
+                let result_path = entry
+                    .result_file_path
+                    .as_ref()
+                    .map(|path| {
+                        path.to_str().ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "result path is not UTF-8")
+                        })
+                    })
+                    .transpose()?;
+                statement.execute(params![
+                    id.to_string(),
+                    now_utc_ms,
+                    source_kind_name(entry.source_kind),
+                    entry.source_app,
+                    entry.source_language,
+                    entry.target_language,
+                    entry.source_text,
+                    entry.translated_text,
+                    entry.translation_model,
+                    entry.ocr_engine_name,
+                    entry.latency_ms,
+                    result_path
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn search(&self, query: &HistoryQuery) -> Result<Vec<HistoryEntry>, StorageError> {

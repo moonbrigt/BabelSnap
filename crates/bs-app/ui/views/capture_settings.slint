@@ -4,25 +4,38 @@ import { I18n, Palette, Metrics, SettingCard, SettingRow, PageHeader, Hint, Acti
 import { ModuleBindingView } from "module_binding.slint";
 
 import { HotkeyRecorder } from "hotkey_recorder.slint";
+import { OverlayShortcut } from "../types.slint";
+import { TabStrip, SegmentedTab } from "../theme.slint";
 
 export component CaptureSettingsView inherits VerticalLayout {
     in property <ActiveBindingInfo> binding;
+    in property <bool> editable: true;
     in property <string> hotkey;
     in property <bool> registered;
     in property <string> warning;
-    in property <string> quick-hotkey;
-    in property <bool> quick-registered;
-    in property <string> quick-warning;
+    in property <[OverlayShortcut]> shortcuts;
+    in property <int> warning-index;
+    in property <string> shortcut-warning;
+    private property <bool> expanded;
+    private property <bool> styles;
+    private property <int> group;
     in property <bool> hide-main;
     in-out property <bool> recording;
-    in-out property <bool> quick-recording;
+    in-out property <int> overlay-recording: -1;
     callback record(string); callback hide(bool);
-    callback record-quick(string);
+    callback record-overlay(int, string);
+    callback reset-overlay();
+    function stop-recording() {
+        root.overlay-recording = -1;
+        root.recording = false;
+    }
+    callback vision(bool);
     callback capture-now(); callback pool(PoolKind); callback target(int);
     spacing: Metrics.group-gap;
     PageHeader {
         title: I18n.t("翻译截图", "Capture & translate");
         ActionButton {
+            enabled: root.editable;
             label: I18n.t("开始截图", "Start capture");
             primary: true;
             large: true;
@@ -40,6 +53,7 @@ export component CaptureSettingsView inherits VerticalLayout {
                     details: root.warning != "" ? root.warning
                         : I18n.t("框选屏幕后显示工具栏，可标注、译图、识别或钉图", "Select a region to annotate, translate, recognize text, or pin.");
                     HotkeyRecorder {
+                        enabled: root.editable;
                         shortcut: root.hotkey;
                         active-dot: root.registered;
                         recording <=> root.recording;
@@ -48,24 +62,63 @@ export component CaptureSettingsView inherits VerticalLayout {
                 }
                 Divider {}
                 SettingRow {
-                    label: I18n.t("快速钉图", "Quick pin");
-                    details: root.quick-warning != "" ? root.quick-warning
-                        : I18n.t("框选松手后直接置顶贴在屏幕上（普通截图内也可按 Ctrl+T）", "Release to pin the region on top. In normal capture, use Ctrl+T.");
-                    HotkeyRecorder {
-                        shortcut: root.quick-hotkey;
-                        active-dot: root.quick-registered;
-                        can-clear: true;
-                        recording <=> root.quick-recording;
-                        recorded(key) => { root.record-quick(key); }
+                    label: I18n.t("截图内快捷键", "Capture shortcuts");
+                    details: I18n.t("框选后可快速钉图、标注或复制。编辑文字时暂停。", "Pin, annotate or copy after selecting an area. Paused while typing.");
+                    ActionButton {
+                        label: root.expanded ? I18n.t("收起", "Collapse") : I18n.t("展开", "Expand");
+                        activated => { root.stop-recording(); root.expanded = !root.expanded; }
+                    }
+                }
+                if root.expanded: VerticalLayout {
+                    padding-top: 8px;
+                    padding-bottom: 10px;
+                    HorizontalLayout {
+                        cross-axis-alignment: center;
+                        TabStrip {
+                            for name[i] in [I18n.t("输出", "Output"), I18n.t("标注", "Annotate"), I18n.t("编辑", "Edit")]: SegmentedTab {
+                                compact: true; label: name; selected: root.group == i;
+                                activated => { root.stop-recording(); root.group = i; }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        ActionButton {
+                            enabled: root.editable;
+                            label: I18n.t("全部恢复默认", "Reset all");
+                            activated => { root.stop-recording(); root.reset-overlay(); }
+                        }
+                    }
+                    for row[i] in root.shortcuts: VerticalLayout {
+                        if row.group == root.group && (!row.style-option || root.styles): SettingRow {
+                            label: row.title;
+                            details: root.warning-index == i && root.shortcut-warning != "" ? root.shortcut-warning : row.note;
+                            HotkeyRecorder {
+                                enabled: root.editable;
+                                action-name: row.title;
+                                shortcut: row.key;
+                                can-clear: true;
+                                recording-changed(active) => {
+                                    if active { root.overlay-recording = i; }
+                                    else if root.overlay-recording == i { root.overlay-recording = -1; }
+                                }
+                                recorded(key) => { root.record-overlay(i, key); }
+                            }
+                        }
+                    }
+                    if root.group == 1: SettingRow {
+                        label: I18n.t("线宽、颜色与表情", "Stroke, color and emoji");
+                        ActionButton {
+                            label: root.styles ? I18n.t("收起样式", "Hide styles") : I18n.t("展开样式", "Show styles");
+                            activated => { root.stop-recording(); root.styles = !root.styles; }
+                        }
                     }
                 }
                 Divider {}
                 SettingRow {
                     label: I18n.t("截图时自动隐藏主窗口", "Hide main window during capture");
-                    ToggleSwitch { label: I18n.t("截图时自动隐藏主窗口", "Hide main window during capture"); checked: root.hide-main; toggled(v) => { root.hide(v); } }
+                    ToggleSwitch { enabled: root.editable; label: I18n.t("截图时自动隐藏主窗口", "Hide main window during capture"); checked: root.hide-main; toggled(v) => { root.hide(v); } }
                 }
             }
-            ModuleBindingView { capture: true; binding: root.binding; pool(k) => { root.pool(k); } target(i) => { root.target(i); } }
+            ModuleBindingView { vision(v) => { root.vision(v); } editable: root.editable; capture: true; binding: root.binding; pool(k) => { root.pool(k); } target(i) => { root.target(i); } }
         }
     }
 }

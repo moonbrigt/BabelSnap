@@ -8,6 +8,7 @@ use ModelSource::{Cloud, Free, LocalExternal, LocalManaged};
 
 pub struct ModelPoolCatalog;
 
+pub const HY_MT: &str = "local-hymt-1.8b";
 pub const RAPID_DEFAULT: &str = "rapidocr-default";
 pub const RAPID_V6_MEDIUM: &str = "rapidocr-v6-medium";
 pub const RAPID_V5_SERVER: &str = "rapidocr-v5-server";
@@ -137,7 +138,7 @@ impl ModelPoolCatalog {
             managed("local-qwen25-1.5b", "Qwen2.5-1.5B 轻量翻译", "在本机离线翻译，适合短文。", 1117320736,
                 hub("Qwen/Qwen2.5-1.5B-Instruct-GGUF", "91cad51170dc346986eccefdc2dd33a9da36ead9", "qwen2.5-1.5b-instruct-q4_k_m.gguf",
                     "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e"), Some("推荐")),
-            managed("local-hymt-1.8b", "HY-MT 1.8B 专用翻译", "面向机器翻译的轻量本地模型。", 1133080512,
+            managed(HY_MT, "HY-MT 1.8B 专用翻译", "面向机器翻译的轻量本地模型。", 1133080512,
                 hub("tencent/HY-MT1.5-1.8B-GGUF", "265b2e615a7dc9b06c435dc878829ad99a512ba2", "HY-MT1.5-1.8B-Q4_K_M.gguf",
                     "4383ac0c3c8e476de98ff979c2a3f069f8c4fb385e7860cf2d28da896cc477c7"), Some("轻量")),
             managed("local-qwen25-3b", "Qwen2.5-3B 高质翻译", "更大的通用多语言模型。", 2104932768,
@@ -157,7 +158,6 @@ impl ModelPoolCatalog {
                 ..cloud("anthropic", "Anthropic Claude", Some("https://api.anthropic.com"), "通过 Anthropic Messages API 翻译，需填个人密钥。")
             },
             ModelAsset {
-                badge: (!cfg!(windows)).then(|| "默认".into()),
                 is_mandatory: true,
                 is_recommended: true,
                 size_bytes: Some(RAPID_BASE_FILES.iter().map(|file| file.size).sum()),
@@ -172,7 +172,6 @@ impl ModelPoolCatalog {
                 ..built_in(RAPID_V5_SERVER, "RapidOCR 旗舰服务端版 (PP-OCRv5 server)", "服务端大参数检测与识别模型，适用于密集中文、生僻字与复杂排版，完全离线。", LocalManaged, NotInstalled)
             },
             ModelAsset {
-                badge: cfg!(windows).then(|| "默认".into()),
                 size_bytes: Some(0),
                 ..built_in(WINDOWS_NATIVE_OCR, WINDOWS_NATIVE_OCR_NAME, "使用 Windows 已安装的识别语言。", LocalExternal, Ready)
             },
@@ -225,6 +224,7 @@ fn built_in(
         local_file_path: None,
         endpoint: provider.default_endpoint.map(str::to_owned),
         remote_model_name: None,
+        image_input: None,
         requires_api_key: source == Cloud,
         has_configured_secret: false,
         is_built_in: true,

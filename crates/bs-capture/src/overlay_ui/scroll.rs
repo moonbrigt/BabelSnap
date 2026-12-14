@@ -23,6 +23,7 @@ pub struct ScrollBar {
     pub bounds: IntRect,
     card: IntRect,
     buttons: [IntRect; 5],
+    auto_available: bool,
     scale: f32,
 }
 
@@ -76,6 +77,7 @@ impl ScrollBar {
             bounds,
             card,
             buttons,
+            auto_available: true,
             scale,
         }
     }
@@ -93,6 +95,11 @@ impl ScrollBar {
             .iter()
             .position(|r| r.contains(p))
             .map(|i| BUTTONS[i])
+            .filter(|button| *button != ScrollButton::Toggle || self.auto_available)
+    }
+
+    pub fn set_auto_available(&mut self, enabled: bool) -> bool {
+        std::mem::replace(&mut self.auto_available, enabled) != enabled
     }
 
     pub fn render(
@@ -101,28 +108,51 @@ impl ScrollBar {
         automatic: bool,
         hover: Option<ScrollButton>,
     ) -> Option<Pixmap> {
+        self.render_localized(painter, automatic, hover, false)
+    }
+
+    pub fn render_localized(
+        &self,
+        painter: &mut OverlayPainter,
+        automatic: bool,
+        hover: Option<ScrollButton>,
+        english: bool,
+    ) -> Option<Pixmap> {
         let mut pm = Pixmap::new(self.bounds.width as _, self.bounds.height as _)?;
         let s = self.scale;
         card(&mut pm, self.card, s, 6.);
-        for ((button, r), label) in BUTTONS.into_iter().zip(self.buttons).zip([
-            if automatic {
-                "停止滚动"
-            } else {
-                "自动滚动"
-            },
-            "编辑",
-            "保存",
-            "取消",
-            "完成",
-        ]) {
-            let hovered = hover == Some(button);
+        let labels = if english {
+            [
+                if automatic { "Pause" } else { "Auto-scroll" },
+                "Edit",
+                "Save",
+                "Cancel",
+                "Done",
+            ]
+        } else {
+            [
+                if automatic {
+                    "暂停滚动"
+                } else {
+                    "自动滚动"
+                },
+                "编辑",
+                "保存",
+                "取消",
+                "完成",
+            ]
+        };
+        for ((button, r), label) in BUTTONS.into_iter().zip(self.buttons).zip(labels) {
+            let locked = button == ScrollButton::Toggle && !self.auto_available;
+            let hovered = hover == Some(button) && !locked;
             let (color, fill) = match button {
                 ScrollButton::Done => (CONFIRM_GREEN, CONFIRM_FILL),
                 ScrollButton::Cancel => (CANCEL_RED, CANCEL_FILL),
+                _ if locked => (MUTED, SHELL),
                 _ if hovered => (INK, HOVER),
                 _ => (TOOL_INK, HOVER),
             };
-            if hovered {
+            if hovered || locked {
                 box_fill(&mut pm, r, 6. * s, fill);
             }
             painter.icon_label(
@@ -207,210 +237,349 @@ pub fn scroll_preview(
     hint: Option<IntRect>,
     scale: f32,
 ) -> Option<(IntRect, Pixmap)> {
-    let d = |n| px(n, scale);
-    let gap = d(8.);
-    let footer = d(23.);
-    let pad = d(7.);
-    let h_limit = d(480.).min((screen.height as f32 * 0.72) as i32);
-    let w_limit = d(160.).min(screen.width);
-    let max_card = |painter: &mut OverlayPainter, w: i32, h: i32| {
-        let (width, height) = (session.width() as f64, session.total_height() as f64);
-        let max_w = w.min(w_limit) - 2 * pad;
-        let max_h = h.min(h_limit) - footer - 2 * pad;
-        if max_w < 1 || max_h < 1 {
-            return None;
-        }
-        let zoom = (f64::from(max_w) / width)
-            .min(f64::from(max_h) / height)
-            .min(1.);
-        let iw = (width * zoom).round().max(1.) as i32;
-        let ih = (height * zoom).round().max(1.) as i32;
-        let label = format!("{} × {}", session.width(), session.total_height());
-        let label_width = painter.width(&label, 11. * scale) + d(8.);
-        let fw = (iw.max(label_width).min(max_w)) + 2 * pad;
-        Some((fw, ih + footer + 2 * pad, iw, ih, label))
-    };
-    let mut obstacles = vec![region, bar];
-    obstacles.extend(hint);
-    let left = region.x - gap - screen.x;
-    let right = screen.right() - region.right() - gap;
-    let mut room = Vec::new();
-    for (width, right_edge) in [(left, Some(region.x - gap)), (right, None)] {
-        if width >= 60 {
-            room.push((
-                IntRect::new(
-                    right_edge.map_or(region.right() + gap, |x| x - width),
-                    screen.y,
-                    width,
-                    screen.height,
-                ),
-                right_edge,
-                true,
-            ));
-        }
-    }
-    // Try the full space below and the space alongside any lower controls.
-    let below = region.bottom() + gap;
-    room.push((
-        IntRect::new(screen.x, below, screen.width, screen.bottom() - below),
-        None,
-        false,
-    ));
-    for &item in &obstacles[1..] {
-        room.extend([
-            (
-                IntRect::new(screen.x, below, item.x - screen.x, screen.bottom() - below),
-                None,
-                false,
-            ),
-            (
-                IntRect::new(
-                    item.right(),
-                    below,
-                    screen.right() - item.right(),
-                    screen.bottom() - below,
-                ),
-                None,
-                false,
-            ),
-            (
-                IntRect::new(
-                    screen.x,
-                    item.bottom().max(below),
-                    screen.width,
-                    screen.bottom() - item.bottom().max(below),
-                ),
-                None,
-                false,
-            ),
-        ]);
-    }
-    let outside = room.into_iter().find_map(|(available, edge, side)| {
-        let (w, h, iw, ih, label) = max_card(painter, available.width, available.height)?;
-        let x = if side {
-            edge.map_or(available.x, |x| x - w)
-        } else {
-            fit(
-                region.x + (region.width - w) / 2,
-                w,
-                available.x,
-                available.right(),
-            )
-        };
-        let y = if side {
-            fit(region.bottom() - h, h, available.y, available.bottom())
-        } else {
-            available.y
-        };
-        let other_positions = obstacles[1..]
-            .iter()
-            .flat_map(|obstacle| [obstacle.y - h, obstacle.bottom()])
-            .filter(|_| side);
-        let bounds = std::iter::once(y)
-            .chain(other_positions)
-            .map(|y| IntRect::new(x, y, w, h))
-            .filter(|&r| free(r, screen, &obstacles))
-            .min_by_key(|r| y.abs_diff(r.y))?;
-        Some((bounds, iw, ih, label))
-    });
-    let (bounds, iw, ih, label) = outside.or_else(|| {
-        // A bar above the selection or a hint below it must not consume the
-        // entire thumbnail column. Only subtract controls crossing that column.
-        for x in [screen.x + gap, screen.right() - w_limit - gap] {
-            let mut top = screen.y + gap;
-            let mut controls = obstacles[1..].to_vec();
-            controls.sort_by_key(|r| r.y);
-            for obstacle in controls
-                .into_iter()
-                .filter(|r| r.x < x + w_limit && r.right() > x)
-                .chain(std::iter::once(IntRect::new(
-                    x,
-                    screen.bottom(),
-                    w_limit,
-                    0,
-                )))
-            {
-                let bottom = obstacle.y - gap;
-                if let Some((w, h, iw, ih, label)) = max_card(painter, w_limit, bottom - top) {
-                    let bounds = IntRect::new(x, fit(region.bottom() - h, h, top, bottom), w, h);
-                    if free(bounds, screen, &obstacles[1..]) {
-                        return Some((bounds, iw, ih, label));
-                    }
-                }
-                top = top.max(obstacle.bottom() + gap);
-            }
-        }
-        None
-    })?;
-
-    let mut pm = Pixmap::new(bounds.width as _, bounds.height as _)?;
-    let card = IntRect::new(0, 0, bounds.width, bounds.height);
-    white_card(&mut pm, card, scale, 10.);
-    let thumb = thumbnail(session, iw as u32, ih as u32)?;
-    pm.draw_pixmap(
-        (bounds.width - iw) / 2,
-        card.y + pad,
-        thumb.as_ref(),
-        &PixmapPaint::default(),
-        Transform::identity(),
-        None,
-    );
-    let label_area = IntRect::new(card.x, card.bottom() - footer, card.width, footer - d(3.));
-    let font = (11. * scale).min(
-        11. * scale * (card.width - 2 * pad) as f32
-            / painter.width(&label, 11. * scale).max(1) as f32,
-    );
-    painter.text(&mut pm, label_area, &label, font, MUTED);
-    Some((bounds, pm))
+    ScrollPreviewCache::new(region, screen, bar, scale).render(painter, session, hint, false)
 }
 
-fn thumbnail(session: &ScrollSession, width: u32, height: u32) -> Option<Pixmap> {
-    let mut image = Pixmap::new(width, height)?;
-    let source_width = session.width() as usize;
-    let source_height = session.total_height() as usize;
-    let (width, height) = (width as usize, height as usize);
-    let nx = source_width.div_ceil(width).clamp(1, 4);
-    let ny = source_height.div_ceil(height).clamp(1, 4);
-    let mut strips = session.strips().iter();
-    let mut part = strips.next()?;
-    let mut top = 0;
-    let mut sums = vec![[0u32; 3]; width];
-    for (y, dest) in image.data_mut().chunks_exact_mut(width * 4).enumerate() {
-        sums.fill([0; 3]);
-        for sy in 0..ny {
-            let row = ((2 * (y * ny + sy) + 1) * source_height) / (2 * height * ny);
-            while row >= top + part.height as usize {
-                top += part.height as usize;
-                part = strips.next()?;
+/// One cache per live session. Retain only a bounded thumbnail and reuse the
+/// verified prefix when the tail advances. Source strips stay at full resolution.
+pub struct ScrollPreviewCache {
+    region: IntRect,
+    screen: IntRect,
+    bar: IntRect,
+    scale: f32,
+    previous: Option<Thumbnail>,
+}
+
+struct Thumbnail {
+    source_height: usize,
+    first: usize,
+    image: Pixmap,
+}
+
+impl ScrollPreviewCache {
+    pub fn new(region: IntRect, screen: IntRect, bar: IntRect, scale: f32) -> Self {
+        Self {
+            region,
+            screen,
+            bar,
+            scale,
+            previous: None,
+        }
+    }
+
+    fn scaled_height(&self, session: &ScrollSession, width: usize) -> usize {
+        (session.total_height() as usize * width).div_ceil(session.width() as usize)
+    }
+
+    pub fn render(
+        &mut self,
+        painter: &mut OverlayPainter,
+        session: &ScrollSession,
+        hint: Option<IntRect>,
+        english: bool,
+    ) -> Option<(IntRect, Pixmap)> {
+        let (region, screen, bar, scale) = (self.region, self.screen, self.bar, self.scale);
+        let d = |n| px(n, scale);
+        let gap = d(8.);
+        let footer = d(23.);
+        let pad = d(7.);
+        let h_limit = d(480.).min((screen.height as f32 * 0.72) as i32);
+        let w_limit = d(160.).min(screen.width);
+        let max_card = |painter: &mut OverlayPainter, w: i32, h: i32| {
+            let (width, height) = (session.width() as f64, session.total_height() as f64);
+            let max_w = w.min(w_limit) - 2 * pad;
+            let max_h = h.min(h_limit) - footer - 2 * pad;
+            if max_w < 1 || max_h < 1 {
+                return None;
             }
-            let start = (row - top) * source_width * 4;
-            for (x, rgb) in sums.iter_mut().enumerate() {
-                for sx in 0..nx {
-                    let col = ((2 * (x * nx + sx) + 1) * source_width) / (2 * width * nx);
-                    let pixel = &part.pixels_rgba[start + col * 4..];
-                    for channel in 0..3 {
-                        rgb[channel] += u32::from(pixel[channel]);
+            let zoom = (f64::from(max_w) / width)
+                .min(f64::from(max_h) / height)
+                .min(1.);
+            // Keep the newest lines legible once a full overview would collapse
+            // to a narrow sliver. Always label the true, uncropped dimensions.
+            let min_width = max_w.min(d(84.)).min(width as i32).max(1);
+            let iw = ((width * zoom).floor() as i32).clamp(min_width, max_w);
+            let rows = self.scaled_height(session, iw as usize);
+            let ih = rows.min(max_h as usize) as i32;
+            let prefix = if rows > ih as usize {
+                if english { "End · " } else { "末段 · " }
+            } else {
+                ""
+            };
+            let label = format!("{prefix}{} × {}", session.width(), session.total_height());
+            let label_width = painter.width(&label, 11. * scale) + d(8.);
+            // Prefer another side over a leftover sliver that would force
+            // the dimensions and the tail indicator below readable size.
+            if max_w < label_width.min(w_limit - 2 * pad) {
+                return None;
+            }
+            let fw = (iw.max(label_width).min(max_w)) + 2 * pad;
+            Some((fw, ih + footer + 2 * pad, iw, ih, label))
+        };
+        let mut obstacles = vec![region, bar];
+        obstacles.extend(hint);
+        let left = region.x - gap - screen.x;
+        let right = screen.right() - region.right() - gap;
+        let mut room = Vec::new();
+        for (width, right_edge) in [(left, Some(region.x - gap)), (right, None)] {
+            if width >= 60 {
+                room.push((
+                    IntRect::new(
+                        right_edge.map_or(region.right() + gap, |x| x - width),
+                        screen.y,
+                        width,
+                        screen.height,
+                    ),
+                    right_edge,
+                    true,
+                ));
+            }
+        }
+        // Try the full space below and the space alongside any lower controls.
+        let below = region.bottom() + gap;
+        room.push((
+            IntRect::new(screen.x, below, screen.width, screen.bottom() - below),
+            None,
+            false,
+        ));
+        for &item in &obstacles[1..] {
+            room.extend([
+                (
+                    IntRect::new(screen.x, below, item.x - screen.x, screen.bottom() - below),
+                    None,
+                    false,
+                ),
+                (
+                    IntRect::new(
+                        item.right(),
+                        below,
+                        screen.right() - item.right(),
+                        screen.bottom() - below,
+                    ),
+                    None,
+                    false,
+                ),
+                (
+                    IntRect::new(
+                        screen.x,
+                        item.bottom().max(below),
+                        screen.width,
+                        screen.bottom() - item.bottom().max(below),
+                    ),
+                    None,
+                    false,
+                ),
+            ]);
+        }
+        let outside = room.into_iter().find_map(|(available, edge, side)| {
+            let (w, h, iw, ih, label) = max_card(painter, available.width, available.height)?;
+            let x = if side {
+                edge.map_or(available.x, |x| x - w)
+            } else {
+                fit(
+                    region.x + (region.width - w) / 2,
+                    w,
+                    available.x,
+                    available.right(),
+                )
+            };
+            let y = if side {
+                fit(region.bottom() - h, h, available.y, available.bottom())
+            } else {
+                available.y
+            };
+            let other_positions = obstacles[1..]
+                .iter()
+                .flat_map(|obstacle| [obstacle.y - h, obstacle.bottom()])
+                .filter(|_| side);
+            let bounds = std::iter::once(y)
+                .chain(other_positions)
+                .map(|y| IntRect::new(x, y, w, h))
+                .filter(|&r| free(r, screen, &obstacles))
+                .min_by_key(|r| y.abs_diff(r.y))?;
+            Some((bounds, iw, ih, label))
+        });
+        let (bounds, iw, ih, label) = outside.or_else(|| {
+            // A bar above the selection or a hint below it must not consume the
+            // entire thumbnail column. Only subtract controls crossing that column.
+            for x in [screen.x + gap, screen.right() - w_limit - gap] {
+                let mut top = screen.y + gap;
+                let mut controls = obstacles[1..].to_vec();
+                controls.sort_by_key(|r| r.y);
+                for obstacle in controls
+                    .into_iter()
+                    .filter(|r| r.x < x + w_limit && r.right() > x)
+                    .chain(std::iter::once(IntRect::new(
+                        x,
+                        screen.bottom(),
+                        w_limit,
+                        0,
+                    )))
+                {
+                    let bottom = obstacle.y - gap;
+                    if let Some((w, h, iw, ih, label)) = max_card(painter, w_limit, bottom - top) {
+                        let bounds =
+                            IntRect::new(x, fit(region.bottom() - h, h, top, bottom), w, h);
+                        if free(bounds, screen, &obstacles[1..]) {
+                            return Some((bounds, iw, ih, label));
+                        }
+                    }
+                    top = top.max(obstacle.bottom() + gap);
+                }
+            }
+            None
+        })?;
+
+        let mut pm = Pixmap::new(bounds.width as _, bounds.height as _)?;
+        let card = IntRect::new(0, 0, bounds.width, bounds.height);
+        white_card(&mut pm, card, scale, 10.);
+        let thumb = self.thumbnail(session, iw as u32, ih as u32)?;
+        pm.draw_pixmap(
+            (bounds.width - iw) / 2,
+            card.y + pad,
+            thumb.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+        let label_area = IntRect::new(card.x, card.bottom() - footer, card.width, footer - d(3.));
+        let font = (11. * scale).min(
+            11. * scale * (card.width - 2 * pad) as f32
+                / painter.width(&label, 11. * scale).max(1) as f32,
+        );
+        painter.text(&mut pm, label_area, &label, font, MUTED);
+        Some((bounds, pm))
+    }
+
+    fn thumbnail(&mut self, session: &ScrollSession, width: u32, height: u32) -> Option<&Pixmap> {
+        let mut image = Pixmap::new(width, height)?;
+        let source_width = session.width() as usize;
+        let source_height = session.total_height() as usize;
+        let (width, height) = (width as usize, height as usize);
+        let first = self.scaled_height(session, width).saturating_sub(height);
+        let stride = width * 4;
+        let mut reuse = 0;
+        if let Some(old) = &self.previous
+            && old.image.width() as usize == width
+            && source_height >= old.source_height
+            && first >= old.first
+        {
+            // Seam correction and a changing footer can replace any pixel of
+            // the last viewport. Only rows above that viewport are immutable.
+            let frozen = old
+                .source_height
+                .saturating_sub(self.region.height as usize);
+            let offset = first - old.first;
+            reuse = (frozen * width / source_width)
+                .saturating_sub(first)
+                .min((old.image.height() as usize).saturating_sub(offset))
+                .min(height);
+            if reuse > 0 {
+                image.data_mut()[..reuse * stride]
+                    .copy_from_slice(&old.image.data()[offset * stride..(offset + reuse) * stride]);
+            }
+        }
+        let taps = source_width.div_ceil(width).clamp(1, 4);
+        let sample = |index: usize| ((2 * index + 1) * source_width) / (2 * width * taps);
+        let columns: Vec<_> = (0..width * taps).map(|i| sample(i) * 4).collect();
+        let mut strips = session.strips().iter().rev();
+        let mut part = strips.next()?;
+        let mut top = source_height - part.height as usize;
+        let mut sums = vec![[0u32; 3]; width];
+        // Walk backwards from the newest strip so preview work is independent
+        // of the number of strips already scrolled off the top of the card.
+        for (y, dest) in image
+            .data_mut()
+            .chunks_exact_mut(stride)
+            .enumerate()
+            .skip(reuse)
+            .rev()
+        {
+            sums.fill([0; 3]);
+            for sy in (0..taps).rev() {
+                let row = sample((first + y) * taps + sy).min(source_height - 1);
+                while row < top {
+                    part = strips.next()?;
+                    top -= part.height as usize;
+                }
+                let start = (row - top) * source_width * 4;
+                for (rgb, cols) in sums.iter_mut().zip(columns.chunks_exact(taps)) {
+                    for &col in cols {
+                        let pixel = &part.pixels_rgba[start + col..];
+                        for channel in 0..3 {
+                            rgb[channel] += u32::from(pixel[channel]);
+                        }
                     }
                 }
             }
+            for (pixel, rgb) in dest.as_chunks_mut::<4>().0.iter_mut().zip(&sums) {
+                let samples = (taps * taps) as u32;
+                *pixel = [
+                    ((rgb[0] + samples / 2) / samples) as u8,
+                    ((rgb[1] + samples / 2) / samples) as u8,
+                    ((rgb[2] + samples / 2) / samples) as u8,
+                    255,
+                ];
+            }
         }
-        for (pixel, rgb) in dest.as_chunks_mut::<4>().0.iter_mut().zip(&sums) {
-            let samples = (nx * ny) as u32;
-            *pixel = [
-                ((rgb[0] + samples / 2) / samples) as u8,
-                ((rgb[1] + samples / 2) / samples) as u8,
-                ((rgb[2] + samples / 2) / samples) as u8,
-                255,
-            ];
-        }
+        self.previous = Some(Thumbnail {
+            source_height,
+            first,
+            image,
+        });
+        Some(&self.previous.as_ref()?.image)
     }
-    Some(image)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bs_core::FrameView;
+
+    #[test]
+    fn disconnected_session_disables_automatic_wheels_but_keeps_save_and_done() {
+        let mut bar = ScrollBar::new(
+            IntRect::new(30, 40, 640, 320),
+            IntRect::new(0, 0, 1000, 700),
+            1.,
+        );
+        let centers = bar
+            .buttons
+            .map(|r| IntPoint::new(r.x + r.width / 2, r.y + r.height / 2));
+        assert!(bar.set_auto_available(false));
+        assert_eq!(bar.hit(centers[0]), None);
+        for i in 1..BUTTONS.len() {
+            assert_eq!(bar.hit(centers[i]), Some(BUTTONS[i]));
+        }
+        assert!(bar.set_auto_available(true));
+        assert_eq!(bar.hit(centers[0]), Some(ScrollButton::Toggle));
+    }
+
+    #[test]
+    fn advancing_tail_reuses_only_immutable_pixels_and_matches_a_cold_redraw() {
+        let region = IntRect::new(300, 180, 216, 120);
+        let build = || ScrollPreviewCache::new(region, region, region, 1.);
+        let mut cache = build();
+        let pixels: Vec<_> = (0..980u32)
+            .flat_map(|y| {
+                (0..216u32).flat_map(move |x| {
+                    let v = y.wrapping_mul(0x9e37_79b9) ^ x.wrapping_mul(0x85eb_ca6b);
+                    [v as u8, (v >> 12) as u8, (v >> 20) as u8, 255]
+                })
+            })
+            .collect();
+        let view = |top: usize| FrameView::rgba(216, 120, &pixels[top * 216 * 4..]);
+        let mut session = ScrollSession::new(view(0), 980, false).unwrap();
+        for y in (63..850).step_by(63) {
+            session.append_frame(view(y)).unwrap();
+            assert_eq!(session.total_height() as usize, y + 120);
+            let h = cache.scaled_height(&session, 88).min(200) as u32;
+            let live = cache.thumbnail(&session, 88, h).unwrap();
+            let mut cold = build();
+            let expected = cold.thumbnail(&session, 88, h).unwrap();
+            assert!(live.data() == expected.data(), "thumbnail at offset {y}");
+        }
+    }
 
     #[test]
     fn all_five_buttons_fit_and_hit_at_high_dpi_on_secondary_screen() {
@@ -522,6 +691,8 @@ mod tests {
         assert_eq!(preview.bottom(), left.bottom());
         let right = IntRect::new(30, 210, 810, 450);
         assert!(layout(&mut painter, right).x >= right.right());
+        let narrow = IntRect::new(68, 210, 810, 450);
+        assert!(layout(&mut painter, narrow).x >= narrow.right());
         let full = IntRect::new(24, 145, 1072, 430);
         assert!(layout(&mut painter, full).y > full.bottom());
     }

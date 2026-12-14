@@ -16,6 +16,7 @@ pub struct ModelDraft {
     pub name: String,
     pub endpoint: String,
     pub model_or_region: String,
+    pub image_input: Option<bool>,
     pub first: Zeroizing<String>,
     pub second: Zeroizing<String>,
 }
@@ -53,6 +54,35 @@ impl AppService {
         Ok(match asset.kind {
             ModelKind::Translation => network.router.test_connection(id).await,
             ModelKind::Ocr => network.ocr.probe(id).await,
+        })
+    }
+
+    pub async fn test_image_input(&self, id: &str) -> AppResult<ModelTestResult> {
+        let pool = self.settings.pool()?;
+        let asset = pool.asset(id)?;
+        if ProviderRegistry::vision_support(asset).is_err() {
+            return Err(AppError::Message("vision-unavailable"));
+        }
+        let checks = || {
+            self.image_checks
+                .lock()
+                .map_err(|_| bs_storage::StorageError::LockPoisoned)
+        };
+        checks()?.remove(id);
+        let result = self
+            .network()?
+            .router
+            .check_image_input(asset, bs_ocr::probe_png())
+            .await?;
+        if !result.translated_text.trim().eq_ignore_ascii_case("hello") {
+            return Err(AppError::Message("vision-sample"));
+        }
+        checks()?.insert(id.to_owned(), asset.clone());
+        Ok(ModelTestResult {
+            ok: true,
+            latency_ms: result.latency_ms,
+            sample_output: None,
+            error_message: None,
         })
     }
 
@@ -116,6 +146,7 @@ impl AppService {
             local_file_path: None,
             endpoint: None,
             remote_model_name: None,
+            image_input: None,
             requires_api_key: !local,
             has_configured_secret: false,
             is_built_in: false,
@@ -198,6 +229,7 @@ impl AppService {
         name: &str,
         key: Zeroizing<String>,
         kind: ModelKind,
+        image_input: bool,
     ) -> AppResult<()> {
         let base = validate_endpoint_url(base.trim(), true)?;
         let base = base.trim_end_matches('/');
@@ -213,6 +245,7 @@ impl AppService {
             kind,
             name: name.into(),
             model_or_region: name.into(),
+            image_input: (kind == ModelKind::Translation).then_some(image_input),
             endpoint,
             first: key,
             second: Zeroizing::default(),
@@ -302,6 +335,9 @@ fn prepare(mut asset: ModelAsset, draft: &ModelDraft) -> AppResult<ModelAsset> {
         && !value.is_empty())
     .then(|| value.into());
     if !asset.is_built_in {
+        if asset.kind == ModelKind::Translation {
+            asset.image_input = draft.image_input;
+        }
         let name = draft.name.trim();
         if name.chars().any(char::is_control) {
             return Err(AppError::Message("invalid-model-value"));

@@ -1,6 +1,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use bs_core::validate_endpoint_url;
+use bs_platform::diagnostics::{Stage, Trace};
 use reqwest::{Client, Method, RequestBuilder, Response, Url, header, redirect::Policy};
 use serde_json::Value;
 
@@ -13,6 +14,14 @@ pub struct TranslationHttpClient {
     client: Client,
     loopback: Client,
     origin_overrides: HashMap<String, Url>,
+}
+
+// Unscoped support traffic (such as model discovery) has no translation
+// request. Do not emit unrelated trace IDs for the headers and body.
+fn request_trace() -> Trace {
+    crate::REQUEST_TRACE
+        .try_with(|&trace| trace)
+        .unwrap_or_default()
 }
 
 impl TranslationHttpClient {
@@ -74,7 +83,13 @@ impl TranslationHttpClient {
         } else {
             &self.client
         };
-        client.execute(request).await.map_err(ProviderError::http)
+        let trace = request_trace();
+        trace.step(Stage::NetworkRequest);
+        // This boundary is response headers (or transport error). Reading and
+        // validating the body remains part of the adapter's end-to-end time.
+        let response = client.execute(request).await;
+        trace.step(Stage::NetworkResponse);
+        response.map_err(ProviderError::http)
     }
 
     pub async fn send_text(&self, request: RequestBuilder) -> Result<String, ProviderError> {
@@ -200,6 +215,8 @@ pub(crate) async fn body_text(response: Response) -> Result<String, ProviderErro
         .and_then(|value| value.get_param(mime::CHARSET))
         .and_then(|label| encoding_rs::Encoding::for_label(label.as_str().as_bytes()))
         .unwrap_or(encoding_rs::UTF_8);
-    let bytes = body_bytes(response).await?;
+    let bytes = body_bytes(response).await;
+    request_trace().step(Stage::NetworkBody);
+    let bytes = bytes?;
     Ok(encoding.decode(&bytes).0.into_owned())
 }

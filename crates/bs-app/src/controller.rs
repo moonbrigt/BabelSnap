@@ -52,6 +52,7 @@ pub struct AppSnapshot {
     pub pool: ModelPoolState,
     pub(crate) model_files: ModelFiles,
     pub configured: BTreeSet<String>,
+    pub verified_images: BTreeSet<String>,
     pub unconfirmed_translation_modules: BTreeSet<ModuleId>,
 }
 
@@ -66,12 +67,53 @@ pub(crate) struct EffectiveOcr<'a> {
     pub fallback: Option<(&'static str, &'static str)>,
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct ModuleRoute {
+    pub text: (String, String, Option<ModelAsset>),
+    pub ocr: Option<ModelAsset>,
+    pub vision: Option<Option<ModelAsset>>,
+}
+
 impl AppSnapshot {
+    pub(crate) fn io_route(&self) -> ModuleRoute {
+        self.module_route(ModuleId::IoTranslate)
+    }
+
+    pub(crate) fn module_route(&self, module: ModuleId) -> ModuleRoute {
+        let binding = self.pool.bindings().get(&module);
+        let model = self
+            .pool
+            .resolve_module_translation(module)
+            .map(|b| b.asset.clone());
+        ModuleRoute {
+            text: (
+                binding
+                    .map(|b| b.source_language.clone())
+                    .unwrap_or_default(),
+                binding
+                    .map(|b| b.target_language.clone())
+                    .unwrap_or_default(),
+                model,
+            ),
+            vision: binding
+                .filter(|b| b.capture_mode == bs_core::CaptureTranslationMode::Vision)
+                .map(|_| self.pool.capture_vision_model().cloned()),
+            ocr: self.ocr_engine(module).map(|o| {
+                o.fallback
+                    .and_then(|(id, _)| self.pool.asset(id).ok())
+                    .unwrap_or(o.binding.asset)
+                    .clone()
+            }),
+        }
+    }
+
     pub(crate) fn model_ready(&self, asset: &ModelAsset) -> bool {
-        matches!(
-            asset.install_state,
-            ModelInstallState::Ready | ModelInstallState::Imported
-        ) && !self.model_files.unavailable.contains(&asset.id)
+        ProviderRegistry::supports_asset(asset)
+            && matches!(
+                asset.install_state,
+                ModelInstallState::Ready | ModelInstallState::Imported
+            )
+            && !self.model_files.unavailable.contains(&asset.id)
             && (ProviderRegistry::required_keys(asset).is_empty()
                 || self.configured.contains(&asset.id))
     }
@@ -79,7 +121,9 @@ impl AppSnapshot {
     pub(crate) fn ocr_engine(&self, module: ModuleId) -> Option<EffectiveOcr<'_>> {
         let binding = self.pool.resolve_module_ocr(module)?;
         let fallback = if self.model_files.unavailable.contains(&binding.asset.id)
-            && (module != ModuleId::SilentOcr || binding.follows_default)
+            && (module != ModuleId::SilentOcr
+                || self.pool.bindings()[&module].allow_native_fallback
+                || binding.follows_default)
         {
             OcrPoolRouter::missing_files_fallback(binding.asset)
         } else {
@@ -103,7 +147,9 @@ pub struct AppService {
     pub(crate) settings: Arc<JsonSettingsStore>,
     pub(crate) secrets: Arc<SecretStore>,
     pub(crate) downloads: Arc<ModelDownloadService>,
+    pub(crate) image_checks: Mutex<BTreeMap<String, ModelAsset>>,
     pub(crate) rapid_ocr: RapidOcrSlot,
+    pub(crate) history_work: OnceLock<crate::history_work::Queue>,
     history: Mutex<Option<Arc<SqliteHistoryStore>>>,
     http: Mutex<Option<Arc<TranslationHttpClient>>>,
     network: OnceLock<Arc<Network>>,
@@ -136,7 +182,9 @@ impl AppService {
             settings,
             secrets: Arc::new(secrets),
             downloads,
+            image_checks: Mutex::default(),
             rapid_ocr,
+            history_work: OnceLock::new(),
             history: Mutex::new(None),
             http: Mutex::new(None),
             network: OnceLock::new(),
@@ -200,6 +248,13 @@ impl AppService {
     }
 
     pub(crate) fn history(&self) -> AppResult<Arc<SqliteHistoryStore>> {
+        self.history_for(HistoryRetention::Off)
+    }
+
+    pub(crate) fn history_for(
+        &self,
+        retention: HistoryRetention,
+    ) -> AppResult<Arc<SqliteHistoryStore>> {
         let mut ready = self
             .history
             .lock()
@@ -209,7 +264,7 @@ impl AppService {
         }
         let history = Arc::new(SqliteHistoryStore::new(&self.paths));
         history.initialize()?;
-        history.purge_expired(self.settings.general()?.history_retention, now_ms())?;
+        history.purge_expired(retention, now_ms())?;
         *ready = Some(history.clone());
         Ok(history)
     }
@@ -273,15 +328,30 @@ impl AppService {
             pool = pool.with_assets(assets)?;
         }
         let configured = self.secrets.configured_models(Some(pool.assets()))?;
+        let verified_images = {
+            let mut checks = self
+                .image_checks
+                .lock()
+                .map_err(|_| StorageError::LockPoisoned)?;
+            checks.retain(|id, asset| pool.asset(id).ok() == Some(asset));
+            checks.keys().cloned().collect()
+        };
+        let mut unconfirmed_translation_modules = pool.unconfirmed_translation_modules().clone();
+        if pool.bindings()[&ModuleId::Capture].capture_mode
+            == bs_core::CaptureTranslationMode::Vision
+        {
+            unconfirmed_translation_modules.remove(&ModuleId::Capture);
+        }
         Ok(AppSnapshot {
             capture: self.settings.capture()?,
             selection: self.settings.selection()?,
             general: self.settings.general()?,
             labs: self.settings.labs()?,
-            unconfirmed_translation_modules: pool.unconfirmed_translation_modules().clone(),
+            unconfirmed_translation_modules,
             pool,
             model_files,
             configured,
+            verified_images,
         })
     }
 
@@ -327,9 +397,14 @@ impl AppService {
             }
         }
         self.settings.save_general(&general)?;
-        if purge {
-            self.history()?
-                .purge_expired(general.history_retention, now_ms())?;
+        let retention = general.history_retention;
+        let changed_at = now_ms();
+        if purge && retention.cutoff_utc_ms(changed_at).is_some() {
+            if let Some(queue) = self.history_work.get() {
+                queue.submit(crate::history_work::Work::Purge(retention, changed_at))?;
+            } else {
+                self.history()?.purge_expired(retention, changed_at)?;
+            }
         }
         Ok(())
     }
@@ -370,15 +445,6 @@ impl AppService {
         Ok(())
     }
 
-    pub(crate) fn set_global_default(&self, kind: ModelKind, id: &str) -> AppResult<()> {
-        if kind == ModelKind::Ocr {
-            self.check_ocr_ready(id)?;
-        }
-        self.settings
-            .update_pool(|pool| pool.with_default(kind, id))?;
-        Ok(())
-    }
-
     fn check_ocr_ready(&self, id: &str) -> AppResult<()> {
         let snapshot = self.snapshot()?;
         let asset = snapshot.pool.asset(id)?;
@@ -386,6 +452,27 @@ impl AppService {
             return Err(AppError::Message("ocr-not-ready"));
         }
         Ok(())
+    }
+
+    /// Called synchronously when accepting a text job, before it can wait on
+    /// the worker queue or clipboard. The router rechecks the complete asset.
+    pub(crate) fn submitted_text(
+        &self,
+        module: ModuleId,
+        chosen: Option<&str>,
+    ) -> AppResult<(ModelAsset, String)> {
+        let pool = self.settings.pool_for_translation(module)?;
+        let model = pool
+            .resolve_module_translation(module)
+            .ok_or(CoreError::InvalidBinding)?
+            .asset;
+        if chosen.is_some_and(|id| id != model.id) {
+            return Err(CoreError::InvalidBinding.into());
+        }
+        Ok((
+            model.clone(),
+            pool.bindings()[&module].source_language.clone(),
+        ))
     }
 
     pub fn binding(&self, module: ModuleId) -> AppResult<ModuleBinding> {
@@ -398,14 +485,27 @@ impl AppService {
     }
 
     pub fn record_translation(&self, entry: &NewHistoryEntry) -> AppResult<Option<String>> {
+        let retention = self.settings.general()?.history_retention;
+        if retention == HistoryRetention::Off {
+            return Ok(None);
+        }
         Ok(self
-            .history()?
-            .record(entry, self.settings.general()?.history_retention, now_ms())?)
+            .history_for(retention)?
+            .record(entry, retention, now_ms())?)
     }
 
+    #[cfg(test)]
     pub fn search_history(&self, query: &HistoryQuery) -> AppResult<Vec<HistoryEntry>> {
+        self.search_with_retention(query, self.settings.general()?.history_retention)
+    }
+
+    pub(crate) fn search_with_retention(
+        &self,
+        query: &HistoryQuery,
+        retention: HistoryRetention,
+    ) -> AppResult<Vec<HistoryEntry>> {
         let history = self.history()?;
-        history.purge_expired(self.settings.general()?.history_retention, now_ms())?;
+        history.purge_expired(retention, now_ms())?;
         Ok(history.search(query)?)
     }
 
@@ -421,14 +521,12 @@ impl AppService {
 
     pub fn save_text_markdown(
         &self,
+        directory: &std::path::Path,
         entry: NewHistoryEntry,
         history_id: Option<&str>,
     ) -> AppResult<PathBuf> {
-        let history = history_id
-            .map(|id| self.history().map(|history| (history, id)))
-            .transpose()?;
         let path = ResultExportService::save_markdown(
-            &self.settings.general()?.results_directory,
+            directory,
             &MarkdownExport {
                 created_at_utc_ms: now_ms(),
                 source_language: entry.source_language,
@@ -438,10 +536,24 @@ impl AppService {
                 translated_text: entry.translated_text,
             },
         )?;
-        if let Some((history, id)) = history {
-            history
-                .set_result_file(id, &path)
-                .map_err(|error| AppError::ExportHistoryLink(path.clone(), error))?;
+        self.link_export(path, history_id)
+    }
+
+    pub(crate) fn link_export(
+        &self,
+        path: PathBuf,
+        history_id: Option<&str>,
+    ) -> AppResult<PathBuf> {
+        if let Some(id) = history_id {
+            match self.history() {
+                Ok(history) => history
+                    .set_result_file(id, &path)
+                    .map_err(|error| AppError::ExportHistoryLink(path.clone(), error))?,
+                Err(AppError::Storage(error)) => {
+                    return Err(AppError::ExportHistoryLink(path, error));
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(path)
     }

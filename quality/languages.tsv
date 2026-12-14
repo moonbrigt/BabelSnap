@@ -1,0 +1,6 @@
+group	split	domain	check	en	zh-Hans	zh-Hant	fr	de	es	ru
+L01	dev	ui	设置与历史记录，简繁字形	Open settings and clear the history.	打开设置并清除历史记录。	開啟設定並清除歷史記錄。	Ouvrez les paramètres et effacez l’historique.	Öffnen Sie die Einstellungen und löschen Sie den Verlauf.	Abre la configuración y borra el historial.	Откройте настройки и очистите историю.
+L02	dev	document	版本号与数量	Download 3 copies of version 2.1.	下载版本 2.1 的 3 份副本。	下載版本 2.1 的 3 份副本。	Téléchargez 3 copies de la version 2.1.	Laden Sie 3 Kopien der Version 2.1 herunter.	Descarga 3 copias de la versión 2.1.	Скачайте 3 копии версии 2.1.
+L03	dev	technical	禁止重复发送	Do not send the message again.	请勿再次发送消息。	請勿再次傳送訊息。	Ne renvoyez pas le message.	Senden Sie die Nachricht nicht erneut.	No vuelvas a enviar el mensaje.	Не отправляйте сообщение повторно.
+L04	dev	chat	疑问语气和指代	Have you seen this picture?	你见过这张图片吗？	你見過這張圖片嗎？	Avez-vous vu cette image ?	Haben Sie dieses Bild gesehen?	¿Has visto esta imagen?	Вы видели это изображение?
+L05	test	web	连接失败为重试前提	Retry only if the connection fails.	仅在连接失败时重试。	僅在連線失敗時重試。	Réessayez uniquement si la connexion échoue.	Versuchen Sie es nur erneut, wenn die Verbindung fehlschlägt.	Vuelve a intentarlo solo si falla la conexión.	Повторите попытку, только если не удалось подключиться.

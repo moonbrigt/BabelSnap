@@ -1,7 +1,7 @@
-import { ActionButton, ChoiceButton, Palette, Metrics } from "../theme.slint";
-import { LineEdit, ComboBox, ScrollView } from "std-widgets.slint";
+import { ActionButton, ChoiceButton, I18n, SettingInput, SettingPicker, Palette, Metrics } from "../theme.slint";
+import { ScrollView } from "std-widgets.slint";
 export component CaptureOverlay inherits Window {
-    title: root.pinned ? "编辑钉图 · BabelSnap" : "截图 · BabelSnap";
+    title: (root.pinned ? I18n.t("编辑钉图", "Edit pinned image") : I18n.t("截图", "Capture")) + " · BabelSnap";
     background: Palette.canvas;
     preferred-width: 900px; preferred-height: 620px;
     in property <image> desktop;
@@ -18,61 +18,123 @@ export component CaptureOverlay inherits Window {
     in-out property <int> stroke-index;
     in-out property <string> content;
     in-out property <string> emoji;
+    private property <int> emoji-index;
+    private property <bool> has-selection: root.sw > 0 && root.sh > 0;
     in property <bool> can-undo;
     in property <string> error;
     callback pointer(int,float,float);
     callback undo();
     callback finish(int);
-    VerticalLayout {
-        stage := Rectangle {
-            background: Palette.shell; vertical-stretch: 1;
-            surface := Rectangle {
-                width: min(parent.width, parent.height * root.aspect);
-                height: self.width / root.aspect;
-                x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
-                clip:true;
-                Image { width: parent.width; height: parent.height; source: root.desktop; image-fit: fill; }
-                if root.sw > 0 && root.sh > 0: Rectangle {
-                    x: root.sx * surface.width; y: root.sy * surface.height;
-                    width: root.sw * surface.width; height: root.sh * surface.height;
-                    clip: true;
-                    Image { width: parent.width; height: parent.height; source: root.marked; image-fit: fill; }
-                    Rectangle { border-width: 2px; border-color: Palette.accent; }
-                }
-                TouchArea {
-                    mouse-cursor: crosshair;
-                    pointer-event(e) => {
-                        if e.button == PointerEventButton.left && e.kind == PointerEventKind.down { root.pointer(0,self.mouse-x/self.width,self.mouse-y/self.height); }
-                        if e.button == PointerEventButton.left && e.kind == PointerEventKind.up { root.pointer(2,self.mouse-x/self.width,self.mouse-y/self.height); }
-                        if root.one-step && e.button == PointerEventButton.right && e.kind == PointerEventKind.down { root.finish(-1); }
+    forward-focus: shortcuts;
+    shortcuts := FocusScope {
+        focus-on-tab-navigation: false;
+        key-pressed(e) => {
+            if e.repeat { return reject; }
+            if e.text == Key.Escape { root.finish(-1); return accept; }
+            if root.one-step || !e.modifiers.control { return reject; }
+            if root.can-undo && e.text.to-lowercase() == "z" { root.undo(); return accept; }
+            if root.pinned || !root.has-selection { return reject; }
+            if e.text.to-lowercase() == "s" { root.finish(1); return accept; }
+            if e.text.to-lowercase() == "t" { root.finish(2); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            stage := Rectangle {
+                background: Palette.shell; vertical-stretch: 1;
+                surface := Rectangle {
+                    width: min(parent.width, parent.height * root.aspect);
+                    height: self.width / root.aspect;
+                    x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                    clip:true;
+                    Image { width: parent.width; height: parent.height; source: root.desktop; image-fit: fill; }
+                    if root.sw > 0 && root.sh > 0: Rectangle {
+                        x: root.sx * surface.width; y: root.sy * surface.height;
+                        width: root.sw * surface.width; height: root.sh * surface.height;
+                        clip: true;
+                        Image { width: parent.width; height: parent.height; source: root.marked; image-fit: fill; }
+                        Rectangle { border-width: 2px; border-color: Palette.accent; }
                     }
-                    moved => { if self.pressed { root.pointer(1,self.mouse-x/self.width,self.mouse-y/self.height); } }
+                    TouchArea {
+                        mouse-cursor: crosshair;
+                        pointer-event(e) => {
+                            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down { root.pointer(0,self.mouse-x/self.width,self.mouse-y/self.height); }
+                            if e.button == PointerEventButton.left && e.kind == PointerEventKind.up { root.pointer(2,self.mouse-x/self.width,self.mouse-y/self.height); }
+                            if root.one-step && e.button == PointerEventButton.right && e.kind == PointerEventKind.down { root.finish(-1); }
+                        }
+                        moved => { if self.pressed { root.pointer(1,self.mouse-x/self.width,self.mouse-y/self.height); } }
+                    }
                 }
             }
-        }
-        if !root.one-step: ScrollView {
-            height: 90px; vertical-stretch: 0;
-            VerticalLayout { padding: Metrics.r-sm; spacing: 4px;
-                HorizontalLayout { spacing: 3px; alignment: start;
-                    if !root.pinned: ChoiceButton { label: "选区"; selected: root.tool < 0; activated => { root.tool = -1; } }
-                    for label[i] in root.tools: ChoiceButton { label: label; selected: root.tool == i; enabled: root.sw > 0; activated => { root.tool = i; } }
-                    ActionButton { label: "撤销"; enabled: root.can-undo; activated => { root.undo(); } }
-                }
-                HorizontalLayout { spacing: 4px; alignment: start;
-                    if root.tool >= 0 && root.tool != 6: ComboBox { model: ["红色","绿色","蓝色","白色","黑色"]; current-index <=> root.color-index; accessible-label: "标注颜色"; }
-                    if root.tool >= 0 && root.tool < 5: ComboBox { model: ["2 px","4 px","8 px"]; current-index <=> root.stroke-index; accessible-label: "线宽"; }
-                    if root.tool == 5: LineEdit { width: 140px; text <=> root.content; placeholder-text: "标注文字"; }
-                    if root.tool == 6: ComboBox { model: root.glyphs; current-value <=> root.emoji; }
-                    if !root.pinned: HorizontalLayout { spacing: 4px;
-                        for label[i] in ["复制","保存 PNG","钉图","OCR","原位翻译"]: ActionButton {
-                            label: label; primary: i == 0; enabled: root.sw > 0 && root.sh > 0; activated => { root.finish(i); }
+            if !root.one-step: ScrollView {
+                height: 98px; vertical-stretch: 0;
+                VerticalLayout {
+                    padding: Metrics.r-sm; spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 3px; alignment: start;
+                        if !root.pinned: ChoiceButton {
+                            label: I18n.t("选区", "Select");
+                            selected: root.tool < 0;
+                            accessible-checkable: true; accessible-checked: self.selected;
+                            activated => { root.tool = -1; }
+                        }
+                        for item[i] in root.tools: ChoiceButton {
+                            label: item; selected: root.tool == i; enabled: root.has-selection;
+                            accessible-checkable: true; accessible-checked: self.selected;
+                            activated => { root.tool = i; }
+                        }
+                        ActionButton {
+                            label: I18n.t("撤销", "Undo"); enabled: root.can-undo;
+                            accessible-description: "Ctrl+Z";
+                            Tooltip { text: @markdown("Ctrl+Z"); }
+                            activated => { root.undo(); }
                         }
                     }
-                    if root.pinned: ActionButton { label: "应用"; primary: true; activated => { root.finish(0); } }
-                    ActionButton { label: "取消"; activated => { root.finish(-1); } }
+                    HorizontalLayout {
+                        spacing: 4px; alignment: start;
+                        if root.tool >= 0 && root.tool != 6: SettingPicker {
+                            width: 104px; field-label: I18n.t("标注颜色", "Annotation color");
+                            model: [I18n.t("红色","Red"), I18n.t("绿色","Green"),
+                                I18n.t("蓝色","Blue"), I18n.t("白色","White"), I18n.t("黑色","Black")];
+                            current-index <=> root.color-index;
+                        }
+                        if root.tool >= 0 && root.tool < 5: SettingPicker {
+                            width: 86px; field-label: I18n.t("线宽", "Stroke width");
+                            model: ["2 px","4 px","8 px"]; current-index <=> root.stroke-index;
+                        }
+                        if root.tool == 5: SettingInput {
+                            width: 140px; text <=> root.content;
+                            placeholder-text: I18n.t("标注文字", "Annotation text");
+                            field-label: self.placeholder-text;
+                        }
+                        if root.tool == 6: SettingPicker {
+                            width: 84px; field-label: I18n.t("表情", "Emoji");
+                            model: root.glyphs; current-index <=> root.emoji-index;
+                            selected => { root.emoji = self.current-value; }
+                        }
+                        if !root.pinned: HorizontalLayout {
+                            spacing: 4px;
+                            for item[i] in [I18n.t("复制","Copy"), I18n.t("保存 PNG","Save PNG"),
+                                I18n.t("钉图","Pin"), I18n.t("提取文字","Extract text"),
+                                I18n.t("翻译图片","Translate image")]: ActionButton {
+                                label: item; primary: i == 0; enabled: root.has-selection;
+                                accessible-description: i == 1 ? "Ctrl+S" : i == 2 ? "Ctrl+T" : "";
+                                if i == 1 || i == 2: Tooltip { text: @markdown("\{parent.accessible-description}"); }
+                                activated => { root.finish(i); }
+                            }
+                        }
+                        if root.pinned: ActionButton {
+                            label: I18n.t("应用", "Apply"); primary: true;
+                            activated => { root.finish(0); }
+                        }
+                        ActionButton {
+                            label: I18n.t("取消","Cancel"); accessible-description: "Esc";
+                            Tooltip { text: @markdown("Esc"); }
+                            activated => { root.finish(-1); }
+                        }
+                    }
                 }
             }
+            if root.error != "": Text { text: root.error; color: Palette.danger; wrap: word-wrap; }
         }
-        if root.error != "": Text { text: root.error; color: Palette.ink; }
     }
 }

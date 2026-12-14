@@ -28,6 +28,20 @@ fn hover_mouseactivate_delivers_the_click_without_activation() {
     };
     assert!(!hwnd.is_null());
     let configured = configure_noactivate_hwnd(hwnd);
+    let click = |message| unsafe {
+        SendMessageW(
+            hwnd,
+            WM_MOUSEACTIVATE,
+            0,
+            ((message as isize) << 16) | HTCLIENT as isize,
+        )
+    };
+    assert_eq!(click(WM_LBUTTONDOWN), MA_NOACTIVATE as isize);
+    assert!(set_click_activation(hwnd, true));
+    assert_eq!(click(WM_LBUTTONDOWN), MA_ACTIVATE as isize);
+    assert_eq!(click(WM_MOUSEMOVE), MA_NOACTIVATE as isize);
+    assert!(set_click_activation(hwnd, false));
+    assert_eq!(click(WM_LBUTTONDOWN), MA_NOACTIVATE as isize);
     let (style, result) = unsafe {
         SetWindowLongW(hwnd, GWL_EXSTYLE, WS_EX_APPWINDOW as i32);
         (
@@ -95,7 +109,10 @@ fn native_popup_dismisses_without_a_drag_listener_and_unhooks_when_pinned_or_hid
                     .as_ref()
                     .and_then(|w| noactivate_hwnd(w.component.window()))
                     == hover_hwnd;
-            windows.display(&ui, Display::Busy(2, anchor, "fixture".into(), "en".into()));
+            windows.display(
+                &ui,
+                Display::Busy(2, anchor, "fixture".into(), "en".into(), Default::default()),
+            );
             Timer::single_shot(Duration::from_millis(150), move || {
                 let popup = windows.popup.as_ref().unwrap().component.clone_strong();
                 let popup_hwnd = noactivate_hwnd(popup.window());
@@ -139,7 +156,13 @@ fn native_popup_dismisses_without_a_drag_listener_and_unhooks_when_pinned_or_hid
                             windows.display(&ui, Display::Close);
                             windows.display(
                                 &ui,
-                                Display::Busy(4, anchor, "another fixture".into(), "en".into()),
+                                Display::Busy(
+                                    4,
+                                    anchor,
+                                    "another fixture".into(),
+                                    "en".into(),
+                                    Default::default(),
+                                ),
                             );
                             let popup_reused = noactivate_hwnd(popup.window()) == popup_hwnd
                                 && popup.window().is_visible()
@@ -155,7 +178,13 @@ fn native_popup_dismisses_without_a_drag_listener_and_unhooks_when_pinned_or_hid
                                     );
                                 windows.display(
                                     &ui,
-                                    Display::Busy(5, anchor, "last fixture".into(), "en".into()),
+                                    Display::Busy(
+                                        5,
+                                        anchor,
+                                        "last fixture".into(),
+                                        "en".into(),
+                                        Default::default(),
+                                    ),
                                 );
                                 let armed = test_events::active();
                                 // The selection Labs switch uses this same close event.

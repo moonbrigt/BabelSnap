@@ -2,9 +2,13 @@ import { ActionButton, I18n, Palette, Metrics } from "../theme.slint";
 
 export component HotkeyRecorder inherits HorizontalLayout {
     in property <string> shortcut;
+    in property <bool> enabled: true;
     in property <bool> active-dot;
     private property <bool> show-dot: active-dot || recording;
     in property <bool> can-clear: false;
+    in property <string> action-name;
+    callback recording-changed(bool);
+    changed recording => { root.recording-changed(root.recording); }
     in-out property <bool> recording;
     private property <bool> keyboard-focus;
     callback recorded(string);
@@ -20,11 +24,17 @@ export component HotkeyRecorder inherits HorizontalLayout {
         background: root.recording ? Palette.tint : touch.has-hover ? Palette.hover : Palette.canvas;
         border-color: root.recording || root.keyboard-focus ? Palette.accent : Palette.line-strong;
         border-width: root.recording || root.keyboard-focus ? 2px : 1px;
-        border-radius: Metrics.h-md / 2;
-        animate background, border-color { duration: 110ms; easing: ease-out; }
+        border-radius: Metrics.r-sm;
+        accessible-enabled: root.enabled;
         accessible-role: button;
-        accessible-label: root.shortcut == "" ? I18n.t("快捷键录制", "Record shortcut") : root.shortcut;
+        accessible-label: root.action-name + " " + (root.shortcut == "" ? I18n.t("快捷键录制", "Record shortcut") : root.shortcut);
+        accessible-description: state;
+        private property <string> state: root.recording ? I18n.t("按 Esc 取消录制", "Press Esc to cancel")
+            : root.shortcut == "" ? I18n.t("未设置", "Not set")
+            : root.action-name != "" ? I18n.t("仅在截图中生效", "Only during capture")
+            : root.active-dot ? I18n.t("已注册", "Registered") : I18n.t("未注册", "Not registered");
         accessible-action-default => { root.start-recording(); }
+        Tooltip { text: @markdown("\{parent.state}"); }
 
         if root.show-dot: Rectangle {
             width: 6px; height: 6px; border-radius: 3px;
@@ -32,52 +42,57 @@ export component HotkeyRecorder inherits HorizontalLayout {
             background: root.recording ? Palette.accent : #449260;
         }
         keys := FocusScope {
-        focus-on-click: false;
-        focus-gained(reason) => { root.keyboard-focus = reason == FocusReason.tab-navigation; }
-        focus-lost(_) => {
-            root.keyboard-focus = false;
-            root.recording = false;
-        }
-        key-pressed(e) => {
-            if !root.recording {
-                if e.text == Key.Return || e.text == " " { root.recording = true; return accept; }
-                return reject;
+            enabled: root.enabled;
+            focus-on-click: false;
+            focus-gained(reason) => { root.keyboard-focus = reason == FocusReason.tab-navigation; }
+            focus-lost(_) => {
+                root.keyboard-focus = false;
+                root.recording = false;
             }
-            if e.text == Key.Escape { root.recording = false; return accept; }
-            if (e.text == Key.Backspace || e.text == Key.Delete)
-                && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift && !e.modifiers.meta {
-                if root.can-clear { root.recorded(""); root.recording = false; }
+            key-pressed(e) => {
+                if !root.recording {
+                    if e.text == Key.Return || e.text == " " { if !e.repeat { root.recording = true; } return accept; }
+                    return reject;
+                }
+                if e.repeat { return accept; }
+                if e.text == Key.Escape { root.recording = false; return accept; }
+                if (e.text == Key.Backspace || e.text == Key.Delete)
+                    && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift && !e.modifiers.meta {
+                    if root.can-clear { root.recorded(""); root.recording = false; }
+                    return accept;
+                }
+                if e.text == Key.Control || e.text == Key.ControlR || e.text == Key.Shift || e.text == Key.ShiftR || e.text == Key.Alt || e.text == Key.AltGr || e.text == Key.Meta || e.text == Key.MetaR { return accept; }
+                root.recorded((e.modifiers.control ? "Ctrl+" : "") + (e.modifiers.alt ? "Alt+" : "") + (e.modifiers.shift ? "Shift+" : "") + (e.modifiers.meta ? "Win+" : "") + e.text);
+                root.recording = false;
                 return accept;
             }
-            if e.text == Key.Control || e.text == Key.ControlR || e.text == Key.Shift || e.text == Key.ShiftR || e.text == Key.Alt || e.text == Key.AltGr || e.text == Key.Meta || e.text == Key.MetaR { return accept; }
-            root.recorded((e.modifiers.control ? "Ctrl+" : "") + (e.modifiers.alt ? "Alt+" : "") + (e.modifiers.shift ? "Shift+" : "") + (e.modifiers.meta ? "Win+" : "") + e.text);
-            root.recording = false;
-            return accept;
         }
-    }
         key-label := Text {
-        x: root.show-dot ? 14px : 0px; width: parent.width - self.x;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        font-size: Metrics.body-type;
-        font-weight: root.recording ? 600 : 500;
-        color: root.recording ? Palette.accent : root.shortcut == "" ? Palette.muted : Palette.ink;
-        text: root.recording ? I18n.t("请按下快捷键…", "Press shortcut…")
-            : root.shortcut == "" ? I18n.t("未设置", "Not set") : root.shortcut;
-    }
+            x: root.show-dot ? 14px : 0px; width: parent.width - self.x;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: Metrics.body-type;
+            font-weight: root.recording ? 600 : 500;
+            color: root.recording ? Palette.accent : root.shortcut == "" ? Palette.muted : Palette.ink;
+            text: root.recording ? I18n.t("请按下快捷键…", "Press shortcut…")
+                : root.shortcut == "" ? I18n.t("未设置", "Not set") : root.shortcut;
+        }
         touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            root.keyboard-focus = false;
-            root.start-recording();
+            enabled: root.enabled;
+            mouse-cursor: pointer;
+            clicked => {
+                root.keyboard-focus = false;
+                root.start-recording();
+            }
         }
     }
-    }
-    if root.can-clear && root.shortcut != "" && !root.recording: ActionButton {
+    if root.enabled && root.can-clear: ActionButton {
+        enabled: root.shortcut != "" && !root.recording;
         label: I18n.t("清除", "Clear");
         activated => { root.recorded(""); }
     }
     function start-recording() {
+        if !root.enabled { return; }
         keys.focus();
         root.recording = true;
     }

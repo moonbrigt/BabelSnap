@@ -16,6 +16,14 @@ const HISTORY_PAGE: usize = 50;
 
 impl Bridge {
     pub(crate) fn bind_translation_history(self: &Rc<Self>, ui: &MainWindow) {
+        self.bind_translation_with_copy(ui, Self::copy_text);
+    }
+
+    pub(crate) fn bind_translation_with_copy(
+        self: &Rc<Self>,
+        ui: &MainWindow,
+        copy: impl Fn(&Self, &MainWindow, &str) -> bool + 'static,
+    ) {
         ui.on_source_edited(self.listen(|b, ui, text: SharedString| {
             b.invalidate_translation(ui);
             set_count(ui, &text);
@@ -33,13 +41,16 @@ impl Bridge {
             set_count(ui, "");
         }));
         ui.on_io_translate(self.listen0(Self::translate));
-        ui.on_io_copy(self.listen0(|b, ui| b.copy_text(ui, &ui.get_translated_text())));
+        ui.on_io_copy(self.listen0(move |b, ui| copy(b, ui, &ui.get_translated_text())));
         ui.on_io_save(self.listen0(|b, ui| {
             if let Some(result) = b.state.lock().expect("UI state poisoned").result.clone() {
                 b.send(ui, Command::SaveText(result));
             }
         }));
         ui.on_module_target(self.listen(|b, ui, index: i32| {
+            if ui.get_inspecting_disabled() || !vm::valid_languages(0, index) {
+                return;
+            }
             let Some(module) = vm::module(ui.get_active_page()) else {
                 return;
             };
@@ -113,8 +124,27 @@ impl Bridge {
 
     fn translate(&self, ui: &MainWindow) {
         let busy = ui.get_translation_busy();
+        if !busy
+            && (ui.get_pool_saving()
+                || self
+                    .state
+                    .lock()
+                    .expect("UI state poisoned")
+                    .pending_languages
+                    .is_some())
+        {
+            show_pending(ui);
+            return;
+        }
         self.invalidate_translation(ui);
-        if busy || ui.get_binding().unconfirmed || !ui.get_ready() {
+        if busy {
+            toast(ui, tr(english(ui), "已取消", "Cancelled").into(), false);
+            return;
+        }
+        if ui.get_binding().unconfirmed
+            || !ui.get_ready()
+            || !vm::valid_languages(ui.get_source_index(), ui.get_target_index())
+        {
             return;
         }
         let text = ui.get_source_text().to_string();
@@ -148,7 +178,23 @@ impl Bridge {
     }
 
     fn set_languages(&self, ui: &MainWindow, source: i32, target: i32) {
-        self.invalidate_translation(ui);
+        if !vm::valid_languages(source, target) {
+            return;
+        }
+        let mut state = self.state.lock().expect("UI state poisoned");
+        let previous = state.pending_languages.or_else(|| {
+            let binding = vm::binding(
+                state.snapshot.as_deref()?,
+                Some(ModuleId::IoTranslate),
+                english(ui),
+            );
+            Some((binding.source_index, binding.target_index))
+        });
+        if previous == Some((source, target)) {
+            return;
+        }
+        state.pending_languages = Some((source, target));
+        drop(state);
         ui.set_source_index(source);
         ui.set_target_index(target);
         self.send(
@@ -180,6 +226,7 @@ impl Bridge {
         };
         let translated = ui.get_translated_text();
         if ui.get_io_tab() == 0 && !translated.is_empty() {
+            self.invalidate_translation(ui);
             ui.set_source_text(translated.clone());
             set_count(ui, &translated);
         }
@@ -212,6 +259,19 @@ impl Bridge {
             ),
         );
     }
+}
+
+pub(crate) fn show_pending(ui: &MainWindow) {
+    toast(
+        ui,
+        tr(
+            english(ui),
+            "正在保存语言设置，请稍后重试",
+            "Saving languages. Try again shortly.",
+        )
+        .into(),
+        false,
+    );
 }
 
 fn set_count(ui: &MainWindow, text: &str) {

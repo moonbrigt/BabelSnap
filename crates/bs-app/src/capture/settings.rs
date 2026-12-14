@@ -33,14 +33,7 @@ impl AppService {
 
 pub(crate) fn paint_settings(ui: &MainWindow, snapshot: &AppSnapshot) {
     ui.set_capture_hotkey(snapshot.capture.hotkey.as_str().into());
-    ui.set_quick_pin_hotkey(
-        snapshot
-            .capture
-            .quick_pin_hotkey
-            .as_deref()
-            .unwrap_or_default()
-            .into(),
-    );
+    ui.set_overlay_shortcuts(crate::shortcuts::Bindings::for_snapshot(snapshot).rows(english(ui)));
     ui.set_silent_ocr_hotkey(
         snapshot
             .general
@@ -67,9 +60,13 @@ impl Bridge {
         ui.on_record_capture_key(self.listen(|b, ui, key: SharedString| {
             Shortcut::Capture.record(b, ui, key.as_str());
         }));
-        ui.on_record_quick_pin(self.listen(|b, ui, key: SharedString| {
-            Shortcut::QuickPin.record(b, ui, key.as_str());
-        }));
+        let record = self.listen(|b, ui, (i, key): (i32, SharedString)| {
+            if (i as usize) < bs_capture::overlay_ui::COMMANDS.len() {
+                Shortcut::Overlay(i as usize).record(b, ui, key.as_str());
+            }
+        });
+        ui.on_record_overlay(move |i, key| record((i, key)));
+        ui.on_reset_overlay(self.listen0(|b, ui| b.send(ui, Command::ResetOverlayShortcuts)));
         ui.on_record_silent_ocr(self.listen(|b, ui, key: SharedString| {
             Shortcut::SilentOcr.record(b, ui, key.as_str());
         }));

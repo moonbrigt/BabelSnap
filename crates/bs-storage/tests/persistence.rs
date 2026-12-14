@@ -127,11 +127,43 @@ fn screenshot_shortcuts_migrate_legacy_settings_and_keep_explicitly_cleared_valu
 }
 
 #[test]
+fn overlay_binding_changes_preserve_the_legacy_value_and_a_cleared_global() {
+    for legacy in ["Ctrl+Alt+P", "", "  "] {
+        let (_dir, paths) = sandbox();
+        fs::create_dir_all(&paths.settings_dir).unwrap();
+        let path = paths.settings_dir.join("capture.json");
+        let json = serde_json::json!({
+            "hotkey": "",
+            "quick_pin_hotkey": legacy,
+            "hide_main_window_on_capture": false,
+            "overlay_shortcuts": { "future-tool": "F10" }
+        });
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let store = JsonSettingsStore::open(&paths).unwrap();
+        let mut settings = store.capture().unwrap();
+        settings
+            .overlay_shortcuts
+            .insert("pin".into(), String::new());
+        store.save_capture(&settings).unwrap();
+        let restored = JsonSettingsStore::open(&paths).unwrap().capture().unwrap();
+        assert_eq!(restored.hotkey, "");
+        assert_eq!(
+            restored.quick_pin_hotkey.as_deref(),
+            (!legacy.trim().is_empty()).then_some(legacy)
+        );
+        assert_eq!(restored.overlay_shortcuts["future-tool"], "F10");
+        assert_eq!(restored.overlay_shortcuts["pin"], "");
+        assert!(!restored.hide_main_window_on_capture);
+    }
+}
+
+#[test]
 fn capture_and_selection_validate_roundtrip_and_archive_corrupt_files() {
     let (_dir, paths) = sandbox();
     let store = JsonSettingsStore::open(&paths).unwrap();
     let capture = CaptureSettings {
         quick_pin_hotkey: None,
+        overlay_shortcuts: Default::default(),
         hotkey: "  Shift+F1 ".into(),
         hide_main_window_on_capture: false,
     };
@@ -342,10 +374,20 @@ fn legacy_pool_bindings_remain_explicit_and_silent_ocr_migrates_once() {
             ModelDefaults::default().binding(ModelKind::Ocr)
         );
         assert!(pool.unconfirmed_translation_modules().is_empty());
-        assert_eq!(
-            pool.resolve_module_ocr(ModuleId::SilentOcr)
+        let silent_id = pool
+            .resolve_module_ocr(ModuleId::SilentOcr)
+            .unwrap()
+            .asset
+            .id
+            .clone();
+        assert!(
+            !pool
+                .resolve_module_ocr(ModuleId::SilentOcr)
                 .unwrap()
-                .follows_default,
+                .follows_default
+        );
+        assert_eq!(
+            pool.bindings()[&ModuleId::SilentOcr].allow_native_fallback,
             version != "0.1.2"
         );
         if version == "0.1.2" {
@@ -391,8 +433,48 @@ fn legacy_pool_bindings_remain_explicit_and_silent_ocr_migrates_once() {
                 .follows_default
         );
         let silent = pool.resolve_module_ocr(ModuleId::SilentOcr).unwrap();
-        assert!(silent.follows_default);
-        assert_eq!(silent.asset.id, "baidu-ocr");
+        assert!(!silent.follows_default);
+        assert_eq!(silent.asset.id, silent_id);
+    }
+}
+
+#[test]
+fn a_lost_legacy_default_is_not_an_instruction_to_use_the_factory_service() {
+    for (field, id, kind) in [
+        (
+            "default_translation_binding",
+            "translation_model_id",
+            ModelKind::Translation,
+        ),
+        ("default_ocr_binding", "ocr_model_id", ModelKind::Ocr),
+    ] {
+        let (_dir, paths) = sandbox();
+        let path = paths.settings_dir.join("model-pool.json");
+        let store = JsonSettingsStore::open(&paths).unwrap();
+        store.update_pool(|p| Ok(p.clone())).unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        obj.remove("independent_bindings");
+        obj.remove(field).unwrap();
+        json["bindings"]["capture"][id] = serde_json::Value::Null;
+        atomic_write(&path, &serde_json::to_vec(&json).unwrap()).unwrap();
+        for _ in 0..2 {
+            let pool = JsonSettingsStore::open(&paths).unwrap().pool().unwrap();
+            assert_eq!(
+                pool.resolve_module_translation(ModuleId::Capture).is_none(),
+                kind == ModelKind::Translation
+            );
+            assert_eq!(
+                pool.resolve_module_ocr(ModuleId::Capture).is_none(),
+                kind == ModelKind::Ocr
+            );
+            assert!(
+                pool.resolve_module_translation(ModuleId::IoTranslate)
+                    .is_some()
+            );
+            assert!(pool.resolve_module_ocr(ModuleId::IoTranslate).is_some());
+        }
     }
 }
 
@@ -416,7 +498,13 @@ fn missing_model_binding_fields_lock_only_the_affected_routes() {
             ModelKind::Translation => "translation_model_id",
             ModelKind::Ocr => "ocr_model_id",
         };
-        assert_eq!(saved["bindings"][key].get(field), Some(&Value::Null));
+        assert!(saved["bindings"][key][field].is_string());
+        saved
+            .as_object_mut()
+            .unwrap()
+            .remove("independent_bindings");
+        saved["bindings"][key][field] = Value::Null;
+        atomic_write(&path, &serde_json::to_vec(&saved).unwrap()).unwrap();
 
         let resolve = |pool: &ModelPoolState| {
             let result = match kind {
@@ -432,7 +520,7 @@ fn missing_model_binding_fields_lock_only_the_affected_routes() {
         };
         assert_eq!(
             resolve(&JsonSettingsStore::open(&paths).unwrap().pool().unwrap()),
-            Some((default.into(), true))
+            Some((default.into(), false))
         );
 
         let explicit = if kind == ModelKind::Translation {
@@ -525,12 +613,21 @@ fn corrupt_pool_recovery_requires_module_confirmation_across_restart() {
             Err(StorageError::TranslationModelUnconfirmed(actual)) if actual == module));
         let pool = settings.pool().unwrap();
         assert!(pool.resolve_module_translation(module).is_none());
-        assert!(pool.resolve_module_ocr(module).is_none());
+        if let Some(ocr) = pool.resolve_module_ocr(module) {
+            assert_eq!(
+                ocr.asset.id,
+                ModelDefaults::default().binding(ModelKind::Ocr)
+            );
+            assert!(ocr.asset.endpoint.is_none());
+        }
     }
     let module = ModuleId::Capture;
-    let binding = ModuleBinding::default_for(module).unwrap();
+    let mut binding = ModuleBinding::default_for(module).unwrap();
     settings.bind_module(binding.clone(), false).unwrap();
     assert!(settings.pool_for_translation(module).is_err());
+    assert!(settings.bind_module(binding.clone(), true).is_err());
+    assert!(settings.pool_for_translation(module).is_err());
+    binding.translation_model_id = Some("bing-free".into());
     settings.bind_module(binding, true).unwrap();
     let settings = JsonSettingsStore::open(&paths).unwrap();
     assert!(settings.pool_for_translation(module).is_ok());
@@ -545,7 +642,7 @@ fn corrupt_pool_recovery_requires_module_confirmation_across_restart() {
     );
     assert_eq!(
         resolved.resolve_module_ocr(module).unwrap().asset.id,
-        "baidu-ocr"
+        ModelDefaults::default().binding(ModelKind::Ocr)
     );
     assert!(
         settings
@@ -614,12 +711,14 @@ fn pool_mutation_keeps_a_recovery_guard_written_by_another_instance() {
     assert!(backup_corrupt_file(&pool_file).unwrap().is_some());
     let reopened = JsonSettingsStore::open(&paths).unwrap();
     assert!(reopened.pool_for_translation(ModuleId::Capture).is_err());
-    earlier
-        .bind_module(
-            ModuleBinding::default_for(ModuleId::Capture).unwrap(),
-            false,
-        )
-        .unwrap();
+    assert!(
+        earlier
+            .bind_module(
+                ModuleBinding::default_for(ModuleId::Capture).unwrap(),
+                false,
+            )
+            .is_err()
+    );
     assert!(earlier.pool_for_translation(ModuleId::Capture).is_err());
     assert_eq!(
         JsonSettingsStore::open(&paths)
@@ -828,6 +927,34 @@ fn history_entry(source_kind: HistorySourceKind, text: &str) -> NewHistoryEntry 
 }
 
 #[test]
+fn consecutive_history_writes_commit_together_and_preserve_reserved_ids() {
+    let (_dir, paths) = sandbox();
+    let history = SqliteHistoryStore::new(&paths);
+    let first = history_entry(HistorySourceKind::IoText, "first");
+    let second = history_entry(HistorySourceKind::Selection, "second");
+    let a = uuid::Uuid::new_v4();
+    let b = uuid::Uuid::new_v4();
+    history
+        .record_batch([(a, &first, 1)], HistoryRetention::Off)
+        .unwrap();
+    assert!(!paths.history_db.exists());
+    history.initialize().unwrap();
+    assert!(
+        history
+            .record_batch([(a, &first, 1), (a, &second, 2)], HistoryRetention::Forever)
+            .is_err()
+    );
+    assert!(history.search(&HistoryQuery::default()).unwrap().is_empty());
+    history
+        .record_batch([(a, &first, 1), (b, &second, 2)], HistoryRetention::Forever)
+        .unwrap();
+    let rows = history.search(&HistoryQuery::default()).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, b.to_string());
+    assert_eq!(rows[1].id, a.to_string());
+}
+
+#[test]
 fn sqlite_history_uses_wal_search_filters_and_retention() {
     let (_dir, paths) = sandbox();
     let history = SqliteHistoryStore::new(&paths);
@@ -992,5 +1119,71 @@ fn export_writes_utf8_and_never_overwrites_colliding_results() {
             ResultExportService::save_binary(&paths.results_dir, stem, extension, b"invalid"),
             Err(StorageError::InvalidExportPath)
         ));
+    }
+}
+
+#[test]
+fn missing_pool_after_local_selection_never_reactivates_a_stale_online_archive() {
+    let (_dir, paths) = sandbox();
+    let path = paths.settings_dir.join("model-pool.json");
+    let settings = JsonSettingsStore::open(&paths).unwrap();
+    settings.update_pool(|p| Ok(p.clone())).unwrap();
+    let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    data["bindings"]["selection-translate"]
+        .as_object_mut()
+        .unwrap()
+        .remove("translation_model_id");
+    atomic_write(&path, &serde_json::to_vec(&data).unwrap()).unwrap();
+    let repaired = JsonSettingsStore::open(&paths).unwrap();
+    let mut binding = repaired.pool().unwrap().bindings()[&ModuleId::IoTranslate].clone();
+    binding.translation_model_id = Some(bs_core::catalog::HY_MT.into());
+    repaired.bind_module(binding, true).unwrap();
+    fs::remove_file(&path).unwrap();
+    for _ in 0..2 {
+        let store = JsonSettingsStore::open(&paths).unwrap();
+        for id in ModuleBinding::MODULES {
+            assert!(store.pool_for_translation(id).is_err());
+        }
+    }
+    fs::remove_file(&path).unwrap();
+    repaired.update_pool(|p| Ok(p.clone())).unwrap();
+    assert!(
+        repaired
+            .pool_for_translation(ModuleId::IoTranslate)
+            .is_err()
+    );
+}
+
+#[test]
+fn invalid_legacy_silent_ocr_id_does_not_inherit_a_cloud_endpoint() {
+    for invalid in ["missing-ocr", "bing-free"] {
+        let (_dir, paths) = sandbox();
+        let store = JsonSettingsStore::open(&paths).unwrap();
+        let mut general = store.general().unwrap();
+        general.silent_ocr_engine_id = Some(invalid.into());
+        store.save_general(&general).unwrap();
+        store
+            .update_pool(|p| p.with_default(ModelKind::Ocr, "baidu-ocr"))
+            .unwrap();
+        let path = paths.settings_dir.join("model-pool.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        data.as_object_mut().unwrap().remove("independent_bindings");
+        data["bindings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("silent-ocr");
+        atomic_write(&path, &serde_json::to_vec(&data).unwrap()).unwrap();
+        for _ in 0..2 {
+            let store = JsonSettingsStore::open(&paths).unwrap();
+            assert!(
+                store
+                    .pool()
+                    .unwrap()
+                    .resolve_module_ocr(ModuleId::SilentOcr)
+                    .is_none()
+            );
+            store.update_pool(|p| Ok(p.clone())).unwrap();
+        }
     }
 }

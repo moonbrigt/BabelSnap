@@ -1,10 +1,58 @@
 use super::{CaptureWork, Result, image, work::RecognizedText};
-use crate::{OcrResultWindow, commands::Command};
+use crate::{I18n, OcrResultWindow, commands::Command, view_model::tr};
 #[cfg(not(windows))]
 use bs_docs::ImageTranslationResult;
 use bs_platform::CapturedFrame;
 use slint::{ComponentHandle, Model};
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
+
+#[cfg(windows)]
+pub(super) fn open_with_pin(
+    frame: CapturedFrame,
+    mut text: RecognizedText,
+    origin: bs_core::IntPoint,
+    directory: std::path::PathBuf,
+    sender: UnboundedSender<Command>,
+) -> Result<OcrResultWindow> {
+    let Some(partial) = text.partial.take() else {
+        return open(frame, text, sender);
+    };
+    let original = std::sync::Arc::new(frame);
+    let ui = open_shared(
+        original.clone(),
+        text,
+        bs_core::ModuleId::Capture,
+        sender.clone(),
+    )?;
+    let weak = ui.as_weak();
+    ui.set_can_pin_partial(true);
+    let owner = ui.as_weak();
+    ui.on_discard_partial(move || {
+        if let Some(ui) = owner.upgrade() {
+            // Free the old full-resolution buffer as soon as the text changes.
+            ui.on_pin_partial(|| {});
+        }
+    });
+    ui.on_pin_partial(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        if !ui.get_can_pin_partial() || ui.get_busy() {
+            return;
+        }
+        let english = ui.global::<I18n>().get_english();
+        match super::pin_window::open_for(
+            bs_core::ModuleId::Capture,
+            (*original).clone(),
+            Some(((*partial).clone(), true)),
+            origin,
+            directory.clone(),
+            sender.clone(),
+        ) {
+            Ok(pin) => pin.global::<I18n>().set_english(english),
+            Err(error) => ui.set_status(error.into()),
+        }
+    });
+    Ok(ui)
+}
 
 pub fn open(
     frame: CapturedFrame,
@@ -16,6 +64,15 @@ pub fn open(
 
 pub(crate) fn open_for(
     frame: CapturedFrame,
+    result: RecognizedText,
+    module: bs_core::ModuleId,
+    sender: UnboundedSender<Command>,
+) -> Result<OcrResultWindow> {
+    open_shared(frame.into(), result, module, sender)
+}
+
+fn open_shared(
+    frame: std::sync::Arc<CapturedFrame>,
     result: RecognizedText,
     module: bs_core::ModuleId,
     sender: UnboundedSender<Command>,
@@ -51,57 +108,143 @@ pub(crate) fn open_for(
     {
         bind_rows(&ui, rows);
     }
+    if let Some(translation) = result.translation {
+        ui.set_text_only(result.text.is_empty());
+        ui.set_full_translation(true);
+        ui.set_translated_text(translation.into());
+        ui.set_reading_translation(true);
+    }
     ui.set_source_text(result.text.into());
     #[cfg(windows)]
     {
         ui.set_native_preview(true);
-        ui.set_engine_label(engine_label(&result.engine).into());
+        if !result.engine.is_empty() {
+            ui.set_engine_label(engine_label(&result.engine).into());
+        }
     }
     bind_copy(&ui, |text| {
         crate::ui_bridge::write_clipboard_text(text).is_ok()
     });
-    let weak = ui.as_weak();
-    ui.on_translate_text(move || {
-        if let Some(ui) = weak.upgrade() {
-            let (tx, rx) = oneshot::channel();
-            if sender
-                .send(Command::CaptureWork(CaptureWork::Text(
-                    module,
-                    ui.get_source_text().to_string(),
-                    tx,
-                )))
-                .is_err()
-            {
-                ui.set_status("翻译服务已关闭".into());
-                return;
-            }
-            ui.set_busy(true);
-            ui.set_status("正在翻译…".into());
-            let weak = ui.as_weak();
-            let _ = slint::spawn_local(async move {
-                let result = rx.await;
-                if let Some(ui) = weak.upgrade() {
-                    ui.set_busy(false);
-                    match result {
-                        Ok(Ok(text)) => {
-                            ui.set_translated_text(text.into());
-                            ui.set_reading_translation(true);
-                            ui.set_status("翻译完成".into());
-                        }
-                        Ok(Err(e)) => ui.set_status(e.to_string().into()),
-                        Err(_) => ui.set_status("翻译服务已关闭".into()),
-                    }
-                }
-            });
-        }
-    });
+    bind_translation(&ui, module, sender);
     bind_events(
         &ui,
         #[cfg(windows)]
         frame,
     );
     ui.show().map_err(|e| e.to_string())?;
+    result.trace.step(if ui.get_full_translation() {
+        bs_platform::diagnostics::Stage::ImageDelivered
+    } else {
+        bs_platform::diagnostics::Stage::OcrEditable
+    });
     Ok(ui)
+}
+
+fn bind_translation(
+    ui: &OcrResultWindow,
+    module: bs_core::ModuleId,
+    sender: UnboundedSender<Command>,
+) {
+    // Each OCR window owns its request. Aborting the local receiver also wakes reply.closed()
+    // on the service, without affecting another open result or the editor's contents.
+    let pending = super::work::WindowTask::default();
+    let cancel = pending.clone();
+    let weak = ui.as_weak();
+    ui.on_cancel(move || {
+        cancel.cancel();
+        if let Some(ui) = weak.upgrade()
+            && ui.get_busy()
+        {
+            ui.set_busy(false);
+            ui.set_status(
+                tr(
+                    ui.global::<I18n>().get_english(),
+                    "已取消，可重试",
+                    "Cancelled. Retry when ready.",
+                )
+                .into(),
+            );
+        }
+    });
+    let weak = ui.as_weak();
+    ui.window().on_close_requested(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.invoke_cancel();
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
+    let weak = ui.as_weak();
+    ui.on_translate_text(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.invoke_invalidate_partial();
+            ui.invoke_cancel();
+            let english = ui.global::<I18n>().get_english();
+            let source = ui.get_source_text();
+            if source.trim().is_empty() {
+                ui.set_status(
+                    tr(english, "请先输入要翻译的文字", "Enter text to translate.").into(),
+                );
+                return;
+            }
+            let unavailable = tr(
+                english,
+                "翻译服务已关闭，请重启应用",
+                "Translation service stopped. Restart the app.",
+            );
+            let (tx, rx) = oneshot::channel();
+            let submitted = super::work::Submission::default();
+            if sender
+                .send(Command::CaptureWork(CaptureWork::Text(
+                    module,
+                    source.to_string(),
+                    tx,
+                    submitted.clone(),
+                )))
+                .is_err()
+            {
+                ui.set_status(unavailable.into());
+                return;
+            }
+            ui.set_busy(true);
+            ui.set_status(tr(english, "正在翻译…", "Translating…").into());
+            let weak = ui.as_weak();
+            let job = pending.start(async move {
+                let result = rx.await;
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_busy(false);
+                    if let Err(message) = submitted.verify(english) {
+                        ui.set_status(message.into());
+                        return;
+                    }
+                    if ui.get_source_text() != source {
+                        ui.set_status(
+                            tr(
+                                english,
+                                "原文已修改，请重新翻译",
+                                "Source changed. Translate again.",
+                            )
+                            .into(),
+                        );
+                        return;
+                    }
+                    match result {
+                        Ok(Ok((text, trace))) => {
+                            ui.set_translated_text(text.into());
+                            ui.set_reading_translation(true);
+                            ui.set_status(tr(english, "翻译完成", "Translation complete").into());
+                            trace.step(bs_platform::diagnostics::Stage::OcrTranslateDelivered);
+                        }
+                        Ok(Err(e)) => ui.set_status(crate::feedback::error(&e, english).into()),
+                        Err(_) => ui.set_status(unavailable.into()),
+                    }
+                }
+            });
+            if job.is_err() {
+                ui.set_busy(false);
+                ui.set_status(unavailable.into());
+            }
+        }
+    });
 }
 fn bind_rows(ui: &OcrResultWindow, rows: Vec<crate::OcrRow>) {
     ui.set_line_comparison_available(true);
@@ -203,13 +346,21 @@ pub(super) fn bind_copy(ui: &OcrResultWindow, write: impl Fn(&str) -> bool + Clo
             return false;
         };
         let text = line.unwrap_or_else(|| ui.get_content());
+        let warning = tr(
+            ui.global::<I18n>().get_english(),
+            "剪贴板正忙，请重试",
+            "Clipboard busy. Try again.",
+        );
+        if text.is_empty() {
+            return false;
+        }
         if write(&text) {
-            if ui.get_status() == "无法写入剪贴板" {
+            if ui.get_status() == warning {
                 ui.set_status("".into());
             }
             true
         } else {
-            ui.set_status("无法写入剪贴板".into());
+            ui.set_status(warning.into());
             false
         }
     };
@@ -219,8 +370,9 @@ pub(super) fn bind_copy(ui: &OcrResultWindow, write: impl Fn(&str) -> bool + Clo
 }
 
 #[cfg(not(windows))]
-pub fn translated(r: ImageTranslationResult) -> Result<()> {
+pub fn translated(r: ImageTranslationResult, english: bool) -> Result<()> {
     let ui = crate::desktop::auxiliary_window(OcrResultWindow::new).map_err(|e| e.to_string())?;
+    ui.global::<I18n>().set_english(english);
     ui.set_has_translation(true);
     ui.set_original(image::display(&CapturedFrame {
         width: r.original_width,
@@ -283,7 +435,7 @@ fn update_preview(ui: &OcrResultWindow, frame: &CapturedFrame) {
     ui.set_original(preview);
 }
 
-fn bind_events(ui: &OcrResultWindow, #[cfg(windows)] frame: CapturedFrame) {
+fn bind_events(ui: &OcrResultWindow, #[cfg(windows)] frame: std::sync::Arc<CapturedFrame>) {
     use slint::winit_030::{
         EventResult, WinitWindowAccessor,
         winit::{
@@ -296,7 +448,6 @@ fn bind_events(ui: &OcrResultWindow, #[cfg(windows)] frame: CapturedFrame) {
     let refresh = {
         let weak = ui.as_weak();
         let timer = slint::Timer::default();
-        let frame = std::rc::Rc::new(frame);
         move || {
             let frame = frame.clone();
             let weak = weak.clone();
@@ -334,8 +485,14 @@ fn bind_events(ui: &OcrResultWindow, #[cfg(windows)] frame: CapturedFrame) {
                     && event.state == ElementState::Pressed
                     && event.logical_key == Key::Named(NamedKey::Escape) =>
             {
-                if let Some(ui) = weak.upgrade() {
-                    let _ = ui.hide();
+                if !event.repeat
+                    && let Some(ui) = weak.upgrade()
+                {
+                    if ui.get_busy() {
+                        ui.invoke_cancel();
+                    } else {
+                        let _ = ui.hide();
+                    }
                 }
                 return EventResult::PreventDefault;
             }

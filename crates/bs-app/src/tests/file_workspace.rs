@@ -117,6 +117,7 @@ fn replacement_ignores_old_image_replies_and_documents_wait_for_submit() {
         panic!("second retry missing")
     };
     let result = bs_docs::ImageTranslationResult {
+        omitted_blocks: 0,
         original_png: vec![],
         original_rgba: vec![255; 4],
         original_width: 1,
@@ -140,7 +141,6 @@ fn replacement_ignores_old_image_replies_and_documents_wait_for_submit() {
             stem: "image".into(),
             history_id: None,
         },
-        history_warning: false,
     };
     on_io_event(
         &ui,
@@ -217,10 +217,31 @@ fn replacement_ignores_old_image_replies_and_documents_wait_for_submit() {
     on_io_event(
         &ui,
         &mut bridge.state.lock().unwrap().files,
-        IoEvent::Document(second, Ok(progress)),
+        IoEvent::Document(second, Ok(progress.clone())),
     );
     files.invoke_choose_path("pending.xlsx".into(), false);
     assert!(files.get_has_completed());
+    on_io_event(
+        &ui,
+        &mut bridge.state.lock().unwrap().files,
+        IoEvent::Document(
+            second,
+            Ok(bs_docs::DocumentJobProgress {
+                history_warning: true,
+                ..progress
+            }),
+        ),
+    );
+    let rows = files.get_documents();
+    let completed = (0..rows.row_count())
+        .map(|index| rows.row_data(index).unwrap())
+        .find(|row| row.ticket == second)
+        .unwrap();
+    assert!(completed.complete && !completed.failed);
+    assert!(matches!(
+        completed.status.as_str(),
+        "已导出，历史未写入" | "Exported, history not saved"
+    ));
     files.invoke_open_document(second);
     assert!(matches!(rx.try_recv(), Ok(Command::OpenPath(path)) if path == output));
     files.invoke_clear_completed();
@@ -242,6 +263,10 @@ fn shared_result_windows_use_cached_pixels_and_text() {
     let ocr = crate::capture::open_ocr_result(
         frame(20),
         crate::capture::RecognizedText {
+            #[cfg(windows)]
+            partial: None,
+            translation: None,
+            trace: Default::default(),
             text: "cached OCR".into(),
             lines: vec![bs_core::OcrLine {
                 text: "cached OCR".into(),
@@ -267,7 +292,7 @@ fn shared_result_windows_use_cached_pixels_and_text() {
     assert!(commands.try_recv().is_err());
     ocr.invoke_translate_text();
     assert!(
-        matches!(commands.try_recv(), Ok(Command::CaptureWork(crate::capture::CaptureWork::Text(ModuleId::IoTranslate, text, _))) if text == "cached OCR")
+        matches!(commands.try_recv(), Ok(Command::CaptureWork(crate::capture::CaptureWork::Text(ModuleId::IoTranslate, text, _, _))) if text == "cached OCR")
     );
     ocr.hide().unwrap();
 
@@ -275,6 +300,10 @@ fn shared_result_windows_use_cached_pixels_and_text() {
     let ui = crate::capture::open_ocr_result(
         frame(20),
         crate::capture::RecognizedText {
+            #[cfg(windows)]
+            partial: None,
+            translation: None,
+            trace: Default::default(),
             text: source.join("\n"),
             lines: source
                 .iter()
@@ -319,7 +348,7 @@ fn shared_result_windows_use_cached_pixels_and_text() {
         assert_eq!(ui.get_content(), text);
         ui.invoke_translate_text();
         assert!(
-            matches!(commands.try_recv(), Ok(Command::CaptureWork(crate::capture::CaptureWork::Text(_, s, _))) if s == text)
+            matches!(commands.try_recv(), Ok(Command::CaptureWork(crate::capture::CaptureWork::Text(_, s, _, _))) if s == text)
         );
     }
     ui.set_editing(true);

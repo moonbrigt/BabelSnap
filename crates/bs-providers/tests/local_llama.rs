@@ -19,13 +19,16 @@ async fn main() {
     // Use this executable as the child fixture so the test needs no runtime or model download.
     let args: Vec<_> = std::env::args_os().collect();
     if args.iter().any(|arg| arg == "--api-key") {
-        llama_fixture(&args).await;
+        // Even a broken owner-exit guard must not leave this fixture running.
+        let _ = timeout(Duration::from_secs(30), llama_fixture(&args)).await;
         return;
     }
 
     timeout(Duration::from_secs(20), exercise_runtime())
         .await
         .unwrap();
+    #[cfg(windows)]
+    verify_abrupt_owner_exit();
     println!("llama-server mock lifecycle passed");
 }
 
@@ -115,6 +118,14 @@ async fn exercise_runtime() {
     assert!(status.pid.is_some());
     assert!(status.rss_bytes.is_some_and(|bytes| bytes > 0));
     assert!(status.last_used_unix_ms.is_some());
+    #[cfg(windows)]
+    if std::env::args_os().any(|arg| arg == "--abrupt-owner") {
+        // Keep the model loaded until the parent terminates this owner.
+        println!("{}", status.pid.unwrap());
+        std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        std::thread::sleep(Duration::from_secs(12));
+        panic!("the parent did not terminate its fixture");
+    }
     assert!(status_updates.borrow_and_update().running);
     while status_updates.borrow().running {
         status_updates.changed().await.unwrap();
@@ -150,4 +161,43 @@ async fn exercise_runtime() {
     while process_rss_bytes(child_pid).is_some_and(|rss| rss > 0) {
         sleep(Duration::from_millis(25)).await;
     }
+}
+
+#[cfg(windows)]
+fn verify_abrupt_owner_exit() {
+    use std::io::{BufRead, BufReader};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::process::{Command, Stdio};
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        Storage::FileSystem::SYNCHRONIZE,
+        System::Threading::{OpenProcess, WaitForSingleObject},
+    };
+
+    // Keep the temporary files under the surviving test's ownership.
+    let directory = tempfile::tempdir().unwrap();
+    let mut owner = Command::new(std::env::current_exe().unwrap())
+        .arg("--abrupt-owner")
+        .env("TMP", directory.path())
+        .env("TEMP", directory.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(owner.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let pid: u32 = line.trim().parse().unwrap();
+    // SAFETY: only request synchronization access to the fixture process.
+    let raw = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    assert!(!raw.is_null());
+    // SAFETY: OpenProcess returned a new owned handle.
+    let model = unsafe { OwnedHandle::from_raw_handle(raw) };
+    // SAFETY: keep this exact process handle alive across both waits.
+    let wait = |ms| unsafe { WaitForSingleObject(model.as_raw_handle(), ms) };
+    assert_eq!(wait(0), windows_sys::Win32::Foundation::WAIT_TIMEOUT);
+    owner.kill().unwrap();
+    assert!(!owner.wait().unwrap().success());
+    assert_eq!(wait(4000), WAIT_OBJECT_0, "local model survived its owner");
+    println!("abrupt owner exit reaped the local model");
 }

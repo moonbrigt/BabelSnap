@@ -7,6 +7,10 @@ pub struct CaptureSettings {
     pub hotkey: String,
     #[serde(default)]
     pub quick_pin_hotkey: Option<String>,
+    /// Absent entries inherit their defaults. An empty value means explicitly cleared.
+    /// Preserve unknown action IDs and the original quick pin binding for rollback.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub overlay_shortcuts: std::collections::BTreeMap<String, String>,
     pub hide_main_window_on_capture: bool,
 }
 impl Default for CaptureSettings {
@@ -14,6 +18,7 @@ impl Default for CaptureSettings {
         Self {
             hotkey: "Ctrl+Alt+A".into(),
             quick_pin_hotkey: None,
+            overlay_shortcuts: Default::default(),
             hide_main_window_on_capture: true,
         }
     }
@@ -23,7 +28,12 @@ impl CaptureSettings {
         if !self.hotkey.is_empty() {
             self.hotkey = hotkey(&self.hotkey)?;
         }
-        self.quick_pin_hotkey = self.quick_pin_hotkey.as_deref().map(hotkey).transpose()?;
+        self.quick_pin_hotkey = self
+            .quick_pin_hotkey
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned);
         Ok(self)
     }
 }

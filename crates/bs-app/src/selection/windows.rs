@@ -8,6 +8,7 @@ use crate::{
     view_model,
 };
 use bs_core::{IntPoint, ModelKind};
+use bs_platform::diagnostics::{Stage, Trace};
 #[cfg(not(target_os = "macos"))]
 use slint::PhysicalPosition;
 use slint::{
@@ -46,12 +47,16 @@ pub(crate) fn window_attributes(
     }
 }
 pub(crate) struct Floating {
+    #[cfg(windows)]
+    release_hint: Option<(u64, crate::capture::win_toast::ReleaseHint)>,
     popup_id: u64,
     sender: UnboundedSender<Command>,
     hover: Option<FloatingWindow<SelectionHover>>,
     popup: Option<FloatingWindow<SelectionPopup>>,
     models: Vec<(String, SharedString)>,
     model_index: i32,
+    bound_provider: Option<String>,
+    bound_source: String,
     status: Option<Status>,
     pub apps: Vec<String>,
 }
@@ -96,7 +101,7 @@ impl<T: ComponentHandle + 'static> FloatingWindow<T> {
         anchor: Option<IntPoint>,
         timing: bs_platform::selection_diag::Timer,
         stage: &'static str,
-        on_shown: fn(&T),
+        on_shown: impl Fn(&T) + 'static,
     ) -> Result<(), slint::PlatformError> {
         self.cancel_opening();
         let w = &self.component;
@@ -198,10 +203,47 @@ fn place(w: &slint::Window, anchor: IntPoint, offset: i32) {
         #[cfg(not(target_os = "macos"))]
         w.set_size(slint::PhysicalSize::new(width, height));
     }
-    position(
-        w,
-        bs_platform::clamp_to_work_area(preferred, width, height, work),
+    position(w, popup_origin(anchor, offset, width, height, work));
+}
+
+fn popup_origin(
+    anchor: IntPoint,
+    offset: i32,
+    width: u32,
+    height: u32,
+    work: bs_core::IntRect,
+) -> IntPoint {
+    let mut preferred = IntPoint::new(
+        anchor.x.saturating_add(offset),
+        anchor.y.saturating_add(offset),
     );
+    // Keep the pointer and the line directly underneath it visible at monitor edges.
+    if offset > 0 {
+        let above = anchor
+            .y
+            .saturating_sub(offset)
+            .saturating_sub_unsigned(height);
+        if preferred.y.saturating_add_unsigned(height) > work.bottom() && above >= work.y {
+            preferred.y = above;
+        } else if preferred.y.saturating_add_unsigned(height) > work.bottom()
+            && preferred.x.saturating_add_unsigned(width) > work.right()
+        {
+            preferred.x = anchor
+                .x
+                .saturating_sub(offset)
+                .saturating_sub_unsigned(width);
+        }
+    }
+    bs_platform::clamp_to_work_area(preferred, width, height, work)
+}
+
+fn fit_popup(popup: &SelectionPopup) {
+    if !popup.get_pinned() {
+        popup.window().set_size(slint::LogicalSize::new(
+            popup.get_initial_width(),
+            popup.get_content_height(),
+        ));
+    }
 }
 fn reclamp(w: &slint::Window) {
     let rect = window_rect(w);
@@ -235,11 +277,15 @@ impl Floating {
     fn new(sender: UnboundedSender<Command>) -> Self {
         Self {
             sender,
+            #[cfg(windows)]
+            release_hint: None,
             popup_id: 0,
             hover: None,
             popup: None,
             models: Vec::new(),
             model_index: -1,
+            bound_provider: None,
+            bound_source: String::new(),
             status: None,
             apps: Vec::new(),
         }
@@ -259,6 +305,13 @@ impl Floating {
             })
             .collect();
         let bound = snapshot.pool.resolve_module_translation(MODULE);
+        self.bound_source = snapshot
+            .pool
+            .bindings()
+            .get(&MODULE)
+            .map(|b| b.source_language.clone())
+            .unwrap_or_default();
+        self.bound_provider = bound.map(|r| r.asset.provider_key.clone());
         self.model_index = models
             .iter()
             .position(|(id, _)| bound.is_some_and(|binding| *id == binding.asset.id))
@@ -267,6 +320,12 @@ impl Floating {
         self.models = models;
         if let Some(w) = self.popup.as_ref().map(|w| &w.component) {
             w.global::<I18n>().set_english(english);
+            w.set_language_note(view_model::language_note(
+                self.bound_provider.as_deref(),
+                &self.bound_source,
+                view_model::language(w.get_target_index() + 1),
+                english,
+            ));
             if changed {
                 self.paint_models(w);
             } else {
@@ -305,6 +364,7 @@ impl Floating {
     }
     pub fn display(&mut self, ui: &MainWindow, d: Display) {
         match d {
+            Display::Notice(code) => show_notice(ui, code, true),
             Display::Status(status) => {
                 match &status {
                     Status::HotkeyConflict { shortcut, retained } => shortcut_warning(
@@ -333,6 +393,8 @@ impl Floating {
                 self.apps = apps.into_iter().map(|a| a.process_name).collect();
             }
             Display::Close => {
+                #[cfg(windows)]
+                self.release_hint.take();
                 self.hide_hover();
                 self.popup_id = 0;
                 if let Some(popup) = &mut self.popup {
@@ -342,6 +404,8 @@ impl Floating {
                     popup.component.set_source("".into());
                     popup.component.set_translated("".into());
                     popup.component.set_pinned(false);
+                    #[cfg(windows)]
+                    popup.component.invoke_pin_changed();
                     popup.component.on_save(|| {});
                 }
             }
@@ -370,12 +434,26 @@ impl Floating {
                     self.status = Some(Status::Notice("selection-service-failed"));
                 }
             }
-            Display::Busy(id, p, text, target) => {
+            Display::Busy(id, p, text, target, trace) => {
                 self.hide_hover();
-                let timing = bs_platform::selection_diag::Timer::start();
-                if self.show_popup(ui, id, p, text, target, timing).is_err() {
-                    timing.finish("popup_show", "failed");
+                if self.show_popup(ui, id, p, text, target, trace).is_err() {
                     self.status = Some(Status::Notice("selection-service-failed"));
+                }
+            }
+            Display::Cancelled(id) => {
+                if let Some(w) = self.popup.as_ref().map(|w| &w.component)
+                    && self.popup_id == id
+                {
+                    w.set_busy(false);
+                    w.set_session_status(
+                        view_model::tr(
+                            english(ui),
+                            "已取消，可重试",
+                            "Cancelled. Retry when ready.",
+                        )
+                        .into(),
+                    );
+                    fit_popup(w);
                 }
             }
             Display::Done(id, out) => {
@@ -384,13 +462,36 @@ impl Floating {
                 {
                     w.set_busy(false);
                     w.set_translated(out.entry.translated_text.as_str().into());
-                    w.set_status(format!("{} ms", out.entry.latency_ms).into());
+                    w.set_format_warning(bs_providers::format_arguments_changed(
+                        &out.entry.source_text,
+                        &out.entry.translated_text,
+                    ));
+                    w.set_session_status(format!("{} ms", out.entry.latency_ms).into());
+                    fit_popup(w);
+                    out.trace.step(Stage::SelectionDelivered);
                     let tx = self.sender.clone();
                     w.on_save(move || {
                         let _ = tx.send(Command::SaveText(out.clone()));
                     });
                 }
             }
+            #[cfg(windows)]
+            Display::WaitingForCtrl(id, point) => match point {
+                Some(point) => {
+                    match crate::capture::win_toast::ReleaseHint::show(point, english(ui)) {
+                        Ok(hint) => self.release_hint = Some((id, hint)),
+                        Err(_) => self.status = Some(Status::Notice("selection-release")),
+                    }
+                }
+                None if self
+                    .release_hint
+                    .as_ref()
+                    .is_some_and(|(active, _)| *active == id) =>
+                {
+                    self.release_hint.take();
+                }
+                None => {}
+            },
             #[cfg(windows)]
             Display::DragMiss(point, code) => {
                 self.status = Some(Status::Notice(code));
@@ -408,7 +509,8 @@ impl Floating {
                     && self.popup_id == id
                 {
                     w.set_busy(false);
-                    w.set_status(feedback::notice(code, english(ui)).into());
+                    w.set_session_status(feedback::notice(code, english(ui)).into());
+                    fit_popup(w);
                 }
             }
         }
@@ -470,8 +572,9 @@ impl Floating {
         p: IntPoint,
         text: String,
         target: String,
-        timing: bs_platform::selection_diag::Timer,
+        trace: Trace,
     ) -> Result<(), slint::PlatformError> {
+        let timing = bs_platform::selection_diag::Timer::start();
         if self.popup.is_none() {
             #[cfg(windows)]
             let w = nonactivating(SelectionPopup::new)?;
@@ -498,13 +601,22 @@ impl Floating {
             self.paint_models(w);
         }
         w.set_busy(true);
-        w.set_status("".into());
+        w.set_copy_failed(false);
+        w.set_format_warning(false);
+        w.set_session_status("".into());
         w.set_source(text.into());
         w.set_translated("".into());
         w.set_target_index(view_model::target_index(&target));
+        w.set_language_note(view_model::language_note(
+            self.bound_provider.as_deref(),
+            &self.bound_source,
+            &target,
+            english(ui),
+        ));
         if new_session {
             w.invoke_reset_session();
         }
+        fit_popup(w);
         let weak = w.as_weak();
         let tx = self.sender.clone();
         w.on_dismiss(move || {
@@ -514,6 +626,10 @@ impl Floating {
                 let _ = w.hide();
             }
             let _ = tx.send(Command::Selection(Operation::Dismiss(id)));
+        });
+        let tx = self.sender.clone();
+        w.on_cancel(move || {
+            let _ = tx.send(Command::Selection(Operation::Cancel(id)));
         });
         let tx = self.sender.clone();
         w.on_retry(move || {
@@ -534,7 +650,10 @@ impl Floating {
             reposition.then_some(p),
             timing,
             "popup_show",
-            popup_shown,
+            move |w| {
+                popup_shown(w);
+                trace.step(Stage::SelectionFeedback);
+            },
         )?;
         #[cfg(not(windows))]
         if first_show {
@@ -552,12 +671,36 @@ fn popup_shown(_w: &SelectionPopup) {
     super::popup_dismiss::refresh(_w);
 }
 
+fn bind_copy(w: &SelectionPopup, write: impl Fn(&str) -> bool + 'static) {
+    let weak = w.as_weak();
+    w.on_copy(move || {
+        let Some(w) = weak.upgrade() else {
+            return false;
+        };
+        let text = w.get_translated();
+        if text.is_empty() {
+            return false;
+        }
+        let copied = write(text.as_str());
+        w.set_copy_failed(!copied);
+        if !copied {
+            w.set_session_status("".into());
+        }
+        copied
+    });
+}
+
 fn bind_popup_window(w: &SelectionPopup) {
     #[cfg(windows)]
     {
         let weak = w.as_weak();
         w.on_pin_changed(move || {
             if let Some(w) = weak.upgrade() {
+                w.window().with_winit_window(|native| {
+                    if let Some(hwnd) = native_hwnd(native) {
+                        set_click_activation(hwnd, w.get_pinned());
+                    }
+                });
                 super::popup_dismiss::refresh(&w);
             }
         });
@@ -578,17 +721,8 @@ fn bind_popup_window(w: &SelectionPopup) {
             });
         }
     });
-    let weak = w.as_weak();
-    w.on_copy(move || {
-        let Some(w) = weak.upgrade() else {
-            return false;
-        };
-        if crate::ui_bridge::write_clipboard_text(w.get_translated().as_str()).is_ok() {
-            true
-        } else {
-            w.set_status(feedback::notice("clipboard", w.global::<I18n>().get_english()).into());
-            false
-        }
+    bind_copy(w, |text| {
+        crate::ui_bridge::write_clipboard_text(text).is_ok()
     });
     let weak = w.as_weak();
     w.window().on_winit_window_event(move |win, ev| {
@@ -635,7 +769,7 @@ pub(super) fn native_hwnd(
 #[cfg(windows)]
 fn configure_noactivate_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     use std::ptr::null_mut;
-    use windows_sys::Win32::UI::{Shell::SetWindowSubclass, WindowsAndMessaging::*};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -645,7 +779,7 @@ fn configure_noactivate_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) -> bool
             ((style | NONACTIVATING_EX_STYLE) & !WS_EX_APPWINDOW) as i32,
         );
         GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & NONACTIVATING_EX_STYLE == NONACTIVATING_EX_STYLE
-            && SetWindowSubclass(hwnd, Some(noactivate_window_proc), 0, 0) != 0
+            && set_click_activation(hwnd, false)
             && SetWindowPos(
                 hwnd,
                 null_mut(),
@@ -658,23 +792,39 @@ fn configure_noactivate_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) -> bool
     }
 }
 #[cfg(windows)]
+fn set_click_activation(hwnd: windows_sys::Win32::Foundation::HWND, pinned: bool) -> bool {
+    // Re-registering this pair updates the subclass data. Merely pinning or showing
+    // the popup never takes focus. A subsequent primary click can opt into keyboard use.
+    unsafe {
+        windows_sys::Win32::UI::Shell::SetWindowSubclass(
+            hwnd,
+            Some(noactivate_window_proc),
+            0,
+            usize::from(pinned),
+        ) != 0
+    }
+}
+#[cfg(windows)]
 unsafe extern "system" fn noactivate_window_proc(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
     wparam: usize,
     lparam: isize,
     subclass: usize,
-    _: usize,
+    pinned: usize,
 ) -> isize {
     use windows_sys::Win32::UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass},
         WindowsAndMessaging::{
-            GWL_EXSTYLE, MA_NOACTIVATE, STYLESTRUCT, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SHOWWINDOW,
-            WM_STYLECHANGING,
+            GWL_EXSTYLE, MA_ACTIVATE, MA_NOACTIVATE, STYLESTRUCT, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+            WM_NCDESTROY, WM_SHOWWINDOW, WM_STYLECHANGING,
         },
     };
 
     if message == WM_MOUSEACTIVATE {
+        if pinned != 0 && (lparam >> 16) as u32 == WM_LBUTTONDOWN {
+            return MA_ACTIVATE as isize;
+        }
         return MA_NOACTIVATE as isize;
     }
     if message == super::popup_dismiss::MESSAGE {
@@ -703,3 +853,29 @@ unsafe extern "system" fn noactivate_window_proc(
 #[cfg(all(windows, test))]
 #[path = "window_tests.rs"]
 mod tests;
+
+#[cfg(all(windows, test))]
+mod drag_review;
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+    use bs_core::IntRect;
+
+    #[test]
+    fn popup_flips_at_the_bottom_edge_without_covering_the_selected_line() {
+        let work = IntRect::new(-1920, -320, 1920, 1060);
+        let anchor = IntPoint::new(-5, 710);
+        let p = popup_origin(anchor, 12, 600, 450, work);
+        assert_eq!(p, IntPoint::new(-600, 248));
+        assert!(p.y + 450 < anchor.y);
+        assert_eq!(
+            popup_origin(anchor, 0, 600, 450, work),
+            IntPoint::new(-600, 290)
+        );
+        assert_eq!(
+            popup_origin(IntPoint::new(-1800, -290), 12, 600, 230, work),
+            IntPoint::new(-1788, -278)
+        );
+    }
+}

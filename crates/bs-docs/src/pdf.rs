@@ -232,6 +232,8 @@ pub(crate) struct PdfText {
 pub(crate) struct PdfImage {
     pub id: String,
     pub png: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub continuation: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -242,4 +244,4 @@ pub(crate) struct PdfPlan {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

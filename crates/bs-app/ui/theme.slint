@@ -1,4 +1,4 @@
-import { LineEdit, ComboBox, ScrollView } from "std-widgets.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
 
 export global I18n {
     in property <bool> english;
@@ -18,28 +18,28 @@ export global I18n {
     ];
 }
 export global Palette {
-    out property <color> shell: #F5F6F8;
-    out property <color> sidebar: #F3F4F6;
-    out property <color> canvas: #F8F9FB;
-    out property <color> paper: #FFFFFF;
-    out property <color> hover: #EEF0F4;
-    out property <color> pressed: #E5E8EE;
+    out property <color> shell: #f6f5f2;
+    out property <color> sidebar: #f3f2ef;
+    out property <color> canvas: #faf9f6;
+    out property <color> paper: #fefdfb;
+    out property <color> hover: #ebeae5;
+    out property <color> pressed: #dfdfd9;
     out property <color> selected-neutral: Palette.pressed;
-    out property <color> line: #EAECEF;
-    out property <color> line-strong: #D8DCE3;
-    out property <color> ink: #1F2329;
-    out property <color> tool-ink: #4B5563;
-    out property <color> muted: #5F6673;
-    out property <color> subtle: #7A8290;
-    out property <color> dark-edge: #2E2E34;
-    out property <color> primary-bg: #272930;
-    out property <color> primary-hover: #363942;
-    out property <color> primary-pressed: #1C1E24;
+    out property <color> line: #deded8;
+    out property <color> line-strong: #cccac4;
+    out property <color> ink: #2d2d2b;
+    out property <color> tool-ink: #53544f;
+    out property <color> muted: #686863;
+    out property <color> subtle: #696964;
+    out property <color> dark-edge: #393b37;
+    out property <color> primary-bg: #41433e;
+    out property <color> primary-hover: #51534e;
+    out property <color> primary-pressed: #2d2d2b;
     out property <color> primary-fg: Palette.paper;
-    out property <color> accent: #2563EB;
-    out property <color> accent-hover: #1D4ED8;
-    out property <color> tint: #EFF4FF;
-    out property <color> tint-border: #C7DAFF;
+    out property <color> accent: #545650;
+    out property <color> accent-hover: #383a34;
+    out property <color> tint: #ebeee6;
+    out property <color> tint-border: #b7beb0;
     out property <color> success: #166534;
     out property <color> success-fill: #E8F5EC;
     out property <color> warning: #92400E;
@@ -53,24 +53,22 @@ export global Metrics {
     out property <length> h-md: 32px;
     out property <length> h-lg: 36px;
     out property <length> row-h: 48px;
-    out property <length> r-sm: 6px;
+    out property <length> r-sm: 7px;
     out property <length> r-md: 10px;
     out property <length> r-lg: 12px;
-    out property <length> page-type: 20px;
+    out property <length> page-type: 22px;
     out property <length> section-type: 14px;
     out property <length> body-type: 13px;
     out property <length> hint-type: 12px;
     out property <length> badge-type: 11px;
     out property <length> group-gap: 14px;
     out property <length> card-inset: 16px;
+    out property <length> navigation-h: 40px;
 }
 
 export component Card inherits Rectangle {
     background: Palette.paper;
     border-radius: Metrics.r-lg;
-    drop-shadow-blur: 8px;
-    drop-shadow-offset-y: 2px;
-    drop-shadow-color: #1018280A;
     border-width: 1px;
     border-color: Palette.line;
 }
@@ -120,16 +118,17 @@ export component ChoiceButton inherits Rectangle {
     in property <bool> accent-selection;
     in property <bool> danger-hover;
     private property <length> glyph-space: glyph == Glyph.none ? 0px : 19px;
-    private property <length> trailing-inset: glyph == Glyph.none ? 11px : 8px;
     in property <bool> left-aligned;
     in property <bool> muted-label;
+    in property <length> text-size: Metrics.body-type;
+    in property <length> end-inset: glyph == Glyph.none ? 11px : 8px;
     in property <bool> large;
     in property <bool> compact;
     in property <length> leading-inset: left-aligned ? 8px : 11px;
     private property <bool> keyboard-focus;
     callback activated();
 
-    min-width: icon-only ? 28px : caption.preferred-width + leading-inset + glyph-space + trailing-inset;
+    min-width: icon-only ? 28px : caption.preferred-width + leading-inset + glyph-space + end-inset;
     min-height: large ? Metrics.h-lg : compact ? Metrics.h-sm : Metrics.h-md;
     preferred-height: self.min-height;
     max-height: self.preferred-height;
@@ -137,19 +136,21 @@ export component ChoiceButton inherits Rectangle {
     vertical-stretch: 0;
     border-radius: Metrics.r-sm;
     border-width: 1px;
-    border-color: root.confirmed ? #B7DCC3 : root.selected && root.accent-selection ? Palette.tint-border : root.selected ? Palette.line
-        : root.outlined && !root.primary ? Palette.line-strong : transparent;
-    background: !root.enabled ? Palette.canvas : root.confirmed ? Palette.success-fill
+    border-color: !root.enabled ? (root.outlined || root.primary ? Palette.line : transparent)
+        : root.confirmed ? #B7DCC3 : root.primary ? Palette.dark-edge
+        : root.selected && root.accent-selection ? Palette.tint-border
+        : root.selected ? Palette.line
+        : root.outlined ? (pointer.has-hover ? #aeada7 : Palette.line-strong) : transparent;
+    background: !root.enabled ? Palette.sidebar : root.confirmed ? Palette.success-fill
         : root.primary ? (pointer.pressed ? Palette.primary-pressed : pointer.has-hover ? Palette.primary-hover : Palette.primary-bg)
         : root.selected && root.accent-selection ? Palette.tint
         : root.danger-hover && pointer.has-hover ? Palette.danger-fill
         : pointer.pressed ? Palette.pressed : root.selected ? Palette.paper
         : pointer.has-hover ? (root.outlined ? Palette.shell : Palette.hover)
         : root.outlined ? Palette.paper : transparent;
-    animate background, border-color { duration: 100ms; easing: ease-out; }
-    drop-shadow-blur: primary ? 6px : selected ? 4px : 0px;
-    drop-shadow-offset-y: primary ? 2px : 1px;
-    drop-shadow-color: primary && enabled ? #10182818 : selected ? #10182810 : transparent;
+    drop-shadow-blur: 2px;
+    drop-shadow-offset-y: 1px;
+    drop-shadow-color: root.enabled && !pointer.pressed && (root.primary || root.outlined || root.selected) ? #211e1612 : transparent;
     forward-focus: keys;
     accessible-role: button;
     accessible-label: confirmed ? I18n.t("已复制", "Copied") : label;
@@ -157,7 +158,9 @@ export component ChoiceButton inherits Rectangle {
     accessible-action-default => { if root.enabled { root.activated(); } }
 
     if root.glyph != Glyph.none: ActionIcon {
-        x: root.icon-only ? (parent.width - self.width) / 2 : root.leading-inset;
+        x: root.icon-only ? (parent.width - self.width) / 2
+            : root.leading-inset + max(0px, parent.width - root.leading-inset - root.end-inset
+                - root.glyph-space - caption.preferred-width) / 2;
         y: (parent.height - self.height) / 2;
         glyph: root.confirmed ? Glyph.check : root.glyph; ink: caption.color == Palette.ink && !root.selected && !pointer.has-hover ? Palette.tool-ink : caption.color;
         solid: root.selected;
@@ -165,21 +168,23 @@ export component ChoiceButton inherits Rectangle {
     caption := Text {
         visible: !root.icon-only;
         x: root.leading-inset + root.glyph-space;
-        width: max(0px, parent.width - self.x - root.trailing-inset);
+        width: max(0px, parent.width - self.x - root.end-inset);
         height: parent.height;
         vertical-alignment: center;
         horizontal-alignment: root.left-aligned ? left : center;
         color: !root.enabled ? Palette.muted : root.confirmed ? Palette.success : root.primary ? Palette.primary-fg
             : root.selected && root.accent-selection ? Palette.accent
             : root.danger-hover && pointer.has-hover ? Palette.danger : root.danger ? Palette.danger : root.muted-label && !root.selected && !pointer.has-hover ? Palette.muted : Palette.ink;
-        font-size: Metrics.body-type;
-        animate color { duration: 100ms; easing: ease-out; }
-        font-weight: root.primary || root.selected ? 600 : 500;
+        font-size: root.text-size;
+        font-weight: root.selected ? 600 : root.left-aligned ? 400 : 500;
         overflow: elide;
         text: root.confirmed ? I18n.t("已复制", "Copied") : root.label;
     }
-    if root.keyboard-focus: Rectangle {
-        border-radius: root.border-radius; border-width: 2px; border-color: Palette.accent;
+    if root.keyboard-focus && root.enabled: Rectangle {
+        border-radius: root.border-radius; border-width: 2px;
+        border-color: root.primary ? Palette.paper : Palette.accent;
+        x: root.primary ? 2px : 0px; y: self.x;
+        width: parent.width - 2 * self.x; height: parent.height - 2 * self.y;
     }
     keys := FocusScope {
         enabled: root.enabled;
@@ -222,10 +227,15 @@ export component ActionButton inherits ChoiceButton {
 
 export component CopyButton inherits IconChoiceButton {
     callback copy-requested() -> bool;
+    // Expire confirmation when the owner swaps the content being copied.
+    in property <string> feedback-key;
+    changed feedback-key => { root.reset-feedback(); }
+    changed enabled => { if !root.enabled { root.reset-feedback(); } }
     glyph: Glyph.copy;
     confirmed: revert.running;
     // Reserve both captions so adjacent actions stay put during confirmation.
     min-width: self.icon-only ? 28px : max(normal.preferred-width, done.preferred-width) + self.leading-inset + 27px;
+    preferred-width: self.min-width;
     normal := Text { visible: false; text: root.label; font-size: Metrics.body-type; font-weight: 500; }
     done := Text { visible: false; text: I18n.t("已复制", "Copied"); font-size: Metrics.body-type; font-weight: 500; }
     revert := Timer { running: false; interval: 1400ms; triggered => { self.stop(); } }
@@ -237,18 +247,16 @@ export component CopyButton inherits IconChoiceButton {
 }
 
 export component ToggleSwitch inherits Rectangle {
-    in property <string> label;
     in property <bool> checked;
     in property <bool> enabled: true;
+    in property <string> label;
     callback toggled(bool);
-    width: 38px;
-    height: 22px;
-    border-radius: 11px;
-    private property <bool> keyboard-focus;
-    background: checked ? (touch.has-hover ? #3874F0 : Palette.accent) : touch.has-hover ? #C9CFD9 : Palette.line-strong;
-    animate background { duration: 140ms; easing: ease-out; }
-    border-width: keyboard-focus ? 2px : 0px;
-    border-color: checked ? #173C91 : Palette.accent;
+    private property <bool> keyboard;
+    private property <bool> dragging;
+    private property <length> travel: 18px;
+    private property <length> offset: (checked ? travel : 0px) +
+        (dragging ? touch.mouse-x - touch.pressed-x : 0px);
+    width: 48px; height: 36px;
     forward-focus: keys;
     accessible-role: button;
     accessible-label: label;
@@ -256,24 +264,26 @@ export component ToggleSwitch inherits Rectangle {
     accessible-checked: checked;
     accessible-enabled: enabled;
     accessible-action-default => { if root.enabled { root.toggled(!root.checked); } }
-
+    border-radius: Metrics.r-sm;
+    border-width: keyboard && enabled ? 2px : 0px; border-color: Palette.accent;
     Rectangle {
-        width: 16px;
-        height: 16px;
-        y: (parent.height - self.height) / 2;
-        x: root.checked ? parent.width - self.width - 3px : 3px;
-        border-radius: 8px;
-        background: Palette.paper;
-        drop-shadow-blur: 3px; drop-shadow-offset-y: 1px; drop-shadow-color: #00000024;
-        animate x { duration: 140ms; easing: ease-out; }
+        width: 42px; height: 24px; border-radius: 12px;
+        background: !root.enabled ? Palette.line : root.checked ? (touch.has-hover ? #555752 : Palette.primary-bg)
+            : touch.has-hover ? #c3c3bc : #d2d2cc;
+        Rectangle {
+            width: 18px; height: 18px; border-radius: 9px;
+            x: 3px + clamp(root.offset, 0px, root.travel);
+            background: Palette.paper;
+            drop-shadow-color: #221e1930; drop-shadow-blur: 2px; drop-shadow-offset-y: 1px;
+        }
     }
     keys := FocusScope {
         enabled: root.enabled;
-        focus-gained(reason) => { root.keyboard-focus = reason == FocusReason.tab-navigation; }
-        focus-lost(_) => { root.keyboard-focus = false; }
-        key-pressed(event) => {
-            if event.text == " " || event.text == Key.Return {
-                if !event.repeat { root.toggled(!root.checked); }
+        focus-gained(reason) => { root.keyboard = reason == FocusReason.tab-navigation; }
+        focus-lost(_) => { root.keyboard = false; }
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                if !e.repeat { root.toggled(!root.checked); }
                 return accept;
             }
             return reject;
@@ -281,8 +291,25 @@ export component ToggleSwitch inherits Rectangle {
     }
     touch := TouchArea {
         enabled: root.enabled;
-        mouse-cursor: MouseCursor.pointer;
-        clicked => { keys.focus(); root.keyboard-focus = false; root.toggled(!root.checked); }
+        mouse-cursor: pointer;
+        moved => {
+            if self.pressed && abs(self.mouse-x - self.pressed-x) > 3px { root.dragging = true; }
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.cancel { root.dragging = false; }
+            if e.button == PointerEventButton.left {
+                if e.kind == PointerEventKind.down {
+                    root.dragging = false; keys.focus(); root.keyboard = false;
+                } else if e.kind == PointerEventKind.up {
+                    if root.dragging {
+                        let next = root.offset >= root.travel / 2;
+                        if next != root.checked { root.toggled(next); }
+                    }
+                    else if self.has-hover { root.toggled(!root.checked); }
+                    root.dragging = false;
+                }
+            }
+        }
     }
 }
 
@@ -296,7 +323,7 @@ export component Badge inherits Rectangle {
     preferred-width: caption.preferred-width + (check ? 31px : 16px);
     horizontal-stretch: 0;
     height: 22px;
-    border-radius: 11px;
+    border-radius: 5px;
     background: ready ? Palette.success-fill : warning ? Palette.warning-fill : accent ? Palette.tint : Palette.shell;
     if root.check: ActionIcon {
         glyph: Glyph.check; ink: Palette.success; width: 11px; height: 11px;
@@ -322,7 +349,7 @@ export component SectionTitle inherits Text {
 }
 export component PageTitle inherits SectionTitle {
     font-size: Metrics.page-type;
-    font-weight: 700;
+    font-weight: 600;
 }
 export component Hint inherits Text {
     color: Palette.muted;
@@ -339,6 +366,7 @@ component FieldFrame inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> focused;
     border-radius: Metrics.r-sm;
+    background: enabled ? Palette.paper : Palette.sidebar;
     clip: true;
     @children
     Rectangle {
@@ -372,21 +400,207 @@ export component SettingInput inherits FieldFrame {
     }
 }
 
-export component SettingPicker inherits FieldFrame {
-    in property <[string]> model;
-    in-out property <int> current-index <=> field.current-index;
-    out property <string> current-value <=> field.current-value;
-    callback selected();
-    height: Metrics.h-md;
-    focused: field.has-focus;
+// A clear action always notifies the owner, including when triggered by Esc.
+export component SearchField inherits Rectangle {
+    in-out property <string> text <=> field.text;
+    in property <string> placeholder-text: I18n.t("搜索功能", "Search features");
+    in property <string> field-label: placeholder-text;
+    callback edited(string);
+    callback accepted();
+    height: Metrics.h-lg;
+    horizontal-stretch: 1;
+    min-width: 120px;
+    border-radius: Metrics.r-sm;
+    border-width: field.has-focus ? 2px : 1px;
+    border-color: field.has-focus ? Palette.accent : Palette.line-strong;
+    background: Palette.paper;
     forward-focus: field;
-    field := ComboBox {
-        width: 100%; height: 100%;
-        enabled: root.enabled;
-        model: root.model;
-        accessible-label: root.field-label;
-        selected => { root.selected(); }
+    public function clear() {
+        root.text = "";
+        root.edited("");
+        field.focus();
     }
+    TouchArea {
+        mouse-cursor: MouseCursor.text;
+        clicked => { field.focus(); }
+    }
+    Path {
+        x: 11px; y: 10px; width: 16px; height: 16px; viewbox-width: 16; viewbox-height: 16;
+        stroke: Palette.muted; stroke-width: 1.35px; fill: transparent;
+        commands: "M11.6 6.6 A5 5 0 1 1 1.6 6.6 A5 5 0 1 1 11.6 6.6 M10.2 10.2 L14.5 14.5";
+    }
+    if root.text == "" && field.preedit-text == "": Text {
+        x: 35px; width: parent.width - 44px; vertical-alignment: center; height: 100%;
+        text: root.placeholder-text; color: Palette.muted; font-size: Metrics.body-type; overflow: elide;
+    }
+    field := TextInput {
+        x: 35px; width: parent.width - 66px; height: 100%;
+        accessible-label: root.field-label;
+        accessible-placeholder-text: root.placeholder-text;
+        single-line: true; vertical-alignment: center;
+        font-size: Metrics.body-type; color: Palette.ink;
+        selection-background-color: Palette.primary-bg; selection-foreground-color: Palette.paper;
+        accepted => { if self.preedit-text == "" { root.accepted(); } }
+        edited => { root.edited(self.text); }
+        key-pressed(e) => {
+            if e.text == Key.Escape && self.text != "" && self.preedit-text == "" {
+                root.clear();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    if root.text != "": IconButton {
+        label: I18n.t("清空搜索", "Clear search");
+        glyph: Glyph.close; width: 28px; x: parent.width - 32px;
+        activated => { root.clear(); }
+    }
+}
+
+// The owner of a persisted selection stays authoritative. Arrow keys inside
+// the popup only move a cursor: closing it never writes a draft preference.
+export component ChoiceField inherits FieldFrame {
+    in property <[string]> model;
+    in property <int> index;
+    in property <string> placeholder-text: I18n.t("请选择", "Select");
+    out property <string> current-value: index >= 0 && index < model.length ? model[index] : "";
+    callback chosen(int);
+    private property <bool> expanded;
+    private property <int> cursor;
+    private property <int> visible-rows: min(5, model.length);
+    private property <bool> available: self.enabled && model.length > 0;
+    height: Metrics.h-md;
+    horizontal-stretch: 1;
+    focused: keys.has-focus || root.expanded;
+    forward-focus: keys;
+    accessible-role: combobox;
+    accessible-label: self.field-label;
+    accessible-value: current-value;
+    accessible-enabled: available;
+    accessible-expandable: true;
+    accessible-expanded: expanded;
+    accessible-action-expand => { root.open(); }
+    public function close-menu() { if root.expanded { menu.close(); } }
+    changed model => { root.close-menu(); }
+    changed index => { root.close-menu(); }
+    changed available => { if !root.available { root.close-menu(); } }
+    function open() {
+        if root.available {
+            root.cursor = clamp(root.index, 0, root.model.length - 1);
+            keys.focus();
+            menu.show();
+        }
+    }
+    function commit(i: int) {
+        if root.available && i >= 0 && i < root.model.length {
+            menu.close();
+            root.chosen(i);
+        }
+    }
+    background: !root.available ? Palette.sidebar : touch.pressed ? Palette.pressed
+        : touch.has-hover ? Palette.shell : Palette.paper;
+    Text {
+        x: 11px; width: max(0px, parent.width - 38px); height: parent.height;
+        vertical-alignment: center; overflow: elide;
+        text: root.current-value != "" ? root.current-value : root.placeholder-text;
+        color: root.available && root.current-value != "" ? Palette.ink : Palette.muted;
+        font-size: Metrics.body-type;
+    }
+    Path {
+        x: parent.width - 24px; width: 12px; height: 12px;
+        viewbox-width: 12; viewbox-height: 12;
+        fill: transparent; stroke: Palette.muted; stroke-width: 1.35px;
+        commands: "M1 4 L6 9 L11 4";
+    }
+    keys := FocusScope {
+        enabled: root.available;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " {
+                if !e.repeat { root.open(); }
+                return accept;
+            }
+            if e.text == Key.DownArrow || e.text == Key.UpArrow {
+                let next = clamp(root.index + (e.text == Key.DownArrow ? 1 : -1), 0, root.model.length - 1);
+                if next != root.index { root.chosen(next); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: pointer;
+        clicked => { root.open(); }
+    }
+    menu := PopupWindow {
+        x: 0px;
+        y: -4px - min(root.cursor, root.visible-rows - 1) * Metrics.h-md;
+        width: max(134px, root.width);
+        height: root.visible-rows * Metrics.h-md + 8px;
+        close-policy: close-on-click-outside;
+        forward-focus: inner;
+        inner := FocusScope {
+            focus-changed-event => { root.expanded = self.has-focus; }
+            key-pressed(e) => {
+                if e.text == Key.Escape { menu.close(); return accept; }
+                if e.text == Key.Return || e.text == " " {
+                    if !e.repeat { root.commit(root.cursor); }
+                    return accept;
+                }
+                if e.text == Key.UpArrow || e.text == Key.DownArrow || e.text == Key.Home || e.text == Key.End {
+                    root.cursor = e.text == Key.Home ? 0 : e.text == Key.End ? root.model.length - 1
+                        : clamp(root.cursor + (e.text == Key.DownArrow ? 1 : -1), 0, root.model.length - 1);
+                    let top = root.cursor * Metrics.h-md;
+                    if top + scroll.content-y < 0px { scroll.content-y = -top; }
+                    if top + scroll.content-y + Metrics.h-md > scroll.visible-height {
+                        scroll.content-y = scroll.visible-height - top - Metrics.h-md;
+                    }
+                    return accept;
+                }
+                return reject;
+            }
+            Rectangle {
+                background: Palette.paper; border-radius: Metrics.r-sm;
+                border-width: 1px; border-color: Palette.line-strong;
+                scroll := ScrollView {
+                    x: 4px; y: 4px; width: parent.width - 8px; height: parent.height - 8px;
+                    horizontal-scrollbar-policy: always-off;
+                    content-y: -max(0, root.index - root.visible-rows + 1) * Metrics.h-md;
+                    content-width: self.visible-width - (root.model.length > root.visible-rows ? 9px : 0px);
+                    VerticalLayout {
+                        alignment: start;
+                        for value[i] in root.model: Rectangle {
+                            height: Metrics.h-md; border-radius: 4px;
+                            background: hit.pressed ? Palette.pressed : hit.has-hover ? Palette.hover
+                                : i == root.cursor ? Palette.tint : transparent;
+                            border-width: i == root.cursor ? 1px : 0px; border-color: Palette.accent;
+                            accessible-role: button;
+                            accessible-label: value;
+                            accessible-checkable: true; accessible-checked: root.index == i;
+                            accessible-action-default => { root.commit(i); }
+                            Text {
+                                x: 7px; width: max(0px, parent.width - 28px); height: parent.height;
+                                vertical-alignment: center; overflow: elide;
+                                color: Palette.ink; font-size: Metrics.body-type;
+                                font-weight: root.index == i ? 600 : 400;
+                                text: value;
+                            }
+                            if root.index == i: ActionIcon { x: parent.width - 20px; glyph: Glyph.check; }
+                            hit := TouchArea { clicked => { root.commit(i); } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Editable, two-way variant for local selections.
+export component SettingPicker inherits ChoiceField {
+    in-out property <int> current-index;
+    callback selected();
+    index: current-index;
+    chosen(i) => { root.current-index = i; root.selected(); }
 }
 
 export component PageHeader inherits HorizontalLayout {
@@ -441,7 +655,7 @@ export component TabStrip inherits Rectangle {
     vertical-stretch: 0;
     horizontal-stretch: 0;
     border-radius: 8px;
-    background: Palette.canvas;
+    background: Palette.hover;
     HorizontalLayout { padding: 3px; spacing: 2px; @children }
 }
 
@@ -476,25 +690,16 @@ export component ToastBanner inherits Rectangle {
     }
 }
 
-// Created only while work is active, so idle windows schedule no animation frames.
-export component ActivityStrip inherits Rectangle {
-    x: 12px; y: 1px; height: 2px;
-    background: Palette.tint; border-radius: 1px;
-    Rectangle {
-        width: parent.width / 3; height: parent.height; border-radius: 1px;
-        x: (parent.width - self.width) * (1 - cos(animation-tick() / 2000ms * 360deg)) / 2;
-        background: Palette.accent;
-    }
-}
-
 export component DownloadProgress inherits Rectangle {
     in property <int> percent;
+    accessible-role: progress-indicator;
+    accessible-label: I18n.t("模型下载", "Model download");
+    accessible-value: root.percent + "%";
     height: 4px; border-radius: 2px; background: Palette.line;
     Rectangle {
-        width: root.percent < 0 ? parent.width / 3 : parent.width * clamp(root.percent, 0, 100) / 100;
-        x: root.percent < 0 ? (parent.width - self.width) * (1 - cos(animation-tick() / 2s * 360deg)) / 2 : 0px;
+        width: parent.width * clamp(root.percent, 0, 100) / 100;
+        x: 0px;
         height: parent.height; border-radius: 2px; background: Palette.accent;
-        animate width { duration: 180ms; easing: ease-out; }
     }
 }
 
@@ -523,7 +728,8 @@ export component WorkbenchText inherits Rectangle {
             content-width: self.visible-width;
             content-height: max(self.visible-height, input.preferred-height);
             input := TextInput {
-                width: scroller.visible-width;
+                x: 0px;
+                width: max(1px, scroller.visible-width - 14px);
                 height: scroller.content-height;
                 vertical-alignment: top;
                 single-line: false;
@@ -547,7 +753,14 @@ export component WorkbenchText inherits Rectangle {
             }
         }
     }
+    if input.has-focus: Rectangle {
+        x: -5px; y: -5px; width: parent.width + 10px; height: parent.height + 10px;
+        border-radius: Metrics.r-sm;
+        border-width: 1px;
+        border-color: Palette.accent;
+    }
     if root.text == "" && input.preedit-text == "": Hint {
+        x: 0px; y: 0px; width: max(1px, parent.width - 14px);
         text: root.placeholder;
         vertical-alignment: top;
         font-size: Metrics.section-type;

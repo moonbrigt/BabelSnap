@@ -5,22 +5,27 @@ use std::{
 };
 
 use bs_core::{
-    CoreError, ModelAsset, ModelKind, ModuleId, OcrResult,
+    CoreError, ModelAsset, ModelKind, ModelPoolState, ModuleId, OcrResult,
     catalog::{
         RAPID_DEFAULT, RAPID_MULTILANG, RAPID_V5_SERVER, RAPID_V6_MEDIUM, WINDOWS_NATIVE_OCR,
         WINDOWS_NATIVE_OCR_NAME,
     },
     validate_image_payload,
 };
+#[cfg(windows)]
+use bs_platform::WindowsNativeOcr;
 use bs_platform::{
-    CapturedFrame, NativeOcr, PlatformBundle,
-    diagnostics::{ErrorCode, Operation, OperationKind},
+    CapturedFrame,
+    diagnostics::{ErrorCode, Operation, OperationKind, Stage},
 };
+#[cfg(not(windows))]
+use bs_platform::{NativeOcr, PlatformBundle};
 use bs_providers::{
     ModelTestResult, ProviderError, TranslationHttpClient,
     ocr::{RemoteOcrContext, RemoteOcrEngines},
 };
 use bs_storage::{JsonSettingsStore, SecretStore, StorageError};
+use tokio::sync::{Semaphore, oneshot};
 
 use crate::{RapidOcrSlot, encode_frame, probe_png};
 
@@ -75,11 +80,90 @@ const LOCAL: [(&str, LocalEngine); 5] = [
     (WINDOWS_NATIVE_OCR, LocalEngine::Native),
 ];
 
+/// The OCR destination selected for a translation at submission. Keep the
+/// complete model configuration, including the endpoint, but no credentials.
+#[derive(Clone)]
+pub struct TranslationOcrTarget {
+    module: ModuleId,
+    asset: Arc<ModelAsset>,
+    language: String,
+    follows_default: bool,
+    for_translation: bool,
+}
+
+impl TranslationOcrTarget {
+    pub fn capture(pool: &ModelPoolState, module: ModuleId) -> Option<Self> {
+        pool.resolve_module_translation(module)?;
+        if pool.bindings().get(&module)?.capture_mode != bs_core::CaptureTranslationMode::Ocr {
+            return None;
+        }
+        Self::from_module(pool, module, true)
+    }
+
+    fn from_module(pool: &ModelPoolState, module: ModuleId, for_translation: bool) -> Option<Self> {
+        let resolved = pool.resolve_module_ocr(module)?;
+        Some(Self {
+            module,
+            asset: Arc::new(resolved.asset.clone()),
+            language: pool.bindings().get(&module)?.source_language.clone(),
+            follows_default: resolved.follows_default,
+            for_translation,
+        })
+    }
+
+    pub fn verify(&self, store: &JsonSettingsStore) -> Result<(), ProviderError> {
+        let pool = self.current_pool(store)?;
+        self.validate(&pool).map_err(|_| changed_target())
+    }
+
+    fn current_pool(&self, store: &JsonSettingsStore) -> Result<ModelPoolState, StorageError> {
+        if self.for_translation {
+            store.pool_for_translation(self.module)
+        } else {
+            store.pool()
+        }
+    }
+
+    fn validate(&self, pool: &ModelPoolState) -> Result<(), StorageError> {
+        let binding = pool.resolve_module_ocr(self.module);
+        if !binding.is_some_and(|binding| {
+            binding.asset == self.asset.as_ref()
+                && binding.follows_default == self.follows_default
+                && (!self.for_translation
+                    || pool.bindings()[&self.module].capture_mode
+                        == bs_core::CaptureTranslationMode::Ocr)
+                && pool.bindings()[&self.module].source_language == self.language
+        }) {
+            return Err(CoreError::InvalidBinding.into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Request<'a> {
+    Module(ModuleId),
+    Translation(&'a TranslationOcrTarget),
+    Model(&'a str),
+}
+
+impl Request<'_> {
+    fn module(self) -> Option<ModuleId> {
+        match self {
+            Self::Module(id) => Some(id),
+            Self::Translation(target) => Some(target.module),
+            Self::Model(_) => None,
+        }
+    }
+}
+
 pub struct OcrPoolRouter {
     store: Arc<JsonSettingsStore>,
     secrets: Arc<SecretStore>,
     remote: RemoteOcrEngines,
     rapid: RapidOcrSlot,
+    native_slots: Arc<Semaphore>,
+    recent: crate::recent::RecentFrame,
 }
 
 impl OcrPoolRouter {
@@ -94,6 +178,10 @@ impl OcrPoolRouter {
             secrets,
             remote: RemoteOcrEngines::new(http),
             rapid,
+            // Allow a second request while an abandoned OS call finishes, but bound
+            // concurrent decoders, contrast patches and scaled native bitmaps.
+            native_slots: Arc::new(Semaphore::new(2)),
+            recent: Default::default(),
         }
     }
 
@@ -126,8 +214,7 @@ impl OcrPoolRouter {
         image_bytes: &[u8],
     ) -> Result<OcrResult, ProviderError> {
         self.recognize_inner(
-            None,
-            Some(module_id),
+            Request::Module(module_id),
             "auto",
             ImageInput::Encoded(image_bytes),
         )
@@ -139,8 +226,47 @@ impl OcrPoolRouter {
         module_id: ModuleId,
         frame: Arc<CapturedFrame>,
     ) -> Result<OcrResult, ProviderError> {
-        self.recognize_inner(None, Some(module_id), "auto", ImageInput::Frame(frame))
+        self.recognize_inner(Request::Module(module_id), "auto", ImageInput::Frame(frame))
             .await
+    }
+
+    /// Explicit text extraction uses the chosen OCR even in vision mode.
+    /// Revalidate the exact destination before any remote transmission.
+    pub async fn recognize_submitted_frame(
+        &self,
+        module: ModuleId,
+        frame: Arc<CapturedFrame>,
+        submitted: &ModelPoolState,
+    ) -> Result<OcrResult, ProviderError> {
+        let target = TranslationOcrTarget::from_module(submitted, module, false)
+            .ok_or(CoreError::InvalidBinding)?;
+        self.recognize_frame_for_translation(&target, frame).await
+    }
+
+    pub async fn recognize_for_translation(
+        &self,
+        target: &TranslationOcrTarget,
+        image_bytes: &[u8],
+    ) -> Result<OcrResult, ProviderError> {
+        self.recognize_inner(
+            Request::Translation(target),
+            "auto",
+            ImageInput::Encoded(image_bytes),
+        )
+        .await
+    }
+
+    pub async fn recognize_frame_for_translation(
+        &self,
+        target: &TranslationOcrTarget,
+        frame: Arc<CapturedFrame>,
+    ) -> Result<OcrResult, ProviderError> {
+        self.recognize_inner(
+            Request::Translation(target),
+            "auto",
+            ImageInput::Frame(frame),
+        )
+        .await
     }
 
     pub async fn recognize_with_model(
@@ -150,8 +276,7 @@ impl OcrPoolRouter {
         image_bytes: &[u8],
     ) -> Result<OcrResult, ProviderError> {
         self.recognize_inner(
-            Some(model_id),
-            None,
+            Request::Model(model_id),
             language,
             ImageInput::Encoded(image_bytes),
         )
@@ -186,6 +311,7 @@ impl OcrPoolRouter {
     }
 
     pub async fn unload_local(&self) {
+        self.recent.clear();
         self.rapid.unload().await;
     }
 
@@ -195,16 +321,18 @@ impl OcrPoolRouter {
 
     async fn recognize_inner(
         &self,
-        id: Option<&str>,
-        module: Option<ModuleId>,
+        request: Request<'_>,
         language: &str,
         image: ImageInput<'_>,
     ) -> Result<OcrResult, ProviderError> {
         let started = Instant::now();
+        let module = request.module();
         let mut diagnostics = Operation::start(OperationKind::Ocr, module, started);
-        let result = self
-            .recognize_image(id, module, language, &image, started, &mut diagnostics)
-            .await;
+        let result = bs_providers::with_trace(
+            bs_providers::current_trace(),
+            self.recognize_image(request, language, &image, started, &mut diagnostics),
+        )
+        .await;
         if let Some(mut diagnostics) = diagnostics {
             let outcome = match &result {
                 Ok(result) => {
@@ -224,8 +352,7 @@ impl OcrPoolRouter {
 
     async fn recognize_image(
         &self,
-        id: Option<&str>,
-        module: Option<ModuleId>,
+        request: Request<'_>,
         language: &str,
         image: &ImageInput<'_>,
         started: Instant,
@@ -234,9 +361,20 @@ impl OcrPoolRouter {
         let meta = image.metadata()?;
         let store = self.store.clone();
         let secrets = self.secrets.clone();
-        let id = id.map(str::to_owned);
+        let module = request.module();
+        let (id, expected) = match request {
+            Request::Model(id) => (Some(id.to_owned()), None),
+            Request::Module(_) => (None, None),
+            Request::Translation(target) => (None, Some(target.clone())),
+        };
         let resolve = move || -> Result<(ModelAsset, String, bool), StorageError> {
-            let pool = store.pool()?;
+            let pool = if let Some(target) = &expected {
+                let pool = target.current_pool(&store)?;
+                target.validate(&pool)?;
+                pool
+            } else {
+                store.pool()?
+            };
             let (asset, language, allow_fallback) = if let Some(id) = id.as_deref() {
                 (pool.asset(id)?, "auto", false)
             } else {
@@ -251,10 +389,12 @@ impl OcrPoolRouter {
                     } else {
                         pool.bindings()[&module].source_language.as_str()
                     },
-                    module != ModuleId::SilentOcr || resolved.follows_default,
+                    module != ModuleId::SilentOcr
+                        || pool.bindings()[&module].allow_native_fallback
+                        || resolved.follows_default,
                 )
             };
-            if asset.kind != ModelKind::Ocr {
+            if asset.kind != ModelKind::Ocr || !bs_core::ProviderRegistry::supports_asset(asset) {
                 return Err(CoreError::UnknownProvider.into());
             }
             Ok((asset.clone(), language.into(), allow_fallback))
@@ -276,7 +416,13 @@ impl OcrPoolRouter {
                 Ok((current, language, allow_fallback, None, Some(credentials)))
             })
             .await
-            .map_err(|_| worker_error())??;
+            .map_err(|_| worker_error())?
+            .map_err(|error| match (&request, &error) {
+                (Request::Translation(_), StorageError::Domain(CoreError::InvalidBinding)) => {
+                    changed_target()
+                }
+                _ => error.into(),
+            })?;
         let language = if module.is_some() {
             &bound_language
         } else {
@@ -287,15 +433,37 @@ impl OcrPoolRouter {
         }
         let mut engine_id = asset.id.clone();
         let mut engine_name = asset.name.clone();
-        let lines = match local {
+        // Re-resolve bindings and validate image metadata on every request.
+        // No encoded files, silent OCR, remote engines, or fallback results are reused.
+        let reusable = match (image, module, local) {
+            (ImageInput::Frame(frame), Some(ModuleId::Capture), Some(engine)) => {
+                Some((frame, engine))
+            }
+            _ => None,
+        };
+        if let Some((frame, engine)) = reusable
+            && let Some(mut cached) = self.recent.lookup(frame, &asset, language)
+            && (matches!(engine, LocalEngine::Native) || self.rapid.extension_files_present(&asset))
+        {
+            bs_providers::current_trace().step(Stage::OcrReused);
+            cached.latency_ms = elapsed_ms(started);
+            return Ok(cached);
+        }
+        let mut session = None;
+        let (lines, word_pairs) = match local {
             Some(LocalEngine::RapidOcr) => {
                 let result = match image {
                     ImageInput::Encoded(bytes) => {
                         self.rapid.recognize(&asset, bytes.to_vec()).await
                     }
-                    ImageInput::Frame(frame) => {
-                        self.rapid.recognize_frame(&asset, frame.clone()).await
-                    }
+                    ImageInput::Frame(frame) => self
+                        .rapid
+                        .recognize_frame_watched(&asset, frame.clone())
+                        .await
+                        .map(|(lines, status)| {
+                            session = Some(status);
+                            lines
+                        }),
                 };
                 match result {
                     Err(error @ ProviderError::NotInstalled(_)) if allow_fallback => {
@@ -307,9 +475,9 @@ impl OcrPoolRouter {
                         if let Some(diagnostics) = diagnostics {
                             diagnostics.native_ocr();
                         }
-                        recognize_native(image, language).await?
+                        recognize_native(&self.native_slots, image, language).await?
                     }
-                    result => result?,
+                    result => (result?, Vec::new()),
                 }
             }
             Some(LocalEngine::Native) => {
@@ -317,11 +485,17 @@ impl OcrPoolRouter {
                     engine_id = WINDOWS_NATIVE_OCR.into();
                     engine_name = WINDOWS_NATIVE_OCR_NAME.into();
                 }
-                recognize_native(image, language).await?
+                recognize_native(&self.native_slots, image, language).await?
             }
             None => {
                 let (bytes, mime_type) = image.remote_payload(meta.mime_type).await?;
-                self.remote
+                // Encoding a frame can yield. Recheck the live binding just
+                // before dispatch, then use only the already validated asset.
+                if let Request::Translation(target) = request {
+                    target.verify(&self.store)?;
+                }
+                let lines = self
+                    .remote
                     .recognize(&RemoteOcrContext {
                         asset: &asset,
                         secrets: credentials.as_deref().ok_or(CoreError::UnknownProvider)?,
@@ -330,18 +504,71 @@ impl OcrPoolRouter {
                         image_width: meta.width,
                         image_height: meta.height,
                     })
-                    .await?
+                    .await?;
+                (lines, Vec::new())
             }
         };
-        let (lines, full_text) = bs_core::reading_order(lines);
-        Ok(OcrResult {
+        let layout = Instant::now();
+        let (lines, full_text) = layout_page(bs_core::OcrPage::new(lines), image, meta).await?;
+        bs_providers::current_trace().duration(Stage::OcrLayout, layout.elapsed());
+        let result = OcrResult {
             lines,
+            word_pairs,
             full_text,
             engine_id,
             engine_name,
             latency_ms: elapsed_ms(started),
-        })
+        };
+        if let Some((frame, _)) = reusable {
+            self.recent.save(frame, asset, language, session, &result);
+        }
+        Ok(result)
     }
+}
+
+async fn layout_page(
+    page: bs_core::OcrPage,
+    input: &ImageInput<'_>,
+    meta: bs_core::ImagePayloadMeta,
+) -> Result<(Vec<bs_core::OcrLine>, String), ProviderError> {
+    if !page.needs_pixels() {
+        return Ok(page.finish(None));
+    }
+    let bytes = match input {
+        ImageInput::Frame(frame) => {
+            return Ok(page.finish(Some((frame.width, frame.height, &frame.rgba))));
+        }
+        // A second decode is only worthwhile for a plausible gutter.
+        // Cap additional decoded storage for large document pages.
+        ImageInput::Encoded(_) if u64::from(meta.width) * u64::from(meta.height) > 16_777_216 => {
+            return Ok(page.finish(None));
+        }
+        ImageInput::Encoded(bytes) => bytes.to_vec(),
+    };
+    tokio::task::spawn_blocking(move || {
+        let pixels = layout_pixels(&bytes, meta);
+        // A provider can recognize formats the local decoder cannot.
+        // Keep its original row order in that case.
+        page.finish(
+            pixels
+                .as_ref()
+                .map(|img| (img.width(), img.height(), img.as_raw().as_slice())),
+        )
+    })
+    .await
+    .map_err(|_| worker_error())
+}
+
+fn layout_pixels(bytes: &[u8], meta: bs_core::ImagePayloadMeta) -> Option<image::RgbaImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(meta.width);
+    limits.max_image_height = Some(meta.height);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    Some(reader.decode().ok()?.into_rgba8())
 }
 
 // A BMP file and a capture of its pixels must both be usable by PNG-based
@@ -374,37 +601,102 @@ async fn remote_payload<'a>(
 }
 
 async fn recognize_native(
+    slots: &Arc<Semaphore>,
     image: &ImageInput<'_>,
     language: &str,
-) -> Result<Vec<bs_core::OcrLine>, ProviderError> {
+) -> Result<(Vec<bs_core::OcrLine>, Vec<bs_core::OcrWordPair>), ProviderError> {
     let language = language.to_owned();
-    let work: tokio::task::JoinHandle<Result<_, ProviderError>> = match image {
+    let result = match image {
         ImageInput::Encoded(bytes) => {
-            let bytes = bytes.to_vec();
-            tokio::task::spawn_blocking(move || {
-                Ok(PlatformBundle.recognize_image(&bytes, &language))
-            })
+            native_worker(
+                slots,
+                || bytes.to_vec(),
+                move |bytes| {
+                    #[cfg(windows)]
+                    let result = match native_patch(&bytes) {
+                        Some(patch) => WindowsNativeOcr.frame_with_words(&patch, &language),
+                        None => WindowsNativeOcr.image_with_words(&bytes, &language),
+                    };
+                    #[cfg(not(windows))]
+                    let result = PlatformBundle.recognize_image(&bytes, &language);
+                    Ok(result)
+                },
+            )
+            .await?
         }
         ImageInput::Frame(frame) => {
-            let frame = frame.clone();
-            tokio::task::spawn_blocking(move || {
-                #[cfg(windows)]
-                let result = PlatformBundle.recognize_frame(&frame, &language);
-                #[cfg(not(windows))]
-                let result = PlatformBundle.recognize_image(&encode_frame(&frame)?, &language);
-                Ok(result)
-            })
+            native_worker(
+                slots,
+                || frame.clone(),
+                move |frame| {
+                    #[cfg(windows)]
+                    let result = {
+                        let patch =
+                            crate::contrast::enhance(frame.width, frame.height, &frame.rgba);
+                        WindowsNativeOcr
+                            .frame_with_words(patch.as_ref().unwrap_or(&frame), &language)
+                    };
+                    #[cfg(not(windows))]
+                    let result = PlatformBundle.recognize_image(&encode_frame(&frame)?, &language);
+                    Ok(result)
+                },
+            )
+            .await?
         }
     };
-    work.await
-        .map_err(|_| worker_error())??
-        .map_err(|error| match error {
-            bs_platform::PlatformError::Unavailable(message)
-            | bs_platform::PlatformError::Unsupported(message) => {
-                ProviderError::NotInstalled(message.into())
-            }
-            _ => worker_error(),
-        })
+    #[cfg(not(windows))]
+    let result = result.map(|lines| (lines, Vec::new()));
+    result.map_err(|error| match error {
+        bs_platform::PlatformError::Unavailable(message)
+        | bs_platform::PlatformError::Unsupported(message) => {
+            ProviderError::NotInstalled(message.into())
+        }
+        _ => worker_error(),
+    })
+}
+
+async fn native_worker<I: Send + 'static, T: Send + 'static>(
+    slots: &Arc<Semaphore>,
+    copy_input: impl FnOnce() -> I,
+    recognize: impl FnOnce(I) -> Result<T, ProviderError> + Send + 'static,
+) -> Result<T, ProviderError> {
+    let trace = bs_providers::current_trace();
+    let queued = Instant::now();
+    let permit = slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| worker_error())?;
+    let input = copy_input();
+    let (reply, result) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        // Dropping the caller cannot stop an active OS call. Keep its slot until
+        // the call returns, and skip queued work if the caller already left.
+        let _permit = permit;
+        if reply.is_closed() {
+            return;
+        }
+        trace.duration(Stage::OcrModelQueue, queued.elapsed());
+        let started = Instant::now();
+        let outcome = recognize(input);
+        trace.duration(Stage::OcrInfer, started.elapsed());
+        let _ = reply.send(outcome);
+    });
+    result.await.map_err(|_| worker_error())?
+}
+
+#[cfg(windows)]
+fn native_patch(bytes: &[u8]) -> Option<CapturedFrame> {
+    let meta = validate_image_payload(bytes).ok()?;
+    if meta.mime_type != "image/png" || !crate::contrast::candidate(meta.width, meta.height) {
+        return None;
+    }
+    let image = layout_pixels(bytes, meta)?;
+    crate::contrast::enhance(image.width(), image.height(), image.as_raw())
+}
+
+fn changed_target() -> ProviderError {
+    ProviderError::Validation("OCR 设置已更改或待确认，请确认识别服务后重新提交".into())
 }
 
 fn worker_error() -> ProviderError {
@@ -417,9 +709,94 @@ fn elapsed_ms(started: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{CapturedFrame, ImageInput, remote_payload};
+    use super::{CapturedFrame, ImageInput, native_worker, remote_payload};
     use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
-    use std::io::Cursor;
+    use std::{io::Cursor, sync::Arc};
+    use tokio::sync::{Semaphore, oneshot};
+
+    async fn bounded<F: Future>(work: F) -> F::Output {
+        tokio::time::timeout(std::time::Duration::from_secs(10), work)
+            .await
+            .expect("native OCR worker did not release its slot or respond")
+    }
+
+    #[tokio::test]
+    async fn cancelled_native_call_keeps_its_slot_until_the_os_returns() {
+        let slots = Arc::new(Semaphore::new(2));
+        let (started, ready) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        let mut first = Box::pin(native_worker(
+            &slots,
+            || (),
+            move |()| {
+                started.send(()).unwrap();
+                wait.blocking_recv().unwrap();
+                Ok(())
+            },
+        ));
+        tokio::select! {
+            result = &mut first => panic!("unexpected completion: {result:?}"),
+            result = bounded(ready) => result.unwrap(),
+        }
+        drop(first);
+        assert_eq!(slots.available_permits(), 1);
+
+        // A retry can use the other slot. Further callers must wait before copying.
+        let other = slots.try_acquire().unwrap();
+        let frame = Arc::new(vec![1u8; 4096]);
+        let mut retry = Box::pin(native_worker(&slots, || frame.clone(), Ok));
+        tokio::select! {
+            biased;
+            result = &mut retry => panic!("retry bypassed the limit: {result:?}"),
+            () = std::future::ready(()) => (),
+        }
+        assert_eq!(Arc::strong_count(&frame), 1);
+        drop(retry);
+        drop(other);
+        assert_eq!(bounded(native_worker(&slots, || 17, Ok)).await.unwrap(), 17);
+        release.send(()).unwrap();
+        let _all = bounded(slots.acquire_many(2)).await.unwrap();
+        assert_eq!(Arc::strong_count(&frame), 1);
+    }
+
+    #[test]
+    fn cancelled_native_work_in_the_blocking_queue_skips_inference() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let slots = Arc::new(Semaphore::new(1));
+            let (release, wait) = oneshot::channel();
+            let (started, ready) = oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.blocking_recv().unwrap();
+            });
+            bounded(ready).await.unwrap();
+            let (ran, observed) = oneshot::channel();
+            let mut queued = Box::pin(native_worker(
+                &slots,
+                || (),
+                move |()| {
+                    ran.send(()).unwrap();
+                    Ok(())
+                },
+            ));
+            tokio::select! {
+                biased;
+                result = &mut queued => panic!("unexpected completion: {result:?}"),
+                () = std::future::ready(()) => (),
+            }
+            assert_eq!(slots.available_permits(), 0);
+            drop(queued);
+            release.send(()).unwrap();
+            bounded(blocker).await.unwrap();
+            assert!(bounded(observed).await.is_err());
+            assert_eq!(bounded(native_worker(&slots, || 21, Ok)).await.unwrap(), 21);
+        });
+    }
 
     #[tokio::test]
     async fn remote_capture_converts_rgba_to_lossless_png() {

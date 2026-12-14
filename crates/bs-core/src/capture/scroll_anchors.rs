@@ -1,4 +1,4 @@
-use super::{FrameView, ScrollMatchOutcome};
+use super::{AnchorConflict, FrameView, ScrollMatchOutcome};
 use std::{
     collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::Hasher,
@@ -7,7 +7,7 @@ use std::{
 
 // Several separated edges distinguish lettering or image detail from the
 // two sides of a bubble. A rounded, antialiased corner alone is not evidence.
-fn detailed(row: &[u8]) -> bool {
+pub(super) fn detailed(row: &[u8]) -> bool {
     let pixels = row.as_chunks::<4>().0;
     let mut edges = 0;
     let mut next = 1;
@@ -50,18 +50,30 @@ struct Rows<'a> {
     hashes: Vec<u64>,
 }
 
+// The hash proposes candidates only. Verify every byte of the overlapping
+// rows before accepting one. Four independent accumulators avoid serializing
+// the entire width of a high-resolution capture through a general-purpose hash.
+fn fingerprint(row: &[u8]) -> u64 {
+    let (blocks, tail) = row.as_chunks::<32>();
+    let mut lanes = [0u64; 4];
+    for block in blocks {
+        for (lane, part) in lanes.iter_mut().zip(block.as_chunks::<8>().0) {
+            *lane = (*lane ^ u64::from_ne_bytes(*part)).wrapping_mul(0x9e3779b185ebca87);
+        }
+    }
+    let mut hash = DefaultHasher::new();
+    for lane in lanes {
+        hash.write_u64(lane);
+    }
+    hash.write(tail);
+    hash.finish()
+}
+
 impl<'a> Rows<'a> {
     fn new(frame: FrameView<'a>, span: &Range<usize>) -> Self {
         let bytes = span.start * 4..span.end * 4;
         let pixels: Vec<_> = frame.rows().map(|row| &row[bytes.clone()]).collect();
-        let hashes = pixels
-            .iter()
-            .map(|row| {
-                let mut hash = DefaultHasher::new();
-                hash.write(row);
-                hash.finish()
-            })
-            .collect();
+        let hashes = pixels.iter().map(|row| fingerprint(row)).collect();
         Self { pixels, hashes }
     }
 }
@@ -73,19 +85,20 @@ pub(super) fn exact(
     next: FrameView<'_>,
     span: &Range<usize>,
     known: Option<&Range<usize>>,
-) -> Option<Match> {
+) -> Result<Option<Match>, AnchorConflict> {
     if previous.format != next.format {
-        return None;
+        return Ok(None);
     }
     let a = Rows::new(previous, span);
     let b = Rows::new(next, span);
     let h = a.hashes.len();
+    let resolve = |result: Option<Match>, body: &Range<usize>| match result {
+        Some((ScrollMatchOutcome::NoOverlap, _)) => Err(AnchorConflict::MultipleOffsets),
+        Some(found) => Ok(Some(found)),
+        None => Ok(stable_columns(previous, next, span, body)),
+    };
     if let Some(body) = known {
-        return if a.pixels[body.clone()] == b.pixels[body.clone()] {
-            Some((ScrollMatchOutcome::Stationary, None))
-        } else {
-            search(&a, &b, body.clone())
-        };
+        return resolve(search_region(&a, &b, body), body);
     }
     let fixed_top = a
         .hashes
@@ -94,7 +107,7 @@ pub(super) fn exact(
         .take_while(|(p, q)| p == q)
         .count();
     if fixed_top == h {
-        return Some((ScrollMatchOutcome::Stationary, None));
+        return Ok((a.pixels == b.pixels).then_some((ScrollMatchOutcome::Stationary, None)));
     }
     let fixed_bottom = a
         .hashes
@@ -106,10 +119,23 @@ pub(super) fn exact(
     // Limit provisional chrome so that white gaps touching either edge cannot
     // remove all the moving content from the search.
     let detected = fixed_top.min(h / 3)..h - fixed_bottom.min(h / 3);
-    search(&a, &b, detected)
+    resolve(search(&a, &b, detected.clone(), Purpose::Place), &detected)
 }
 
-fn search(a: &Rows<'_>, b: &Rows<'_>, body: Range<usize>) -> Option<Match> {
+fn search_region(a: &Rows<'_>, b: &Rows<'_>, body: &Range<usize>) -> Option<Match> {
+    if a.pixels[body.clone()] == b.pixels[body.clone()] {
+        Some((ScrollMatchOutcome::Stationary, None))
+    } else {
+        search(a, b, body.clone(), Purpose::Place)
+    }
+}
+
+enum Purpose {
+    Place,
+    CheckConflict,
+}
+
+fn search(a: &Rows<'_>, b: &Rows<'_>, body: Range<usize>, purpose: Purpose) -> Option<Match> {
     let h = a.hashes.len();
     let mut locations = HashMap::<u64, Vec<usize>>::new();
     for y in body.clone() {
@@ -126,7 +152,6 @@ fn search(a: &Rows<'_>, b: &Rows<'_>, body: Range<usize>) -> Option<Match> {
         }
     }
     let mut found = None;
-    let (mut best, mut runner_up) = (0usize, 0usize);
     for (index, count) in votes.into_iter().enumerate() {
         let signed = index as i32 - h as i32;
         let dy = signed.unsigned_abs() as usize;
@@ -148,9 +173,6 @@ fn search(a: &Rows<'_>, b: &Rows<'_>, body: Range<usize>) -> Option<Match> {
         }
         let start = moving.start;
         let end = moving.end - dy;
-        if end - start < (h / 5).min(64) {
-            continue;
-        }
         // Require distinct row transitions, including vertical contrast on pages
         // made of horizontal lines. A single flat strip is never an anchor.
         let evidence = q.hashes[start..end]
@@ -161,18 +183,33 @@ fn search(a: &Rows<'_>, b: &Rows<'_>, body: Range<usize>) -> Option<Match> {
         if evidence < 4 || !has_detail(q.pixels[start..end].iter().copied()) {
             continue;
         }
+        // A short, narrow overlap may disprove another pane's shift. It must
+        // never supply a positive placement without two independent halves.
+        if matches!(purpose, Purpose::Place) && end - start < (h / 5).min(64) {
+            // Fast gestures can leave only part of one line. Never lower the
+            // floor for a single corner, caret, or narrow changing column.
+            let rows = &q.pixels[start..end];
+            let mid = rows[0].len() / 8 * 4;
+            if mid < 16 * 4
+                || evidence < 8
+                || !has_detail(rows.iter().map(|row| &row[..mid]))
+                || !has_detail(rows.iter().map(|row| &row[mid..]))
+            {
+                continue;
+            }
+        }
         if !p.pixels[start + dy..end + dy]
             .iter()
             .eq(&q.pixels[start..end])
         {
             continue;
         }
-        if evidence <= best {
-            runner_up = runner_up.max(evidence);
-            continue;
+        // Both offsets passed the detail checks (including the stricter
+        // short-overlap test) and agree byte for byte. More transitions in
+        // the longer overlap do not disprove the second possible direction.
+        if matches!(purpose, Purpose::CheckConflict) || found.is_some() {
+            return Some((ScrollMatchOutcome::NoOverlap, None));
         }
-        runner_up = best;
-        best = evidence;
         let seam = moving.end - dy;
         let (prev, next) = if signed > 0 {
             (seam + dy, seam)
@@ -189,11 +226,124 @@ fn search(a: &Rows<'_>, b: &Rows<'_>, body: Range<usize>) -> Option<Match> {
             Some(moving),
         ));
     }
-    // Repeating rows offer the same set of transitions at multiple offsets.
-    // A clipped rounded corner offers fewer distinct transitions than its numbered message.
-    if runner_up > 0 && best < runner_up + (runner_up / 3).max(3) {
-        Some((ScrollMatchOutcome::NoOverlap, None))
-    } else {
-        found
+    found
+}
+
+/// A floating control or late tile can change a localized part of every
+/// candidate seam. Require independent agreements on both sides, then check
+/// the entire overlap outside a single compact group of changing columns.
+fn stable_columns(
+    previous: FrameView<'_>,
+    next: FrameView<'_>,
+    span: &Range<usize>,
+    body: &Range<usize>,
+) -> Option<Match> {
+    const COUNT: usize = 6;
+    if previous.format != next.format || span.len() < COUNT * 24 || body.len() < 48 {
+        return None;
     }
+    let bands = std::array::from_fn::<_, COUNT, _>(|i| {
+        span.start + i * span.len() / COUNT..span.start + (i + 1) * span.len() / COUNT
+    });
+    let mut shift = None;
+    let mut common = 0..previous.height as usize;
+    let mut confirmed = [false; COUNT];
+    for (i, band) in bands.iter().enumerate() {
+        if let Some((
+            ScrollMatchOutcome::Matched {
+                seam_in_prev,
+                seam_in_next,
+                ..
+            },
+            Some(verified),
+        )) = search_region(&Rows::new(previous, band), &Rows::new(next, band), body)
+        {
+            let delta = seam_in_prev as i32 - seam_in_next as i32;
+            if shift.replace(delta).is_some_and(|other| other != delta) {
+                return Some((ScrollMatchOutcome::NoOverlap, None));
+            }
+            common.start = common.start.max(verified.start);
+            common.end = common.end.min(verified.end);
+            confirmed[i] = true;
+        }
+    }
+    let delta = shift?;
+    let dy = delta.unsigned_abs() as usize;
+    let (above, below) = if delta > 0 {
+        (previous, next)
+    } else {
+        (next, previous)
+    };
+    let mut changed = 0..0;
+    for (i, band) in bands.iter().enumerate() {
+        let cols = band.start * 4..band.end * 4;
+        if (common.start..common.end - dy)
+            .any(|y| above.row(y + dy)[cols.clone()] != below.row(y)[cols.clone()])
+        {
+            if changed.is_empty() {
+                changed.start = i;
+            }
+            changed.end = i + 1;
+        }
+    }
+    if changed.is_empty()
+        || changed.len() > 2
+        || !confirmed[..changed.start].contains(&true)
+        || !confirmed[changed.end..].contains(&true)
+    {
+        return None;
+    }
+    let end = common.end - dy;
+    // Verify the actual bounds of the moving tile. A center pane can straddle
+    // bands and share periodic separators with stationary side panels.
+    let cols = bands[changed.start].start * 4..bands[changed.end - 1].end * 4;
+    let (mut left, mut right) = (cols.len(), 0);
+    let (mut aligned, mut run, mut longest) = (0usize, 0usize, 0usize);
+    for y in common.start..end {
+        let a = &above.row(y + dy)[cols.clone()];
+        let b = &below.row(y)[cols.clone()];
+        if a == b {
+            aligned += 1;
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+            let different = |(p, q): (&u8, &u8)| p != q;
+            if let Some(first) = a.iter().zip(b).position(different) {
+                left = left.min(first);
+            }
+            if let Some(last) = a.iter().zip(b).rposition(different) {
+                right = right.max(last + 1);
+            }
+        }
+    }
+    if aligned * 5 < end - common.start || longest < 4 {
+        return Some((ScrollMatchOutcome::NoOverlap, None));
+    }
+    let interior = (cols.start + left) / 4..(cols.start + right).div_ceil(4);
+    // Even a narrow column can carry its own detailed vertical sequence.
+    if !interior.is_empty() {
+        let a = Rows::new(previous, &interior);
+        let b = Rows::new(next, &interior);
+        if a.pixels[body.clone()] != b.pixels[body.clone()]
+            && search(&a, &b, body.clone(), Purpose::CheckConflict).is_some()
+        {
+            // This span disagrees at delta, but agrees at a different offset.
+            return Some((ScrollMatchOutcome::NoOverlap, None));
+        }
+    }
+    let (prev, next) = if delta > 0 {
+        (common.end, end)
+    } else {
+        (end, common.end)
+    };
+    Some((
+        ScrollMatchOutcome::Matched {
+            shift_px: dy as u32,
+            seam_in_prev: prev as u32,
+            seam_in_next: next as u32,
+            score: 1.0,
+        },
+        Some(common),
+    ))
 }

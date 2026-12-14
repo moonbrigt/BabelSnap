@@ -1,6 +1,44 @@
 import { ActiveBindingInfo } from "../types.slint";
 import { IoFiles, ImageTranslationView, DocumentTranslationView } from "io_files.slint";
-import { I18n, Metrics, Card, ChoiceButton, ActionButton, Badge, PageHeader, TabStrip, SegmentedTab, SettingPicker, WorkbenchText, Divider, SectionTitle, Hint, CopyButton, ActivityStrip } from "../theme.slint";
+import { I18n, Metrics, Card, ChoiceButton, ActionButton, Palette, PageHeader, TabStrip, SegmentedTab, SettingPicker, WorkbenchText, Divider, SectionTitle, Hint, CopyButton } from "../theme.slint";
+
+// A file may use two different services. Keep the processing scope visible
+// even when the service name has to be shortened in a narrow window.
+component FileService inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> scope;
+    in property <string> name;
+    in property <bool> confirm;
+    in property <bool> enabled;
+    callback change();
+    spacing: 8px;
+    cross-axis-alignment: center;
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    VerticalLayout {
+        horizontal-stretch: 1; spacing: 2px;
+        Text {
+            text: root.title + (root.scope == "" || root.scope == root.name || root.confirm ? "" : " · " + root.scope);
+            font-size: Metrics.body-type; font-weight: 600;
+            color: Palette.ink;
+        }
+        Hint {
+            min-width: 0px;
+            text: root.confirm ? I18n.t("待确认", "Needs confirmation")
+                : root.name == "" ? I18n.t("未绑定", "Unassigned") : root.name;
+            wrap: no-wrap; overflow: elide;
+            color: root.confirm ? Palette.warning : Palette.muted;
+        }
+    }
+    ActionButton {
+        label: root.confirm ? I18n.t("重新确认", "Reconfirm") : I18n.t("更换", "Switch");
+        accessible-label: self.label + " · " + root.title;
+        accessible-description: root.confirm ? I18n.t("待确认", "Needs confirmation")
+            : root.scope + " " + root.name;
+        enabled: root.enabled;
+        activated => { root.change(); }
+    }
+}
 
 export component IoTranslateView inherits VerticalLayout {
     in property <ActiveBindingInfo> binding;
@@ -37,8 +75,9 @@ export component IoTranslateView inherits VerticalLayout {
         }
     }
     bar := Rectangle {
+        private property <bool> files: root.active-tab != 0;
         private property <bool> stacked: self.width < languages.preferred-width + models.preferred-width + 12px;
-        height: stacked ? 72px : Metrics.h-md;
+        height: files ? 86px : stacked ? 72px : Metrics.h-md;
         languages := HorizontalLayout {
             x: 0px; y: 0px;
             width: self.preferred-width; height: Metrics.h-md; spacing: 6px;
@@ -54,26 +93,61 @@ export component IoTranslateView inherits VerticalLayout {
                 selected => { root.set-target(self.current-index); }
             }
         }
+        if root.active-tab == 2: Hint {
+            x: languages.width + 12px; y: 0px;
+            width: max(0px, bar.width - self.x); height: Metrics.h-md;
+            text: I18n.t("PDF 中的图片可能会使用 OCR 识别。", "Images in PDFs may use OCR.");
+            horizontal-alignment: right; vertical-alignment: center;
+        }
         models := HorizontalLayout {
+            visible: !bar.files;
             width: min(bar.width, self.preferred-width); height: Metrics.h-md;
             x: bar.stacked ? 0px : bar.width - self.width; y: bar.stacked ? 40px : 0px;
             spacing: 8px; cross-axis-alignment: center;
-            Badge {
-                max-width: 260px;
-                label: root.binding.unconfirmed ? I18n.t("待确认", "Needs confirmation") : root.binding.translation;
+            if !root.binding.unconfirmed && root.binding.scope != "": Hint {
+                text: root.binding.scope;
+                wrap: no-wrap;
+                vertical-alignment: center;
+            }
+            Text {
+                min-width: 0px; max-width: 238px;
+                color: root.binding.unconfirmed ? Palette.warning : Palette.ink;
+                font-size: Metrics.body-type; font-weight: 500;
+                vertical-alignment: center;
+                overflow: elide;
+                text: root.binding.unconfirmed ? I18n.t("待确认", "Needs confirmation")
+                    : root.binding.translation == "" ? I18n.t("未绑定", "Unassigned") : root.binding.translation;
             }
             ActionButton {
                 label: root.binding.unconfirmed ? I18n.t("重新确认", "Reconfirm") : I18n.t("更换模型", "Switch model");
-                enabled: root.ready;
+                enabled: root.ready && !bar.files;
                 activated => { root.show-models(); }
             }
-            if root.active-tab == 1: ActionButton {
-                max-width: 270px;
-                label: root.binding.ocr == "" ? I18n.t("OCR 模型", "OCR model") : root.binding.ocr;
-                accessible-label: I18n.t("更换 OCR 模型", "Switch OCR model") + " · " + root.binding.ocr;
-                activated => { root.show-ocr-models(); }
+        }
+        if bar.files: HorizontalLayout {
+            x: 0px; y: 44px; height: 42px; width: bar.width;
+            spacing: 16px; cross-axis-alignment: center;
+            FileService {
+                title: I18n.t("文字翻译", "Translation");
+                scope: root.binding.scope;
+                name: root.binding.translation;
+                confirm: root.binding.unconfirmed;
+                enabled: root.ready;
+                change => { root.show-models(); }
+            }
+            Rectangle { width: 1px; height: 32px; background: Palette.line; }
+            FileService {
+                title: I18n.t("图片识别（OCR）", "Image OCR");
+                scope: root.binding.ocr-scope;
+                name: root.binding.ocr;
+                enabled: root.ready;
+                change => { root.show-ocr-models(); }
             }
         }
+    }
+    if root.binding.language-note != "": Hint {
+        text: root.binding.language-note;
+        color: Palette.warning;
     }
     if root.active-tab == 1: ImageTranslationView {
         can-translate: root.ready && !root.binding.unconfirmed;
@@ -97,6 +171,7 @@ export component IoTranslateView inherits VerticalLayout {
                 Divider {}
                 WorkbenchText {
                     text <=> root.source;
+                    text-size: 15px;
                     placeholder: I18n.t("输入或粘贴要翻译的文字", "Type or paste text to translate");
                     field-label: I18n.t("原文", "Source text");
                     edited(text) => { root.source-edited(text); }
@@ -105,7 +180,7 @@ export component IoTranslateView inherits VerticalLayout {
                     alignment: end;
                     ActionButton {
                         label: root.busy ? I18n.t("取消", "Cancel") : I18n.t("翻译", "Translate");
-                        min-width: 84px; large: true; primary: true;
+                        min-width: 88px; large: true; primary: !root.busy;
                         enabled: root.busy || (root.ready && root.count > 0 && !root.binding.unconfirmed);
                         activated => { root.translate(); }
                     }
@@ -114,18 +189,26 @@ export component IoTranslateView inherits VerticalLayout {
         }
         Card {
             horizontal-stretch: 1; preferred-width: 0px;
-            if root.busy: ActivityStrip { width: parent.width - 24px; }
             VerticalLayout {
                 padding: 14px; spacing: 12px;
                 HorizontalLayout {
                     spacing: 8px; cross-axis-alignment: center;
                     SectionTitle { text: I18n.t("译文", "Translation"); horizontal-stretch: 1; }
-                    CopyButton { outlined: true; compact: false; label: I18n.t("复制", "Copy"); enabled: root.translated != ""; copy-requested => { return root.copy(); } }
-                    ActionButton { label: I18n.t("保存", "Save"); enabled: root.translated != ""; activated => { root.save(); } }
+                    CopyButton {
+                        outlined: true; compact: false;
+                        label: I18n.t("复制", "Copy");
+                        enabled: !root.busy && root.translated != "";
+                        feedback-key: root.translated;
+                        copy-requested => { return root.copy(); }
+                    }
+                    ActionButton {
+                        label: I18n.t("保存", "Save"); enabled: !root.busy && root.translated != "";
+                        activated => { root.save(); }
+                    }
                 }
                 Divider {}
                 WorkbenchText {
-                    text: root.translated; read-only: true;
+                    text: root.translated; read-only: true; text-size: 15px;
                     field-label: I18n.t("译文", "Translated text");
                     placeholder: root.busy ? I18n.t("正在翻译…", "Translating…") : I18n.t("译文将显示在这里", "Translation appears here");
                 }

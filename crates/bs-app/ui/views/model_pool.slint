@@ -10,13 +10,13 @@ component ModelRow inherits Rectangle {
     in property <bool> waiting;
     in property <bool> removable-confirm;
     callback select(string);
+    callback explain(string);
     callback configure(string);
     callback test(string);
     callback cancel-test();
     callback remove(string);
     callback files(string);
     background: hover.has-hover ? Palette.canvas : transparent;
-    animate background { duration: 100ms; easing: ease-out; }
     border-radius: 8px;
     hover := TouchArea {}
     HorizontalLayout {
@@ -26,60 +26,79 @@ component ModelRow inherits Rectangle {
             HorizontalLayout {
                 spacing: 6px; alignment: start; cross-axis-alignment: center;
                 SectionTitle { text: root.item.name; wrap: word-wrap; min-width: 0px; }
-                if root.item.badge != "": Badge { label: root.item.badge; }
+                if root.item.badge != "": Badge {
+                    label: root.item.badge;
+                    min-width: min(self.preferred-width, 92px);
+                }
             }
-            Hint { text: root.item.description; }
+            if !root.item.ready: Hint {
+                text: root.item.status;
+                color: Palette.warning;
+            }
+            if root.item.reason != "": Hint {
+                text: root.item.reason;
+                color: Palette.ink;
+            }
+            if root.item.reason == "": Hint { text: root.item.description; }
             if root.item.summary != "": Hint { text: root.item.summary; }
-        }
-        if !root.item.ready: Badge { label: root.item.status;
-            warning: root.item.status == I18n.t("待配置", "Needs setup");
         }
         HorizontalLayout {
             alignment: end; spacing: 4px; cross-axis-alignment: center;
             if root.item.removable: ChoiceButton {
                 label: root.removable-confirm ? I18n.t("确认移除", "Confirm removal") : I18n.t("移除", "Remove");
                 danger: true;
+                accessible-description: root.item.name;
+                enabled: !root.waiting;
                 activated => { root.remove(root.item.id); }
             }
             if root.item.downloadable: ChoiceButton {
                 muted-label: true;
                 label: I18n.t("文件", "Files");
+                accessible-description: root.item.name;
+                enabled: !root.waiting;
                 activated => { root.files(root.item.id); }
             }
             if root.item.configurable: ChoiceButton {
                 muted-label: true;
                 label: I18n.t("配置", "Configure");
+                accessible-description: root.item.name;
+                enabled: !root.waiting;
                 activated => { root.configure(root.item.id); }
+            }
+            if root.binding && !root.item.selectable && root.item.reason != "": ChoiceButton {
+                muted-label: true;
+                label: I18n.t("原因", "Why?");
+                accessible-description: root.item.name + " " + root.item.reason + " " + root.item.status;
+                activated => { root.explain(root.item.name + " · " + root.item.reason); }
             }
             if root.item.testable: ChoiceButton {
                 muted-label: true;
-                label: root.testing ? I18n.t("取消测试", "Cancel test") : I18n.t("测试", "Test");
+                label: root.testing ? I18n.t("取消测试", "Cancel test")
+                    : root.item.image-test ? I18n.t("验证样图", "Test image") : I18n.t("测试", "Test");
                 enabled: root.testing || (!root.waiting && root.item.ready);
+                accessible-description: root.item.name;
                 activated => { if root.testing { root.cancel-test(); } else { root.test(root.item.id); } }
             }
-            if root.item.current && !root.item.needs-confirmation: Badge {
-                label: root.binding ? I18n.t("使用中", "In use") : I18n.t("全局默认", "Global default");
+            if root.binding && root.item.current && !root.item.needs-confirmation: Badge {
+                label: I18n.t("使用中", "In use");
                 accent: true;
             }
-            if !root.item.current || root.item.needs-confirmation: ActionButton {
-                label: !root.binding ? I18n.t("设为全局默认", "Set as default")
-                    : root.item.current ? I18n.t("确认选择", "Confirm choice") : I18n.t("选择", "Select");
+            if root.binding && (!root.item.current || root.item.needs-confirmation): ActionButton {
+                label: root.item.current ? I18n.t("确认选择", "Confirm choice") : I18n.t("选择", "Select");
                 enabled: root.item.selectable && !root.waiting;
+                accessible-description: root.item.name + " " + root.item.reason;
                 activated => { root.select(root.item.id); }
             }
         }
     }
 }
 
-export component ModelPoolView inherits VerticalLayout {
+export component ModelPoolView inherits FocusScope {
     in property <PoolKind> kind;
     in property <bool> binding;
     in property <bool> show-translation;
     in property <bool> show-ocr;
-    in property <bool> follows-default;
-    in property <string> default-translation;
-    in property <string> default-ocr;
-    private property <string> current-default: self.kind == PoolKind.translation ? self.default-translation : self.default-ocr;
+    in property <bool> vision;
     in property <string> module-title;
     in property <[ModelGroup]> groups;
     in property <EditorMode> mode;
@@ -96,6 +115,7 @@ export component ModelPoolView inherits VerticalLayout {
     in property <string> testing;
     in property <string> downloading;
     in property <int> download-percent;
+    private property <string> reason;
     private property <string> confirm-id;
     private property <string> confirm-modules;
 
@@ -111,7 +131,7 @@ export component ModelPoolView inherits VerticalLayout {
     callback fetch(EditValues);
     callback save(EditValues);
     callback discover-local(string, string);
-    callback register(string, string, string);
+    callback register(string, string, string, bool);
     callback test(string);
     callback cancel-test();
     callback choose(string);
@@ -123,191 +143,193 @@ export component ModelPoolView inherits VerticalLayout {
     callback import-file(string, string);
     callback remove-file(string);
 
-    spacing: 12px;
-    PageHeader {
-        title: root.mode == EditorMode.configure ? I18n.t("编辑模型", "Edit model")
-            : root.mode == EditorMode.create ? I18n.t("添加云端模型", "Add cloud model")
-            : root.mode == EditorMode.discover ? I18n.t("接入本机服务", "Connect local server")
-            : root.mode == EditorMode.file && root.editor.id == "" ? I18n.t("导入本地模型", "Import local model")
-            : root.mode == EditorMode.file ? I18n.t("模型文件", "Model files") : I18n.t("模型池", "Model pool");
-        if root.mode != EditorMode.list: ActionButton {
-            label: root.binding ? I18n.t("返回列表", "Back to models") : I18n.t("返回", "Back");
-            enabled: !root.saving;
-            activated => { root.back(); }
+    private property <bool> confirm-file;
+    changed mode => { root.confirm-id = ""; root.confirm-file = false; }
+    focus-on-tab-navigation: false;
+    focus-on-click: false;
+    key-pressed(e) => {
+        if e.text == Key.Escape && (root.confirm-id != "" || root.confirm-file) {
+            root.confirm-id = "";
+            root.confirm-file = false;
+            return accept;
         }
-        if root.binding: ActionButton {
-            label: root.mode == EditorMode.list ? I18n.t("返回", "Back") : I18n.t("返回模块", "Back to module");
-            enabled: !root.saving;
-            activated => { root.close(); }
-        }
+        return reject;
     }
-    if root.mode == EditorMode.list: HorizontalLayout {
-        spacing: 5px;
-        if root.show-translation && root.show-ocr: TabStrip {
-            SegmentedTab {
-                label: I18n.t("翻译模型", "Translation");
-                selected: root.kind == PoolKind.translation;
-                activated => { root.confirm-id = ""; root.change-kind(PoolKind.translation); }
+    VerticalLayout {
+        spacing: 12px;
+        PageHeader {
+            title: root.mode == EditorMode.configure ? I18n.t("编辑模型", "Edit model")
+                : root.mode == EditorMode.create ? I18n.t("添加云端模型", "Add cloud model")
+                : root.mode == EditorMode.discover ? I18n.t("接入本机服务", "Connect local server")
+                : root.mode == EditorMode.file && root.editor.id == "" ? I18n.t("导入本地模型", "Import local model")
+                : root.mode == EditorMode.file ? I18n.t("模型文件", "Model files") : I18n.t("模型池", "Model pool");
+            if root.mode != EditorMode.list: ActionButton {
+                label: root.binding ? I18n.t("返回列表", "Back to models") : I18n.t("返回", "Back");
+                enabled: !root.saving;
+                activated => { root.back(); }
             }
-            SegmentedTab {
-                label: I18n.t("OCR 服务", "OCR");
-                selected: root.kind == PoolKind.ocr;
-                activated => { root.confirm-id = ""; root.change-kind(PoolKind.ocr); }
+            if root.binding: ActionButton {
+                label: root.mode == EditorMode.list ? I18n.t("返回", "Back") : I18n.t("返回模块", "Back to module");
+                enabled: !root.saving;
+                activated => { root.close(); }
             }
         }
-        Rectangle { horizontal-stretch: 1; }
-        ActionButton { label: I18n.t("添加云端模型", "Add cloud model"); activated => { root.create(); } }
-        ActionButton { label: I18n.t("接入本机服务", "Connect local server"); activated => { root.discover(); } }
-        ActionButton { label: I18n.t("导入本地模型", "Import local model"); activated => { root.import-local(); } }
-    }
-    if root.mode == EditorMode.list && root.binding && root.confirm-id == "": Hint {
-        text: I18n.t("当前模块 · ", "Current module · ") + root.module-title;
-    }
-    if root.mode == EditorMode.list && root.confirm-id != "": HorizontalLayout {
-        Hint {
-            text: root.confirm-modules == ""
-                ? I18n.t("再次点击该模型的移除按钮确认。", "Click Confirm removal on the model.")
-                : I18n.t("移除后以下模块将受影响：", "Removing this model affects these modules: ") + root.confirm-modules;
-            color: Palette.warning;
-            horizontal-stretch: 1;
-            vertical-alignment: center;
+        if root.mode == EditorMode.list: bar := Rectangle {
+            private property <bool> stacked: self.width < headings.preferred-width + actions.preferred-width + 8px;
+            height: stacked ? 78px : 38px;
+            headings := HorizontalLayout {
+                x: 0px; y: 0px; height: 38px; width: self.preferred-width;
+                if root.show-translation && root.show-ocr: TabStrip {
+                    SegmentedTab {
+                        enabled: !root.saving;
+                        label: I18n.t("翻译模型", "Translation");
+                        selected: root.kind == PoolKind.translation;
+                        activated => { root.confirm-id = ""; root.change-kind(PoolKind.translation); }
+                    }
+                    SegmentedTab {
+                        enabled: !root.saving;
+                        label: I18n.t("OCR 服务", "OCR");
+                        selected: root.kind == PoolKind.ocr;
+                        activated => { root.confirm-id = ""; root.change-kind(PoolKind.ocr); }
+                    }
+                }
+            }
+            actions := HorizontalLayout {
+                x: bar.stacked ? 0px : bar.width - self.width; y: bar.stacked ? 44px : 3px;
+                width: self.preferred-width; height: Metrics.h-md; spacing: 6px;
+                if !root.vision: ActionButton { enabled: !root.saving; label: I18n.t("添加云端模型", "Add cloud model"); activated => { root.create(); } }
+                ActionButton { enabled: !root.saving; label: I18n.t("接入本机服务", "Connect local server"); activated => { root.discover(); } }
+                if !root.vision: ActionButton { enabled: !root.saving; label: I18n.t("导入本地模型", "Import local model"); activated => { root.import-local(); } }
+            }
         }
-        ChoiceButton { label: I18n.t("取消", "Cancel"); activated => { root.confirm-id = ""; } }
-    }
-    if root.feedback != "": Rectangle {
-        background: root.feedback-warning ? Palette.warning-fill : Palette.canvas;
-        border-radius: 8px;
-        VerticalLayout {
-            padding: 8px;
-            Hint { text: root.feedback; color: root.feedback-warning ? Palette.warning : Palette.ink; }
+        if root.mode == EditorMode.list && root.binding && root.reason != "" && root.confirm-id == "": HorizontalLayout {
+            Hint { text: root.reason; horizontal-stretch: 1; }
+            ChoiceButton { label: I18n.t("收起", "Dismiss"); activated => { root.reason = ""; } }
         }
-    }
-    if root.downloading != "" && (root.mode != EditorMode.file || root.editor.id != root.downloading): HorizontalLayout {
-        spacing: 7px; cross-axis-alignment: center;
-        DownloadProgress { width: 120px; percent: root.download-percent; }
-        Hint {
-            text: I18n.t("正在下载模型", "Downloading model")
-                + (root.download-percent >= 0 ? " · " + root.download-percent + "%" : "");
-            vertical-alignment: center;
+        if root.mode == EditorMode.list && root.binding && root.reason == "" && root.confirm-id == "": Hint {
+            text: I18n.t("当前模块 · ", "Current module · ") + root.module-title;
         }
-        ChoiceButton { label: I18n.t("取消下载", "Cancel download"); activated => { root.cancel-download(); } }
-    }
-    pool-scroll := ScrollView {
-        vertical-stretch: 1;
-        VerticalLayout {
-            // Fluent overlays its 14px scrollbar on the viewport, including its hover hit area.
-            x: 0px; width: max(self.min-width, pool-scroll.visible-width - 14px);
-            padding-right: 8px;
-            alignment: start;
-            spacing: 16px;
-            if root.mode == EditorMode.list: VerticalLayout {
+        if root.mode == EditorMode.list && root.confirm-id != "": HorizontalLayout {
+            Hint {
+                text: root.confirm-modules == ""
+                    ? I18n.t("再次点击该模型的移除按钮确认。", "Click Confirm removal on the model.")
+                    : I18n.t("移除后以下模块将受影响：", "Removing this model affects these modules: ") + root.confirm-modules;
+                color: Palette.warning;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            ChoiceButton { label: I18n.t("取消", "Cancel"); activated => { root.confirm-id = ""; } }
+        }
+        if root.feedback != "": Rectangle {
+            background: root.feedback-warning ? Palette.warning-fill : Palette.canvas;
+            border-radius: 8px;
+            VerticalLayout {
+                padding: 8px;
+                Hint { text: root.feedback; color: root.feedback-warning ? Palette.warning : Palette.ink; }
+            }
+        }
+        if root.downloading != "" && (root.mode != EditorMode.file || root.editor.id != root.downloading): HorizontalLayout {
+            spacing: 7px; cross-axis-alignment: center;
+            if root.download-percent >= 0: DownloadProgress { width: 120px; percent: root.download-percent; }
+            Hint {
+                text: I18n.t("正在下载模型", "Downloading model")
+                    + (root.download-percent >= 0 ? " · " + root.download-percent + "%" : "");
+                vertical-alignment: center;
+            }
+            ChoiceButton { label: I18n.t("取消下载", "Cancel download"); activated => { root.cancel-download(); } }
+        }
+        pool-scroll := ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                // Fluent overlays its 14px scrollbar on the viewport, including its hover hit area.
+                x: 0px; width: max(self.min-width, pool-scroll.visible-width - 14px);
+                padding-right: 8px;
                 alignment: start;
                 spacing: 16px;
-                if !root.binding: SettingCard {
-                    title: I18n.t("全局默认", "Global defaults");
-                    SettingRow {
-                        label: I18n.t("全局默认翻译模型", "Default translation model");
-                        Badge { label: root.default-translation; accent: true; }
+                if root.mode == EditorMode.list: VerticalLayout {
+                    alignment: start;
+                    spacing: 16px;
+                    if root.groups.length == 0 && !root.loading: Hint {
+                        text: I18n.t("暂时没有可选服务。可在上方添加模型或接入本机服务。",
+                            "No services available. Add a model or connect a local server above.");
                     }
-                    Divider {}
-                    SettingRow {
-                        label: I18n.t("全局默认 OCR 服务", "Default OCR service");
-                        Badge { label: root.default-ocr; accent: true; }
-                    }
-                    Hint {
-                        text: I18n.t("未单独指定模型的模块会自动跟随这里的全局默认；也可在各模块页单独覆盖。",
-                            "Modules follow these defaults unless you choose a specific model in their settings.");
-                    }
-                }
-                if root.binding: Card {
-                    HorizontalLayout {
-                        padding: Metrics.card-inset; spacing: 12px; cross-axis-alignment: center;
-                        SectionTitle {
-                            text: I18n.t("跟随全局默认（当前：", "Follow global default (current: ")
-                                + root.current-default + I18n.t("）", ")");
-                            horizontal-stretch: 1; wrap: word-wrap;
-                        }
-                        if root.follows-default: Badge { label: I18n.t("使用中", "In use"); accent: true; }
-                        if !root.follows-default: ActionButton {
-                            label: I18n.t("选择", "Select");
-                            enabled: root.testing == "";
-                            activated => { root.choose(""); }
-                        }
-                    }
-                }
-                for group in root.groups: VerticalLayout {
-                    spacing: 7px;
-                    SectionTitle { text: group.title; color: Palette.muted; font-size: Metrics.body-type; }
-                    Card {
-                        VerticalLayout {
-                            padding: Metrics.card-inset;
-                            spacing: 12px;
-                            for row[index] in group.rows: VerticalLayout {
+                    for group in root.groups: VerticalLayout {
+                        spacing: 7px;
+                        SectionTitle { text: group.title; color: Palette.muted; font-size: Metrics.body-type; }
+                        Card {
+                            VerticalLayout {
+                                padding: Metrics.card-inset;
                                 spacing: 12px;
-                                if index > 0: Divider {}
-                                ModelRow {
-                                    item: row;
-                                    binding: root.binding;
-                                    testing: root.testing == row.id;
-                                    waiting: root.testing != "";
-                                    removable-confirm: root.confirm-id == row.id;
-                                    select(id) => { root.choose(id); }
-                                    configure(id) => { root.confirm-id = ""; root.configure(id); }
-                                    test(id) => { root.test(id); }
-                                    cancel-test => { root.cancel-test(); }
-                                    remove(id) => {
-                                        if root.confirm-id == id {
-                                            root.confirm-id = "";
-                                            root.remove(id);
-                                        } else {
-                                            root.confirm-id = id;
-                                            root.confirm-modules = row.removal-modules;
+                                for row[index] in group.rows: VerticalLayout {
+                                    spacing: 12px;
+                                    if index > 0: Divider {}
+                                    ModelRow {
+                                        item: row;
+                                        binding: root.binding;
+                                        testing: root.testing == row.id;
+                                        waiting: root.saving || root.testing != "";
+                                        removable-confirm: root.confirm-id == row.id;
+                                        explain(text) => { root.reason = text; }
+                                        select(id) => { root.choose(id); }
+                                        configure(id) => { root.confirm-id = ""; root.configure(id); }
+                                        test(id) => { root.test(id); }
+                                        cancel-test => { root.cancel-test(); }
+                                        remove(id) => {
+                                            if root.confirm-id == id {
+                                                root.confirm-id = "";
+                                                root.remove(id);
+                                            } else {
+                                                root.confirm-id = id;
+                                                root.confirm-modules = row.removal-modules;
+                                            }
                                         }
+                                        files(id) => { root.confirm-id = ""; root.files(id); }
                                     }
-                                    files(id) => { root.confirm-id = ""; root.files(id); }
                                 }
                             }
                         }
                     }
                 }
-            }
-            if root.mode == EditorMode.configure || root.mode == EditorMode.create: ModelEditor {
-                editor: root.editor;
-                presets: root.presets;
-                providers: root.providers;
-                provider-names: root.provider-names;
-                provider-index: root.provider-index;
-                models: root.found;
-                loading: root.loading;
-                saving: root.saving;
-                testing: root.testing == root.editor.id && root.testing != "";
-                provider(key) => { root.provider(key); }
-                preset(item) => { root.preset(item); }
-                invalidated => { root.invalidate-lookup(); }
-                save(values) => { root.save(values); }
-                fetch(values) => { root.fetch(values); }
-                test(id) => { root.test(id); }
-                cancel-test => { root.cancel-test(); }
-            }
-            if root.mode == EditorMode.discover: DiscoveryEditor {
-                presets: root.presets;
-                models: root.found;
-                loading: root.loading;
-                saving: root.saving;
-                invalidated => { root.invalidate-lookup(); }
-                discover(base, key) => { root.discover-local(base, key); }
-                register(base, model, key) => { root.register(base, model, key); }
-            }
-            if root.mode == EditorMode.file: ModelFileEditor {
-                editor: root.editor;
-                downloading: root.downloading != "" && root.downloading == root.editor.id;
-                ocr: root.kind == PoolKind.ocr;
-                saving: root.saving;
-                percent: root.download-percent;
-                download(id, mirror) => { root.download(id, mirror); }
-                cancel => { root.cancel-download(); }
-                import-file(id, path) => { root.import-file(id, path); }
-                remove-file(id) => { root.remove-file(id); }
+                if root.mode == EditorMode.configure || root.mode == EditorMode.create: ModelEditor {
+                    editor: root.editor;
+                    presets: root.presets;
+                    providers: root.providers;
+                    provider-names: root.provider-names;
+                    provider-index: root.provider-index;
+                    models: root.found;
+                    loading: root.loading;
+                    saving: root.saving;
+                    testing: root.testing == root.editor.id && root.testing != "";
+                    provider(key) => { root.provider(key); }
+                    preset(item) => { root.preset(item); }
+                    invalidated => { root.invalidate-lookup(); }
+                    save(values) => { root.save(values); }
+                    fetch(values) => { root.fetch(values); }
+                    test(id) => { root.test(id); }
+                    cancel-test => { root.cancel-test(); }
+                }
+                if root.mode == EditorMode.discover: DiscoveryEditor {
+                    offer-image: root.kind == PoolKind.translation;
+                    presets: root.presets;
+                    models: root.found;
+                    loading: root.loading;
+                    saving: root.saving;
+                    invalidated => { root.invalidate-lookup(); }
+                    discover(base, key) => { root.discover-local(base, key); }
+                    register(base, model, key, image-input) => { root.register(base, model, key, image-input); }
+                }
+                if root.mode == EditorMode.file: ModelFileEditor {
+                    confirm-remove <=> root.confirm-file;
+                    editor: root.editor;
+                    downloading: root.downloading != "" && root.downloading == root.editor.id;
+                    ocr: root.kind == PoolKind.ocr;
+                    saving: root.saving;
+                    percent: root.download-percent;
+                    download(id, mirror) => { root.download(id, mirror); }
+                    cancel => { root.cancel-download(); }
+                    import-file(id, path) => { root.import-file(id, path); }
+                    remove-file(id) => { root.remove-file(id); }
+                }
             }
         }
     }

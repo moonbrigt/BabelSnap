@@ -31,6 +31,8 @@ pub enum SelectionInput {
         held: bool,
     },
     OtherButtonDown,
+    /// A focus switch or another button interrupted the pending drag.
+    Interrupted,
     /// A selection owner reported a completed selection (XFixes).
     Selected {
         held: bool,

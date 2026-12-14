@@ -15,7 +15,8 @@ use bs_core::{
     validate_image_payload,
 };
 use bs_ocr::{
-    OcrPoolRouter, RapidOcrBackend, RapidOcrFiles, RapidOcrSession, RapidOcrSlot, probe_png,
+    OcrPoolRouter, RapidOcrBackend, RapidOcrFiles, RapidOcrSession, RapidOcrSlot,
+    TranslationOcrTarget, probe_png,
 };
 use bs_platform::MemoryBlobProtector;
 use bs_providers::{ModelDownloadService, ProviderError, TranslationHttpClient};
@@ -81,20 +82,25 @@ fn ocr_catalog_registry_and_router_are_aligned() {
 #[derive(Default)]
 struct Backend {
     loads: AtomicUsize,
+    calls: Arc<AtomicUsize>,
     files: std::sync::Mutex<Option<RapidOcrFiles>>,
     drops: Arc<AtomicUsize>,
 }
 
-struct Session(Arc<AtomicUsize>);
+struct Session {
+    calls: Arc<AtomicUsize>,
+    drops: Arc<AtomicUsize>,
+}
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.drops.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 impl RapidOcrSession for Session {
     fn recognize(&mut self, image: &[u8]) -> Result<Vec<OcrLine>, ProviderError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         assert_eq!(
             validate_image_payload(image).unwrap().mime_type,
             "image/png"
@@ -112,8 +118,150 @@ impl RapidOcrBackend for Backend {
         *self.files.lock().unwrap() = Some(files.clone());
         assert!(files.recognizer.is_file());
         self.loads.fetch_add(1, Ordering::Relaxed);
-        Ok(Box::new(Session(self.drops.clone())))
+        Ok(Box::new(Session {
+            calls: self.calls.clone(),
+            drops: self.drops.clone(),
+        }))
     }
+}
+
+#[tokio::test]
+async fn translation_ocr_rejects_an_endpoint_change_or_an_unconfirmed_module_before_dispatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = paths(tmp.path());
+    let store = Arc::new(JsonSettingsStore::open(&paths).unwrap());
+    let engine = OcrPoolRouter::new(
+        store.clone(),
+        Arc::new(SecretStore::new(
+            &paths,
+            Arc::new(MemoryBlobProtector::new().unwrap()),
+        )),
+        Arc::new(TranslationHttpClient::new().unwrap()),
+        RapidOcrSlot::new(&paths.models_dir, Duration::ZERO),
+    );
+    let module = ModuleId::IoTranslate;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let set_endpoint = |path: &str| {
+        store
+            .update_pool(|pool| {
+                let mut asset = pool.asset("cloud-vision-ocr")?.clone();
+                asset.id = "test-vision".into();
+                asset.source = bs_core::ModelSource::LocalExternal;
+                asset.endpoint = Some(format!("http://{}/{path}", listener.local_addr().unwrap()));
+                asset.remote_model_name = Some("fixture".into());
+                asset.is_built_in = false;
+                asset.is_mandatory = false;
+                asset.requires_api_key = false;
+                let mut binding = pool.bindings()[&module].clone();
+                binding.ocr_model_id = Some(asset.id.clone());
+                pool.upsert_asset(asset)?.bind_module(binding)
+            })
+            .unwrap();
+    };
+    let snapshot = || TranslationOcrTarget::capture(&store.pool().unwrap(), module);
+    let local = snapshot().unwrap();
+    set_endpoint("first");
+    let first = snapshot().unwrap();
+    set_endpoint("second");
+    let current = snapshot().unwrap();
+    current.verify(&store).unwrap();
+    assert!(matches!(
+        first.verify(&store),
+        Err(ProviderError::Validation(_))
+    ));
+    for target in [&local, &first] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            engine.recognize_for_translation(target, probe_png()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(ProviderError::Validation(ref text)) if text.contains("OCR")));
+    }
+    store
+        .update_pool(|pool| pool.clone().with_unconfirmed_ocr([module].into()))
+        .unwrap();
+    assert!(snapshot().is_none());
+    assert!(matches!(
+        engine
+            .recognize_for_translation(&current, probe_png())
+            .await,
+        Err(ProviderError::Validation(_))
+    ));
+    store
+        .update_pool(|pool| pool.clone().with_unconfirmed([module].into()))
+        .unwrap();
+    assert!(matches!(
+        engine
+            .recognize_for_translation(&current, probe_png())
+            .await,
+        Err(ProviderError::ConfirmationRequired(ModuleId::IoTranslate))
+    ));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn pinned_ocr_reuses_only_the_same_live_frame_and_loaded_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = paths(tmp.path());
+    let base = paths.models_dir.join(RAPID_DIRECTORY);
+    fs::create_dir_all(&base).unwrap();
+    for file in &RAPID_BASE_FILES {
+        fs::File::create(base.join(file.file_name))
+            .unwrap()
+            .set_len(file.size)
+            .unwrap();
+    }
+    let backend = Arc::new(Backend::default());
+    let slot = RapidOcrSlot::with_backend(&paths.models_dir, Duration::ZERO, backend.clone());
+    for module in [ModuleId::Capture, ModuleId::IoTranslate] {
+        bind_rapid_ocr(&paths, module);
+    }
+    let router = router(&paths, slot.clone());
+    let pixels = image::load_from_memory(probe_png()).unwrap().into_rgba8();
+    let mut frame = Arc::new(bs_ocr::CapturedFrame {
+        width: pixels.width(),
+        height: pixels.height(),
+        rgba: pixels.into_raw(),
+    });
+    let infer = async |frame: &Arc<bs_ocr::CapturedFrame>, module| {
+        let result = router.recognize_frame(module, frame.clone()).await.unwrap();
+        assert_eq!(result.full_text, "Hello");
+        backend.calls.load(Ordering::Relaxed)
+    };
+    assert_eq!(infer(&frame, ModuleId::Capture).await, 1);
+    assert_eq!(infer(&frame, ModuleId::Capture).await, 1);
+    assert_eq!(infer(&frame, ModuleId::IoTranslate).await, 2);
+    let weak = Arc::downgrade(&frame);
+    Arc::make_mut(&mut frame).rgba[0] ^= 1;
+    assert!(weak.upgrade().is_none());
+    assert_eq!(infer(&frame, ModuleId::Capture).await, 3);
+    assert_eq!(
+        infer(&Arc::new((*frame).clone()), ModuleId::Capture).await,
+        4
+    );
+    assert_eq!(infer(&frame, ModuleId::Capture).await, 5);
+    slot.unload().await;
+    assert_eq!(infer(&frame, ModuleId::Capture).await, 6);
+    router.unload_local().await;
+    assert_eq!(infer(&frame, ModuleId::Capture).await, 7);
+    let weak = Arc::downgrade(&frame);
+    drop(frame);
+    assert!(weak.upgrade().is_none());
+
+    // A stable, confirmed translation still uses the selected local model.
+    let pool = JsonSettingsStore::open(&paths).unwrap().pool().unwrap();
+    let target = TranslationOcrTarget::capture(&pool, ModuleId::IoTranslate).unwrap();
+    let output = router
+        .recognize_for_translation(&target, probe_png())
+        .await
+        .unwrap();
+    assert_eq!(output.engine_id, RAPID_DEFAULT);
+    assert_eq!(output.full_text, "Hello");
 }
 
 #[tokio::test]

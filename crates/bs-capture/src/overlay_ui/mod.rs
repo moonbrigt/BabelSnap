@@ -1,6 +1,8 @@
 //! Physical-pixel layout shared by the Win32 host and raster previews.
 mod backdrop;
+mod commands;
 pub use backdrop::Backdrop;
+pub use commands::{COMMANDS, Group, OverlayOp, command_index};
 mod icons;
 mod paint;
 pub mod palette;
@@ -9,7 +11,7 @@ mod review;
 mod scroll;
 use bs_core::{AnnotationItem, AnnotationKind, ArrowEndpoint, IntPoint, IntRect, ResizeHandle};
 pub use paint::{OverlayPainter, Pixmap, Scene};
-pub use scroll::{ScrollBar, ScrollButton, scroll_hint, scroll_preview};
+pub use scroll::{ScrollBar, ScrollButton, ScrollPreviewCache, scroll_hint, scroll_preview};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -31,6 +33,28 @@ pub const TOOLS: [Tool; 7] = [
     Tool::Text,
 ];
 pub const TOOL_LABELS: [&str; 7] = ["矩形", "椭圆", "表情", "箭头", "画笔", "马赛克", "文字"];
+const TOOLS_EN: [&str; 7] = [
+    "Rectangle",
+    "Ellipse",
+    "Emoji",
+    "Arrow",
+    "Brush",
+    "Mosaic",
+    "Text",
+];
+impl Tool {
+    pub fn label(self, english: bool) -> &'static str {
+        let index = TOOLS
+            .iter()
+            .position(|&tool| tool == self)
+            .expect("all tools have a label");
+        if english {
+            TOOLS_EN[index]
+        } else {
+            TOOL_LABELS[index]
+        }
+    }
+}
 pub const EMOJI: [&str; 18] = [
     "😀", "😂", "😊", "😍", "😎", "🤔", "😮", "😢", "😡", "🥳", "👍", "👏", "🙏", "💪", "❤️", "⭐",
     "🔥", "✅",
@@ -38,6 +62,26 @@ pub const EMOJI: [&str; 18] = [
 const EMOJI_NAMES: [&str; 18] = [
     "微笑", "笑哭", "开心", "喜爱", "酷", "思考", "惊讶", "难过", "生气", "庆祝", "赞", "鼓掌",
     "感谢", "加油", "爱心", "星星", "火焰", "完成",
+];
+const EMOJI_NAMES_EN: [&str; 18] = [
+    "Smile",
+    "Tears of joy",
+    "Happy",
+    "Love",
+    "Cool",
+    "Thinking",
+    "Surprised",
+    "Sad",
+    "Angry",
+    "Celebrate",
+    "Thumbs up",
+    "Applause",
+    "Thanks",
+    "Strength",
+    "Heart",
+    "Star",
+    "Fire",
+    "Done",
 ];
 pub const COLORS: [(u8, u8, u8); 6] = [
     (250, 81, 81),
@@ -48,6 +92,7 @@ pub const COLORS: [(u8, u8, u8); 6] = [
     (255, 255, 255),
 ];
 const COLOR_NAMES: [&str; 6] = ["红色", "黄色", "绿色", "蓝色", "深灰色", "白色"];
+const COLOR_NAMES_EN: [&str; 6] = ["Red", "Yellow", "Green", "Blue", "Dark gray", "White"];
 pub const STROKES: [f32; 3] = [2., 4., 8.];
 pub fn dark_input_background(c: bs_core::RgbaColor) -> bool {
     u32::from(c.r) * 299 + u32::from(c.g) * 587 + u32::from(c.b) * 114 > 146000
@@ -100,6 +145,8 @@ pub struct Options {
 }
 #[derive(Default)]
 pub struct Layout {
+    english: bool,
+    pub shortcut_labels: Option<std::sync::Arc<[String]>>,
     pub cells: Vec<Cell>,
     pub translation_active: bool,
     pub editor: bool,
@@ -114,6 +161,16 @@ fn fit(start: i32, length: i32, min: i32, max: i32) -> i32 {
     start.clamp(min, (max - length).max(min))
 }
 impl Layout {
+    pub fn shortcut(&self, op: OverlayOp) -> &str {
+        let Some(i) = COMMANDS.iter().position(|c| c.op == op) else {
+            return "";
+        };
+        self.shortcut_labels
+            .as_deref()
+            .and_then(|labels| labels.get(i))
+            .map_or(COMMANDS[i].default, String::as_str)
+    }
+
     pub fn translation_state(
         &mut self,
         pending: bool,
@@ -140,9 +197,17 @@ impl Layout {
             }
             if c.button == Button::Action(Action::Translate) {
                 if translated {
-                    c.label = "查看原文";
+                    c.label = if self.english {
+                        "Show original"
+                    } else {
+                        "查看原图"
+                    };
                 } else if cached {
-                    c.label = "查看译图";
+                    c.label = if self.english {
+                        "Show translation"
+                    } else {
+                        "查看译图"
+                    };
                 }
             }
         }
@@ -167,8 +232,13 @@ impl Layout {
             width,
             px(28., scale),
         );
-        if let Some(tip) = tooltip.filter(|tip| tip.intersect(area).is_some()) {
-            area.y = tip.bottom() + gap;
+        // Moving below one obstacle can put the message on the next toolbar row.
+        let mut obstacles = [self.main, self.secondary, tooltip.unwrap_or_default()];
+        obstacles.sort_unstable_by_key(|r| r.y);
+        for obstacle in obstacles {
+            if area.intersect(obstacle).is_some() {
+                area.y = obstacle.bottom() + gap;
+            }
         }
         (area.bottom() <= screen.bottom()).then_some(area)
     }
@@ -180,81 +250,96 @@ impl Layout {
         self.main.contains(p) || self.secondary.contains(p)
     }
     pub fn new(region: IntRect, screen: IntRect, scale: f32, o: Options) -> Self {
-        if region.is_empty() {
-            return Self::default();
+        Self::localized(region, screen, scale, o, false)
+    }
+
+    pub fn empty(english: bool) -> Self {
+        Self {
+            english,
+            ..Self::default()
         }
+    }
+
+    pub fn localized(
+        region: IntRect,
+        screen: IntRect,
+        scale: f32,
+        o: Options,
+        english: bool,
+    ) -> Self {
+        if region.is_empty() {
+            return Self::empty(english);
+        }
+        let tr = |zh, en| if english { en } else { zh };
         use self::Action as A;
         use Button::*;
         let d = |n: i32| px(n as f32, scale);
-        let mut main: Vec<_> = TOOLS
-            .into_iter()
-            .zip(TOOL_LABELS)
-            .map(|(t, label)| (Tool(t), label, true, 0))
-            .collect();
+        let entry = |button, group| (button, commands::title(button, english), true, group);
+        let mut main: Vec<_> = TOOLS.into_iter().map(|t| entry(Tool(t), 0)).collect();
         if o.source != SourceKind::Pinned {
-            main.extend([
-                (Action(A::Translate), "翻译", true, 1),
-                (Action(A::Ocr), "提取文字", true, 1),
-            ]);
+            main.extend([entry(Action(A::Translate), 1), entry(Action(A::Ocr), 1)]);
             if o.source == SourceKind::Desktop {
                 main.push((
                     Action(A::Scroll),
                     if o.marked {
-                        "请先撤销标注再长截图"
+                        tr("请先撤销标注再长截图", "Undo annotations to scroll capture")
                     } else {
-                        "长截图"
+                        commands::title(Action(A::Scroll), english)
                     },
                     !o.marked,
                     1,
                 ));
             }
         }
-        main.push((Undo, "撤销 (Ctrl+Z)", o.can_undo, 2));
-        if o.source == SourceKind::Pinned {
-            main.push((Action(A::Save), "保存", true, 2));
-        } else {
-            main.extend([
-                (Action(A::Save), "保存", true, 2),
-                (Action(A::Pin), "钉图 (Ctrl+T)", true, 2),
-            ]);
+        main.push((Undo, commands::title(Undo, english), o.can_undo, 2));
+        main.push(entry(Action(A::Save), 2));
+        if o.source != SourceKind::Pinned {
+            main.push(entry(Action(A::Pin), 2));
         }
         main.extend([
-            (Cancel, "取消", true, 2),
+            entry(Cancel, 2),
             (
                 Action(A::Copy),
                 if o.source == SourceKind::Pinned {
-                    "应用"
+                    tr("完成", "Done")
                 } else {
-                    "完成 / 复制"
+                    commands::title(Action(A::Copy), english)
                 },
                 true,
                 2,
             ),
         ]);
-        let mut layout = Self::default();
+        let mut layout = Self {
+            english,
+            ..Default::default()
+        };
         let mut secondary = Vec::new();
         if let Some(t) = o.tool {
             if t == self::Tool::Emoji {
                 secondary.extend(
-                    EMOJI_NAMES
+                    (if english { EMOJI_NAMES_EN } else { EMOJI_NAMES })
                         .iter()
                         .enumerate()
                         .map(|(i, &s)| (Emoji(i), s, true, 0)),
                 );
             } else {
                 secondary.extend(
-                    ["小", "中", "大"]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, s)| (Stroke(i), s, true, 0)),
+                    (if english {
+                        ["Small", "Medium", "Large"]
+                    } else {
+                        ["小", "中", "大"]
+                    })
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, s)| (Stroke(i), s, true, 0)),
                 );
                 if matches!(t, self::Tool::Rectangle | self::Tool::Ellipse) {
                     secondary.push((
                         Fill,
                         if o.filled {
-                            "切换为空心"
+                            tr("切换为空心", "Outline only")
                         } else {
-                            "切换为实心"
+                            tr("切换为实心", "Fill shape")
                         },
                         true,
                         0,
@@ -262,7 +347,7 @@ impl Layout {
                 }
                 if t != self::Tool::Mosaic {
                     secondary.extend(
-                        COLOR_NAMES
+                        (if english { COLOR_NAMES_EN } else { COLOR_NAMES })
                             .iter()
                             .enumerate()
                             .map(|(i, &s)| (Color(i), s, true, 1)),
@@ -340,7 +425,24 @@ impl Layout {
         };
         let sy = if reverse { top } else { top + m.3 + gap };
         let my = if reverse { top + s.3 + gap } else { top };
-        let right = fit(region.right() - m.2, m.2, screen.x, screen.right()) + m.2;
+        // A tall narrow selection may leave room only to the left or right.
+        // Align both rows to the same edge and reserve the wider row.
+        let widest = m.2.max(s.2);
+        let right = if below + height > screen.bottom()
+            && !reverse
+            && o.source != SourceKind::Pinned
+            && region.right() + d(8) + widest <= screen.right()
+        {
+            region.right() + d(8) + widest
+        } else if below + height > screen.bottom()
+            && !reverse
+            && o.source != SourceKind::Pinned
+            && region.x - d(8) - widest >= screen.x
+        {
+            region.x - d(8)
+        } else {
+            fit(region.right() - m.2, m.2, screen.x, screen.right()) + m.2
+        };
         for ((cells, seps, w, h), y, primary) in [(m, my, true), (s, sy, false)] {
             let x = fit(right - w, w, screen.x, screen.right());
             for c in &mut layout.cells[cells] {
@@ -379,9 +481,9 @@ impl Layout {
                             .max(screen.right() - d(if c.button == Cancel { 140 } else { 74 }));
                     }
                     c.label = if c.button == Cancel {
-                        "取消"
+                        tr("取消", "Cancel")
                     } else {
-                        "完成"
+                        tr("完成", "Done")
                     };
                 }
             }

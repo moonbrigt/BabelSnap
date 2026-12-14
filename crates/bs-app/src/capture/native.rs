@@ -11,7 +11,7 @@ use windows_sys::Win32::{
         LibraryLoader::GetModuleHandleW,
         Threading::{AttachThreadInput, GetCurrentThreadId},
     },
-    UI::WindowsAndMessaging::*,
+    UI::{Input::KeyboardAndMouse::IsWindowEnabled, WindowsAndMessaging::*},
 };
 use windows_sys::w;
 
@@ -130,10 +130,20 @@ impl Drop for NativeWindow {
     }
 }
 pub const POINTER_CANCELLED: u32 = WM_APP + 45;
+pub const CAPTURE_DEACTIVATED: u32 = WM_APP + 46;
 pub const TEXT_CHANGED: u32 = WM_APP + 44;
 pub const REQUEST_CLOSE: u32 = WM_APP + 33;
 const CARD_PIXELS: *const u16 = w!("BS.CardPixels");
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_ACTIVATEAPP && w == 0 {
+        unsafe {
+            // Native save dialogs temporarily disable their owner. They retain
+            // the exact selection on cancellation, including across Alt+Tab.
+            if IsWindowEnabled(hwnd) != 0 && !GetPropW(hwnd, w!("BS.DesktopOverlay")).is_null() {
+                PostMessageW(hwnd, CAPTURE_DEACTIVATED, 0, 0);
+            }
+        }
+    }
     if msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE {
         unsafe {
             RemovePropW(hwnd, w!("BS.PointerHeld"));
@@ -576,6 +586,23 @@ pub fn dib(dc: HDC, width: i32, height: i32, bgra: &[u8]) {
             bgra.as_ptr().cast(),
             &info,
             DIB_RGB_COLORS,
+        );
+    }
+}
+
+/// Do not let DWM blend the closing pin into the next desktop capture.
+pub fn prepare_pin_close(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+    };
+    let disable = 1i32;
+    unsafe {
+        // Best effort, as with pin_shadow. Closing must still work without DWM.
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED as _,
+            (&raw const disable).cast(),
+            size_of_val(&disable) as _,
         );
     }
 }

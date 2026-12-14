@@ -1,5 +1,12 @@
 export enum UiPage { labs, general, capture, io, selection, history, developer, silent-ocr }
-export enum CaptureMode { normal, quick-pin, silent-ocr }
+export enum CaptureMode { normal, silent-ocr }
+export struct OverlayShortcut {
+    title: string,
+    group: int,
+    key: string,
+    note: string,
+    style-option: bool,
+}
 export enum PoolKind { translation, ocr }
 export enum EditorMode { list, configure, create, discover, file }
 export enum UpdateState { idle, current, no-release, unavailable }
@@ -10,9 +17,9 @@ export struct LabCardItem {
     title: string,
     description: string,
     category: string,
+    has-settings: bool,
     enabled: bool,
 }
-export struct LabCardPair { first: LabCardItem, second: LabCardItem, has-second: bool }
 export struct GeneralState {
     start-on-login: bool,
     close-to-tray: bool,
@@ -23,8 +30,12 @@ export struct GeneralState {
 }
 export struct DiagnosticRow { label: string, value: string }
 export struct ActiveBindingInfo {
+    vision: bool,
+    language-note: string,
     translation: string,
+    scope: string,
     ocr: string,
+    ocr-scope: string,
     source-index: int,
     target-index: int,
     unconfirmed: bool,
@@ -38,6 +49,8 @@ export struct ModelRowItem {
     status: string,
     ready: bool,
     selectable: bool,
+    reason: string,
+    image-test: bool,
     current: bool,
     needs-confirmation: bool,
     configurable: bool,
@@ -53,8 +66,10 @@ export struct ProviderChoice { key: string, label: string }
 export struct EditValues {
     id: string, provider: string, name: string, endpoint: string,
     remote: string, first: string, second: string,
+    image-input: bool, image-known: bool,
 }
 export struct EditorState {
+    offer-image: bool, image-input: bool, image-known: bool,
     id: string,
     provider: string,
     name: string,

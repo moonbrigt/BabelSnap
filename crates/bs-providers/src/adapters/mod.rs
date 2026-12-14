@@ -2,7 +2,7 @@ mod cloud;
 mod free;
 mod standard;
 
-pub(crate) use standard::{anthropic_headers, bearer};
+pub(crate) use standard::{anthropic_headers, bearer, image_chat};
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -44,6 +44,7 @@ pub(crate) struct Context<'a> {
     pub secrets: &'a BTreeMap<String, String>,
     pub request: &'a TranslationRequest,
     pub text: &'a str,
+    pub image_label: bool,
 }
 
 impl Context<'_> {

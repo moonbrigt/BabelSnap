@@ -10,6 +10,9 @@ use slint::{
 };
 use std::time::Duration;
 
+#[path = "ocr_timing.rs"]
+mod timing;
+
 fn settle(ms: u64) {
     slint::Timer::single_shot(Duration::from_millis(ms), || {
         slint::quit_event_loop().unwrap()
@@ -179,6 +182,22 @@ fn source_frame() -> CapturedFrame {
     frame
 }
 
+async fn import_rapid(fixture: &Fixture, models: std::ffi::OsString) {
+    let (commands, mut events, task) = fixture.start();
+    commands
+        .send(crate::commands::Command::ImportModel(
+            bs_core::ModelKind::Ocr,
+            models.into(),
+        ))
+        .unwrap();
+    crate::tests::next(&mut events, |event| {
+        matches!(event, crate::commands::Event::Notice("rapid-activated"))
+    })
+    .await;
+    commands.send(crate::commands::Command::Stop).unwrap();
+    task.await.unwrap();
+}
+
 #[test]
 fn installed_rapid_window_interactions() {
     let Some(models) = std::env::var_os("BS_REVIEW_058_BASE") else {
@@ -213,13 +232,6 @@ fn installed_rapid_window_interactions() {
         .unwrap();
     let fixture = Fixture::new(false);
     let result = runtime.block_on(async {
-        assert!(
-            fixture
-                .service
-                .import_model_file(bs_core::ModelKind::Ocr, Path::new(&models))
-                .await
-                .unwrap()
-        );
         let mut io = fixture.service.binding(ModuleId::IoTranslate).unwrap();
         io.ocr_model_id = Some("baidu-ocr".into());
         let mut capture = fixture.service.binding(ModuleId::Capture).unwrap();
@@ -229,19 +241,34 @@ fn installed_rapid_window_interactions() {
             .settings
             .update_pool(|pool| pool.bind_module(io)?.bind_module(capture))
             .unwrap();
-        let (commands, mut events, task) = fixture.start();
-        commands
-            .send(crate::commands::Command::Download(
-                RAPID_DEFAULT.into(),
-                false,
-            ))
-            .unwrap();
-        crate::tests::next(&mut events, |event| {
-            matches!(event, crate::commands::Event::Notice("rapid-activated"))
-        })
-        .await;
-        task.abort();
+        import_rapid(&fixture, models).await;
         let service = crate::tests::open(&fixture.paths);
+        assert_eq!(
+            service
+                .binding(ModuleId::IoTranslate)
+                .unwrap()
+                .ocr_model_id
+                .as_deref(),
+            Some("baidu-ocr")
+        );
+        // Installation leaves both explicit choices intact until the user selects a package.
+        let mut capture = service.binding(ModuleId::Capture).unwrap();
+        assert_eq!(
+            capture.ocr_model_id.as_deref(),
+            Some(bs_core::catalog::WINDOWS_NATIVE_OCR)
+        );
+        assert_eq!(
+            service
+                .settings
+                .pool()
+                .unwrap()
+                .asset(RAPID_DEFAULT)
+                .unwrap()
+                .install_state,
+            bs_core::ModelInstallState::Ready
+        );
+        capture.ocr_model_id = Some(RAPID_DEFAULT.into());
+        service.select_module_binding(capture, false).unwrap();
         assert_eq!(
             service
                 .binding(ModuleId::IoTranslate)
@@ -265,6 +292,10 @@ fn installed_rapid_window_interactions() {
     let ui = ocr_window::open(
         frame,
         RecognizedText {
+            #[cfg(windows)]
+            partial: None,
+            translation: None,
+            trace: Default::default(),
             text: result.full_text,
             lines: result.lines,
             engine: result.engine_name,
@@ -397,7 +428,7 @@ fn installed_rapid_window_interactions() {
             .chunks_exact(stride)
             .take((55. * dpi) as usize)
             .flat_map(|row| row[(850. * dpi) as usize * 4..].as_chunks::<4>().0.iter())
-            .filter(|pixel| pixel[..3] == [37, 99, 235])
+            .filter(|pixel| pixel[..3] == bs_capture::overlay_ui::palette::ACCENT[..3])
             .count()
     };
     assert_eq!(ring_pixels(), 0);
@@ -429,9 +460,72 @@ fn installed_rapid_window_interactions() {
     ui.invoke_copy_all();
     assert_eq!(received.borrow().as_str(), edited.as_str());
     ui.invoke_translate_text();
+    let mut take_request = || {
+        let Ok(crate::commands::Command::CaptureWork(crate::capture::CaptureWork::Text(
+            _,
+            text,
+            reply,
+            _,
+        ))) = rx.try_recv()
+        else {
+            panic!("missing OCR translation");
+        };
+        assert_eq!(text, ui.get_source_text().as_str());
+        reply
+    };
+    let disabled = take_request();
+    disabled
+        .send(Err(crate::controller::AppError::Message("module-disabled")))
+        .unwrap();
+    settle(80);
+    assert!(!ui.get_busy());
+    assert!(ui.get_status().contains("功能中心"));
+    assert_eq!(ui.get_source_text(), edited.as_str());
+    ui.global::<crate::I18n>().set_english(true);
+    for error in [
+        bs_providers::ProviderError::Network("local fixture".into()),
+        bs_providers::ProviderError::NotInstalled("local fixture".into()),
+    ] {
+        ui.invoke_translate_text();
+        let failure = take_request();
+        let error = crate::controller::AppError::from(error);
+        let explanation = crate::feedback::error(&error, true);
+        failure.send(Err(error)).unwrap();
+        settle(80);
+        assert!(!ui.get_busy());
+        assert_eq!(ui.get_source_text(), edited.as_str());
+        assert_eq!(ui.get_status(), explanation.as_str());
+        assert!(!ui.get_status().contains("local fixture"));
+    }
+    ui.global::<crate::I18n>().set_english(false);
+    ui.invoke_translate_text();
+    let cancelled = take_request();
+    ui.invoke_cancel();
+    // No event-loop turn between pressing Cancel and the worker's delivery.
     assert!(
-        matches!(rx.try_recv(),Ok(crate::commands::Command::CaptureWork(crate::capture::CaptureWork::Text(_,s,_))) if s==ui.get_content().as_str())
+        cancelled
+            .send(Ok(("too late".into(), Default::default())))
+            .is_err()
     );
+    ui.invoke_translate_text();
+    let stale = take_request();
+    assert!(ui.get_busy());
+    // Real Win32 key repeat belongs to the same press; it must not close the editor after
+    // the first Escape has cancelled the pending request.
+    for (message, flags) in [
+        (WM_KEYDOWN, 1),
+        (WM_KEYDOWN, (1 << 30) | 1),
+        (WM_KEYUP, (3isize << 30) | 1),
+    ] {
+        assert_ne!(
+            unsafe { PostMessageW(hwnd, message, VK_ESCAPE as usize, flags) },
+            0
+        );
+    }
+    settle(100);
+    assert!(ui.window().is_visible());
+    assert!(!ui.get_busy());
+    assert!(stale.is_closed());
     ui.set_editing(true);
     let reduced = edited_lines[1..].join("\n");
     ui.set_source_text(reduced.as_str().into());
@@ -439,5 +533,32 @@ fn installed_rapid_window_interactions() {
     ui.invoke_copy_all();
     assert_eq!(received.borrow().as_str(), reduced);
     assert_eq!(ui.get_rows().row_count(), edited_lines.len() - 1);
+    ui.invoke_translate_text();
+    let latest = take_request();
+    latest
+        .send(Ok(("second response".into(), Default::default())))
+        .unwrap();
+    settle(100);
+    assert!(
+        stale
+            .send(Ok(("old response".into(), Default::default())))
+            .is_err()
+    );
+    settle(50);
+    assert!(!ui.get_busy());
+    assert!(ui.get_reading_translation());
+    assert_eq!(ui.get_content(), "second response");
+    assert_eq!(ui.get_source_text(), reduced);
+    ocr_window::bind_copy(&ui, |_| false);
+    assert!(!ui.invoke_copy_all());
+    assert!(ui.get_status().contains("重试"));
+    ocr_window::bind_copy(&ui, |text| text == "second response");
+    assert!(ui.invoke_copy_all());
+    assert_eq!(ui.get_status(), "");
+    ui.set_editing(true);
+    ui.set_source_text("".into());
+    ui.invoke_translate_text();
+    assert!(!ui.get_busy() && ui.get_status().contains("请先输入"));
+    assert!(rx.try_recv().is_err());
     ui.hide().unwrap();
 }

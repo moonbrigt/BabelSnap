@@ -160,6 +160,7 @@ fn edit_decoration(
 pub struct OverlayPainter {
     fonts: Fonts,
     dimensions: Option<DimensionLabel>,
+    lens_shell: Option<(f32, Pixmap)>,
 }
 
 struct DimensionLabel {
@@ -185,6 +186,80 @@ pub struct Scene<'a> {
     pub magnifier: bool,
     pub toolbar: bool,
 }
+impl Scene<'_> {
+    fn tooltip_bounds(&self, cell: IntRect, w: i32, h: i32, gap: i32) -> IntRect {
+        let screen = self.screen;
+        let main = self.layout.main;
+        let styles = self.layout.secondary;
+        let (left, top, right, bottom) = if styles.is_empty() {
+            (main.x, main.y, main.right(), main.bottom())
+        } else {
+            (
+                main.x.min(styles.x),
+                main.y.min(styles.y),
+                main.right().max(styles.right()),
+                main.bottom().max(styles.bottom()),
+            )
+        };
+        let rect = |x, y| {
+            IntRect::new(
+                fit(x, w, screen.x, screen.right()),
+                fit(y, h, screen.y, screen.bottom()),
+                w,
+                h,
+            )
+        };
+        let mut x = cell.x + (cell.width - w) / 2;
+        // With a tall selection the toolbar can be to its left or right.
+        if left >= self.region.right() {
+            x = x.max(self.region.right() + gap);
+        } else if right <= self.region.x {
+            x = x.min(self.region.x - gap - w);
+        }
+        let y = cell.y + (cell.height - h) / 2;
+        // Prefer the vertical positions. Clamp first so a small gap near an edge
+        // can still keep the label outside both the image and the tool rows.
+        [
+            // A short second row can leave room next to the main row.
+            rect(x, main.y - gap - h),
+            rect(x, main.bottom() + gap),
+            rect(x, top - gap - h),
+            rect(x, bottom + gap),
+            rect(
+                if styles.is_empty() {
+                    x
+                } else {
+                    styles.right() + gap
+                },
+                main.bottom() + gap,
+            ),
+            rect(left - gap - w, y),
+            rect(right + gap, y),
+        ]
+        .into_iter()
+        .filter(|r| r.intersect(main).is_none() && r.intersect(styles).is_none())
+        .min_by_key(|r| {
+            let covered = r.intersect(self.region).map_or(0, |a| a.width * a.height);
+            let offset = (r.x - x).unsigned_abs();
+            // The editor anchors its crop hint just below the lowest toolbar.
+            let below_tools = self.layout.editor && !self.status.is_empty() && r.y >= bottom;
+            (covered, below_tools, offset)
+        })
+        .unwrap_or_else(|| {
+            // If the controls alone fill the screen, keep the hovered cell visible.
+            let above = cell.y - gap - h;
+            rect(
+                x,
+                if above >= screen.y {
+                    above
+                } else {
+                    cell.bottom() + gap
+                },
+            )
+        })
+    }
+}
+
 fn glyph_pm(g: &Glyph, c: Ink) -> Option<Pixmap> {
     let mut pm = Pixmap::new(g.width, g.height)?;
     for (i, p) in pm.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -203,6 +278,16 @@ fn glyph_pm(g: &Glyph, c: Ink) -> Option<Pixmap> {
     Some(pm)
 }
 impl OverlayPainter {
+    /// Initialize system font discovery concurrently with the first screen
+    /// grab. Rasterization remains lazy and falls back to the calling thread.
+    pub fn prepare_fonts() {
+        static START: std::sync::Once = std::sync::Once::new();
+        START.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("capture-fonts".into())
+                .spawn(Fonts::prepare);
+        });
+    }
     pub fn crop_edges(&mut self, pm: &mut Pixmap, full: IntRect, selected: IntRect, scale: f32) {
         for (y, height) in [
             (full.y, selected.y - full.y),
@@ -234,7 +319,7 @@ impl OverlayPainter {
     }
     pub(super) fn width(&mut self, text: &str, size: f32) -> i32 {
         text.chars()
-            .map(|ch| self.fonts.text(ch, size).advance)
+            .map(|ch| self.fonts.chrome(ch, size).advance)
             .sum::<f32>()
             .ceil() as _
     }
@@ -242,7 +327,7 @@ impl OverlayPainter {
         let mut x = (r.x + (r.width - self.width(text, size)) / 2) as f32;
         let y = r.y + (r.height - size.ceil() as i32) / 2;
         for ch in text.chars() {
-            let g = self.fonts.text(ch, size);
+            let g = self.fonts.chrome(ch, size);
             if !ch.is_whitespace()
                 && let Some(gp) = glyph_pm(g, c)
             {
@@ -269,10 +354,11 @@ impl OverlayPainter {
     ) {
         let size = 13. * s;
         let text_width = self.width(label, size);
-        let side = px(14., s);
-        let gap = px(4., s);
+        let show_icon = text_width + px(22., s) <= r.width;
+        let side = if show_icon { px(14., s) } else { 0 };
+        let gap = if show_icon { px(4., s) } else { 0 };
         let left = r.x + (r.width - text_width - gap - side) / 2;
-        if let Some(path) = path {
+        if let Some(path) = path.filter(|_| show_icon) {
             let k = side as f32 / 24.;
             let top = r.y as f32 + (r.height - side) as f32 / 2.;
             pm.stroke_path(
@@ -380,36 +466,25 @@ impl OverlayPainter {
         let c = ui.layout.hit(ui.pointer)?;
         let screen = ui.screen;
         let d = |n| px(n, ui.scale);
-        let label = if matches!(c.button, Button::Tool(_)) {
-            format!(
-                "{} · 再点或右键退出 / Click again or right-click to exit",
-                c.label
-            )
-            .into()
-        } else {
+        let key = ui.layout.shortcut(OverlayOp::Button(c.button));
+        let name = if key.is_empty() || !c.enabled {
             std::borrow::Cow::Borrowed(c.label)
+        } else {
+            std::borrow::Cow::Owned(format!("{} ({key})", c.label))
+        };
+        let label = if matches!(c.button, Button::Tool(_)) {
+            let hint = if ui.layout.english {
+                "Click again or right-click to exit"
+            } else {
+                "再点或右键退出"
+            };
+            format!("{name} · {hint}").into()
+        } else {
+            name
         };
         let w = (self.width(&label, 15. * ui.scale) + d(16.)).min(screen.width);
-        let h = d(26.);
-        let y = if c.area.y - d(8.) - h >= screen.y {
-            c.area.y - d(8.) - h
-        } else {
-            c.area.bottom() + d(8.)
-        };
-        Some((
-            IntRect::new(
-                fit(
-                    c.area.x + (c.area.width - w) / 2,
-                    w,
-                    screen.x,
-                    screen.right(),
-                ),
-                fit(y, h, screen.y, screen.bottom()),
-                w,
-                h,
-            ),
-            label,
-        ))
+        let h = d(26.).min(screen.height);
+        Some((ui.tooltip_bounds(c.area, w, h, d(8.)), label))
     }
 
     pub fn fonts(&mut self) -> &mut Fonts {
@@ -491,7 +566,7 @@ impl OverlayPainter {
             }
         }
         if ui.magnifier {
-            add(inset(magnifier_bounds(ui), -shadow));
+            add(Self::lens_damage(ui));
         }
         if !ui.status.is_empty() {
             let width = self.width(ui.status, 15. * ui.scale) + px(20., ui.scale);
@@ -516,6 +591,8 @@ impl OverlayPainter {
         let r = ui.region;
         let screen = ui.screen;
         if !r.is_empty() && !ui.layout.editor {
+            // The pair stays visible on light and dark screenshots, including gray-on-gray.
+            border(&mut pm.as_mut(), r, 0., PAPER, 3.6 * s, false);
             border(&mut pm.as_mut(), r, 0., ACCENT, 1.8 * s, false);
             for (p, _) in handles(r) {
                 square_handle(&mut pm.as_mut(), p, 5.5 * s, ACCENT);
@@ -588,10 +665,8 @@ impl OverlayPainter {
                 tooltip = Some(area);
             }
         }
-        if ui.magnifier
-            && let Some(rgb) = sample(ui.pointer)
-        {
-            self.magnifier(pm, ui, rgb, sample);
+        if ui.magnifier {
+            self.lens(pm, ui, sample);
         }
         if !ui.status.is_empty() {
             let width = self.width(ui.status, 15. * s) + d(20.);
@@ -706,18 +781,45 @@ impl OverlayPainter {
             }
         }
     }
-    fn magnifier(
+    pub fn lens_damage(ui: &Scene<'_>) -> IntRect {
+        inset(magnifier_bounds(ui), -(px(20., ui.scale) + 2))
+    }
+
+    pub fn lens(
         &mut self,
         pm: &mut Pixmap,
         ui: &Scene<'_>,
-        rgb: [u8; 3],
         sample: impl Fn(IntPoint) -> Option<[u8; 3]>,
     ) {
         let s = ui.scale;
         let d = |v| px(v, s);
         let p = ui.pointer;
+        let Some(rgb) = sample(p) else { return };
         let r = magnifier_bounds(ui);
-        card(pm, r, s, 6.);
+        let bounds = Self::lens_damage(ui);
+        // Shadow and rounded chrome do not change between pointer positions.
+        if self
+            .lens_shell
+            .as_ref()
+            .is_none_or(|(scale, _)| *scale != s)
+            && let Some(mut shell) = Pixmap::new(bounds.width as _, bounds.height as _)
+        {
+            let panel = IntRect::new(r.x - bounds.x, r.y - bounds.y, r.width, r.height);
+            card(&mut shell, panel, s, 6.);
+            self.lens_shell = Some((s, shell));
+        }
+        if let Some((_, shell)) = &self.lens_shell {
+            pm.draw_pixmap(
+                bounds.x,
+                bounds.y,
+                shell.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        } else {
+            card(pm, r, s, 6.);
+        }
         let (x, y) = (r.x + d(5.), r.y + d(5.));
         let unit = |v: i32| d(v as f32 * 10.);
         for j in 0..9 {
@@ -730,19 +832,7 @@ impl OverlayPainter {
                     unit(i + 1) - unit(i),
                     unit(j + 1) - unit(j),
                 );
-                box_fill(pm, cell, 0., [a, b, c, 255]);
-                border(
-                    &mut pm.as_mut(),
-                    cell,
-                    0.,
-                    if u16::from(a) + u16::from(b) + u16::from(c) > 384 {
-                        [24, 24, 27, 46]
-                    } else {
-                        [255, 255, 255, 70]
-                    },
-                    s * 0.75,
-                    false,
-                );
+                magnified_cell(pm, cell, [a, b, c], s);
             }
         }
         let center = IntRect::new(
@@ -755,13 +845,13 @@ impl OverlayPainter {
             pm,
             IntRect::new(x, center.y + center.height / 2, unit(15), d(1.).max(1)),
             0.,
-            [37, 99, 235, 145],
+            [ACCENT[0], ACCENT[1], ACCENT[2], 145],
         );
         box_fill(
             pm,
             IntRect::new(center.x + center.width / 2, y, d(1.).max(1), unit(9)),
             0.,
-            [37, 99, 235, 145],
+            [ACCENT[0], ACCENT[1], ACCENT[2], 145],
         );
         border(&mut pm.as_mut(), center, 0., ACCENT, 2. * s, false);
         let [a, b, c] = rgb;
@@ -779,8 +869,24 @@ impl OverlayPainter {
             ),
             (format!("#{a:02X}{b:02X}{c:02X}"), 24., 115., 14., INK),
             (format!("RGB({a}, {b}, {c})"), 9., 133., 13., TOOL_INK),
-            ("按 C 复制色值".into(), 9., 152., 12., [122, 130, 144, 255]),
+            (
+                match (ui.layout.english, ui.layout.shortcut(OverlayOp::PickColor)) {
+                    (_, "") => String::new(),
+                    (true, key) => format!("{key} to copy color"),
+                    (false, key) => format!("按 {key} 复制色值"),
+                },
+                9.,
+                152.,
+                12.,
+                TOOL_INK,
+            ),
         ] {
+            let size = if yy == 152. && !label.is_empty() {
+                let width = self.width(&label, size * s);
+                size * (d(144.) as f32 / width.max(1) as f32).min(1.)
+            } else {
+                size
+            };
             let width = self.width(&label, size * s);
             self.text(
                 pm,
@@ -789,6 +895,36 @@ impl OverlayPainter {
                 size * s,
                 ink,
             );
+        }
+    }
+}
+
+/// The magnifier contains 135 opaque, pixel-aligned samples. Draw each grid line once
+/// on the inside edge, avoiding two vector paths per sample on every mouse move.
+fn magnified_cell(pm: &mut Pixmap, cell: IntRect, rgb: [u8; 3], scale: f32) {
+    let width = pm.width() as usize;
+    let Some(clip) = cell.intersect(IntRect::new(0, 0, width as i32, pm.height() as i32)) else {
+        return;
+    };
+    let [r, g, b] = rgb;
+    let (line, alpha) = if u16::from(r) + u16::from(g) + u16::from(b) > 384 {
+        (24u16, 46u16)
+    } else {
+        (255u16, 70u16)
+    };
+    let [x, y, z] = rgb.map(|v| ((u16::from(v) * (255 - alpha) + line * alpha + 127) / 255) as u8);
+    let tint = [x, y, z, 255];
+    let edge = px(0.75, scale).max(1);
+    let left = (cell.x + edge - clip.x).clamp(0, clip.width) as usize;
+    let pixels = pm.data_mut().as_chunks_mut::<4>().0;
+    for row in clip.y..clip.bottom() {
+        let start = row as usize * width + clip.x as usize;
+        let span = &mut pixels[start..start + clip.width as usize];
+        if row < cell.y + edge {
+            span.fill(tint);
+        } else {
+            span[..left].fill(tint);
+            span[left..].fill([r, g, b, 255]);
         }
     }
 }
@@ -821,6 +957,179 @@ fn magnifier_bounds(ui: &Scene<'_>) -> IntRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_label_clears_selection_and_both_toolbar_rows() {
+        let mut painter = OverlayPainter::default();
+        for (screen, region, scale) in [
+            (
+                IntRect::new(0, 0, 1920, 1080),
+                IntRect::new(495, 305, 550, 126),
+                1.25,
+            ),
+            (
+                IntRect::new(0, 0, 1920, 1080),
+                IntRect::new(100, 0, 500, 1080),
+                1.,
+            ),
+            (
+                IntRect::new(0, 0, 1920, 1080),
+                IntRect::new(466, 117, 800, 940),
+                1.,
+            ),
+            // There is room below the bar if the gap shrinks to four pixels.
+            (
+                IntRect::new(0, 0, 1920, 1080),
+                IntRect::new(500, 300, 800, 701),
+                1.,
+            ),
+            (
+                IntRect::new(-900, 22, 900, 920),
+                IntRect::new(-800, 810, 680, 130),
+                1.5,
+            ),
+            (
+                IntRect::new(0, 0, 680, 900),
+                IntRect::new(0, 12, 670, 150),
+                2.,
+            ),
+        ] {
+            for tool in [None, Some(Tool::Rectangle), Some(Tool::Emoji)] {
+                let layout = Layout::new(
+                    region,
+                    screen,
+                    scale,
+                    Options {
+                        source: SourceKind::Desktop,
+                        tool,
+                        marked: false,
+                        filled: false,
+                        can_undo: true,
+                    },
+                );
+                for cell in &layout.cells {
+                    let pointer = IntPoint::new(cell.area.x + 1, cell.area.y + 1);
+                    let scene = Scene {
+                        screen,
+                        region,
+                        scale,
+                        pointer,
+                        screen_pointer: pointer,
+                        layout: &layout,
+                        tool,
+                        style: Default::default(),
+                        emoji: 0,
+                        selected: None,
+                        edit: None,
+                        edit_clip: None,
+                        status: "",
+                        toolbar: true,
+                        magnifier: false,
+                    };
+                    let (tip, label) = painter.tooltip(&scene).unwrap();
+                    assert_eq!(tip.intersect(screen), Some(tip));
+                    let status = layout
+                        .status_area(screen, px(132., scale), scale, Some(tip))
+                        .unwrap();
+                    for obstacle in [tip, layout.main, layout.secondary] {
+                        assert!(
+                            status.intersect(obstacle).is_none(),
+                            "{label} status {status:?} covers {obstacle:?}"
+                        );
+                    }
+                    for area in [region, layout.main, layout.secondary] {
+                        assert!(
+                            tip.intersect(area).is_none(),
+                            "{label} {tip:?} covers {area:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn editor_tip_uses_the_space_next_to_the_emoji_palette() {
+        let mut painter = OverlayPainter::default();
+        for (w, h, region) in [
+            (680, 360, IntRect::new(12, 120, 656, 228)),
+            (608, 244, IntRect::new(12, 120, 584, 112)),
+            (608, 244, IntRect::new(299, 156, 10, 76)),
+        ] {
+            let screen = IntRect::new(0, 0, w, h);
+            let tool = Some(Tool::Emoji);
+            let layout = Layout::new(
+                region,
+                screen,
+                1.,
+                Options {
+                    source: SourceKind::Pinned,
+                    tool,
+                    marked: false,
+                    filled: false,
+                    can_undo: true,
+                },
+            );
+            assert!([Action::Copy, Action::Save].into_iter().all(|action| {
+                layout
+                    .cells
+                    .iter()
+                    .any(|c| c.button == Button::Action(action))
+            }));
+            for cell in layout.cells.iter().map(|c| c.area) {
+                let pointer = IntPoint::new(cell.x + cell.width / 2, cell.y + cell.height / 2);
+                let scene = Scene {
+                    screen,
+                    region,
+                    scale: 1.,
+                    pointer,
+                    screen_pointer: pointer,
+                    layout: &layout,
+                    tool,
+                    style: Default::default(),
+                    emoji: 0,
+                    selected: None,
+                    edit: None,
+                    edit_clip: None,
+                    status: "拖动上下边缘裁剪",
+                    toolbar: true,
+                    magnifier: false,
+                };
+                let (tip, label) = painter.tooltip(&scene).unwrap();
+                let status = layout
+                    .status_area(screen, 144, 1., Some(tip))
+                    .unwrap_or_else(|| {
+                        panic!("crop hint hidden by {label} {tip:?} in {screen:?} with {region:?}")
+                    });
+                for area in [status, region, layout.main, layout.secondary] {
+                    assert!(
+                        tip.intersect(area).is_none(),
+                        "{label} {tip:?} covers {area:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn magnified_grid_keeps_exact_interior_colors_and_clips_at_screen_edges() {
+        for scale in [1., 1.25, 2., 3.] {
+            let mut frame = Pixmap::new(40, 20).unwrap();
+            let size = px(10., scale);
+            let sample = [253, 225, 196];
+            for cell in [
+                IntRect::new(-3, -2, size, size),
+                IntRect::new(33, 12, size, size),
+            ] {
+                magnified_cell(&mut frame, cell, sample, scale);
+            }
+            let pixels = frame.data().as_chunks::<4>().0;
+            assert_eq!(pixels[3 * 40 + 2], [253, 225, 196, 255]);
+            assert_eq!(pixels[18 * 40 + 38], [253, 225, 196, 255]);
+            assert_eq!(pixels[5 * 40 + 29], [0; 4]);
+            assert_ne!(pixels[12 * 40 + 33], [253, 225, 196, 255]);
+        }
+    }
 
     #[test]
     fn shadow_rings_match_the_original_filled_contours() {

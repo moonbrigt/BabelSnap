@@ -1,5 +1,11 @@
 use crate::{CoreError, ModelAsset, ModelKind, ModelSource};
 
+/// Selectable language tags, in UI order. Only sources may use the first item.
+/// Existing configurations and provider-specific aliases remain accepted.
+pub const TRANSLATION_LANGUAGES: [&str; 10] = [
+    "auto", "zh-Hans", "zh-Hant", "en", "ja", "ko", "fr", "de", "es", "ru",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkBudgetKind {
     Characters,
@@ -238,9 +244,130 @@ const PROVIDERS: &[ProviderDescriptor] = &[
     configurable("ocr-space", Ocr, &[API_KEY]),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionIssue {
+    OcrOnly,
+    TextOnly,
+    Undeclared,
+    UnsupportedBackend,
+    RemoteEndpoint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionOutput {
+    Text,
+    PositionedText,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanguageLimit {
+    SharedChineseCode,
+    SimplifiedOnly,
+    UnsupportedPair,
+    AssumesChinese,
+}
+
 pub struct ProviderRegistry;
 
 impl ProviderRegistry {
+    /// An image-capable model and a compatible transport are separate requirements.
+    /// The current direct translator accepts only explicitly declared, loopback
+    /// chat-completions profiles. It cannot infer positioned text from a name.
+    pub fn vision_support(asset: &ModelAsset) -> Result<VisionOutput, VisionIssue> {
+        if asset.kind == ModelKind::Ocr {
+            return Err(VisionIssue::OcrOnly);
+        }
+        if asset.is_built_in || asset.provider_key == "local-gguf" {
+            return Err(VisionIssue::TextOnly);
+        }
+        match asset.image_input {
+            None => return Err(VisionIssue::Undeclared),
+            Some(false) => return Err(VisionIssue::TextOnly),
+            Some(true) => {}
+        }
+        if asset.provider_key != "openai-compatible" || !Self::supports_asset(asset) {
+            return Err(VisionIssue::UnsupportedBackend);
+        }
+        if crate::validate_endpoint_url(asset.endpoint.as_deref().unwrap_or_default(), true)
+            .is_err()
+        {
+            return Err(VisionIssue::RemoteEndpoint);
+        }
+        Ok(VisionOutput::Text)
+    }
+
+    /// Keep unknown assets visible for repair without dispatching a request
+    /// through an adapter intended only for a built-in or another model kind.
+    pub fn supports_asset(asset: &ModelAsset) -> bool {
+        Self::find(&asset.provider_key).is_some_and(|d| {
+            d.kind == asset.kind
+                && (asset.is_built_in
+                    || (asset.source == ModelSource::LocalManaged
+                        && asset.local_file_path.is_some()
+                        && matches!(d.key, "local-gguf" | crate::catalog::RAPID_MULTILANG))
+                    || (d.supports_custom_instance
+                        && matches!(
+                            asset.source,
+                            ModelSource::Cloud | ModelSource::LocalExternal
+                        )))
+        })
+    }
+
+    /// The form endpoint has a fixed direction table, including implicit
+    /// Chinese input for every "auto" request with a non-Chinese target.
+    pub fn youdao_free_pair(source: &str, target: &str) -> Option<&'static str> {
+        if matches!(target.to_ascii_lowercase().as_str(), "zh-hant" | "zh-tw") {
+            return None;
+        }
+        fn normalize(code: &str) -> String {
+            match code.to_ascii_lowercase().as_str() {
+                "zh" | "zh-hans" | "zh-cn" | "zh-hant" | "zh-tw" => "zh".into(),
+                "" => "auto".into(),
+                code => code.into(),
+            }
+        }
+        Some(
+            match (normalize(source).as_str(), normalize(target).as_str()) {
+                ("auto", "zh") => "AUTO2ZH_CN",
+                ("auto" | "zh", "en") => "ZH_CN2EN",
+                ("auto" | "zh", "ja") => "ZH_CN2JA",
+                ("auto" | "zh", "ko") => "ZH_CN2KR",
+                ("auto" | "zh", "fr") => "ZH_CN2FR",
+                ("auto" | "zh", "ru") => "ZH_CN2RU",
+                ("auto" | "zh", "es") => "ZH_CN2SP",
+                ("en", "zh") => "EN2ZH_CN",
+                ("ja", "zh") => "JA2ZH_CN",
+                ("ko", "zh") => "KR2ZH_CN",
+                ("fr", "zh") => "FR2ZH_CN",
+                ("ru", "zh") => "RU2ZH_CN",
+                ("es", "zh") => "SP2ZH_CN",
+                _ => return None,
+            },
+        )
+    }
+
+    pub fn language_limit(provider: &str, source: &str, target: &str) -> Option<LanguageLimit> {
+        if provider == "youdao-free" {
+            return match Self::youdao_free_pair(source, target) {
+                None if matches!(target.to_ascii_lowercase().as_str(), "zh-hant" | "zh-tw") => {
+                    Some(LanguageLimit::SimplifiedOnly)
+                }
+                None => Some(LanguageLimit::UnsupportedPair),
+                Some(pair)
+                    if (source.is_empty() || source.eq_ignore_ascii_case("auto"))
+                        && pair.starts_with("ZH_CN2") =>
+                {
+                    Some(LanguageLimit::AssumesChinese)
+                }
+                _ => None,
+            };
+        }
+        (matches!(target, "zh-Hans" | "zh-Hant")
+            && Self::find(provider)
+                .is_some_and(|d| d.wire_language("zh-Hans") == d.wire_language("zh-Hant")))
+        .then_some(LanguageLimit::SharedChineseCode)
+    }
+
     pub fn all() -> &'static [ProviderDescriptor] {
         PROVIDERS
     }

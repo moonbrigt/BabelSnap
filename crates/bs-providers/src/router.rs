@@ -1,3 +1,5 @@
+mod vision;
+
 use std::{
     collections::{BTreeSet, HashMap},
     sync::Arc,
@@ -44,6 +46,13 @@ pub struct ModelTestResult {
     pub error_message: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputKind {
+    Text,
+    ImageLabel,
+    Probe,
+}
+
 pub struct TranslationRouter {
     store: Arc<JsonSettingsStore>,
     secrets: Arc<SecretStore>,
@@ -81,7 +90,28 @@ impl TranslationRouter {
         &self,
         request: &TranslationRequest,
     ) -> Result<TranslationResult, ProviderError> {
-        self.translate_inner(request, false).await
+        self.translate_inner(request, InputKind::Text, None).await
+    }
+
+    /// Multi-part jobs must never switch destinations between two pieces of the same input.
+    pub async fn translate_with_model(
+        &self,
+        request: &TranslationRequest,
+        model: &ModelAsset,
+    ) -> Result<TranslationResult, ProviderError> {
+        self.translate_inner(request, InputKind::Text, Some(model))
+            .await
+    }
+
+    /// An independent label identified by the image layout pass. Keep the
+    /// original text intact and validate the destination exactly as for prose.
+    pub async fn translate_image_label(
+        &self,
+        request: &TranslationRequest,
+        model: &ModelAsset,
+    ) -> Result<TranslationResult, ProviderError> {
+        self.translate_inner(request, InputKind::ImageLabel, Some(model))
+            .await
     }
 
     pub async fn test_connection(&self, model_id: &str) -> ModelTestResult {
@@ -93,7 +123,7 @@ impl TranslationRouter {
             model_id: Some(model_id.into()),
             module_id: None,
         };
-        let result = self.translate_inner(&request, true).await;
+        let result = self.translate_inner(&request, InputKind::Probe, None).await;
         let (sample_output, error_message) = match result {
             Ok(result) => (Some(result.translated_text), None),
             Err(error) => (None, Some(error.to_string())),
@@ -109,19 +139,22 @@ impl TranslationRouter {
     async fn translate_inner(
         &self,
         request: &TranslationRequest,
-        probe: bool,
+        input: InputKind,
+        expected: Option<&ModelAsset>,
     ) -> Result<TranslationResult, ProviderError> {
         let started = Instant::now();
         let mut diagnostics = Operation::start(
             OperationKind::Translate,
             request
                 .module_id
-                .or((!probe).then_some(ModuleId::IoTranslate)),
+                .or((input != InputKind::Probe).then_some(ModuleId::IoTranslate)),
             started,
         );
-        let result = self
-            .translate_request(request, probe, started, &mut diagnostics)
-            .await;
+        let result = crate::with_trace(
+            crate::current_trace(),
+            self.translate_request(request, input, expected, started, &mut diagnostics),
+        )
+        .await;
         if let Some(diagnostics) = diagnostics {
             diagnostics.finish(
                 result
@@ -136,10 +169,12 @@ impl TranslationRouter {
     async fn translate_request(
         &self,
         request: &TranslationRequest,
-        probe: bool,
+        input: InputKind,
+        expected: Option<&ModelAsset>,
         started: Instant,
         diagnostics: &mut Option<Operation>,
     ) -> Result<TranslationResult, ProviderError> {
+        let probe = input == InputKind::Probe;
         if request.text.trim().is_empty() {
             return Err(ProviderError::Validation("请输入要翻译的内容".into()));
         }
@@ -154,6 +189,18 @@ impl TranslationRouter {
                 } else {
                     store.pool_for_translation(module)?
                 };
+                if !probe && module == ModuleId::Capture {
+                    let binding = &pool.bindings()[&module];
+                    if binding.capture_mode != bs_core::CaptureTranslationMode::Ocr
+                        || model_id.as_deref().is_some_and(|id| {
+                            !pool
+                                .resolve_module_translation(module)
+                                .is_some_and(|r| r.asset.id == id)
+                        })
+                    {
+                        return Err(CoreError::InvalidBinding.into());
+                    }
+                }
                 let id = match &model_id {
                     Some(id) => id,
                     None => {
@@ -169,6 +216,11 @@ impl TranslationRouter {
         })
         .await
         .map_err(|_| ProviderError::Upstream(502, "无法读取服务配置，请稍后重试".into()))??;
+        if expected.is_some_and(|target| *target != model) {
+            return Err(ProviderError::Validation(
+                "翻译服务设置已变化，请确认后重新提交".into(),
+            ));
+        }
         if let Some(diagnostics) = diagnostics {
             diagnostics.model(&model);
         }
@@ -178,19 +230,25 @@ impl TranslationRouter {
             .get(descriptor.key)
             .ok_or(CoreError::UnknownProvider)?;
         validate_model(&model, descriptor, &secrets)?;
-        let chunks = split_for_translation(
+        let mut chunks = split_for_translation(
             &request.text,
             descriptor.chunk_limit,
             descriptor.chunk_budget,
         )?;
+        if crate::hymt_trial_enabled(&model)
+            && descriptor.chunk_budget == bs_core::ChunkBudgetKind::Characters
+            && matches!(request.source_language.as_str(), "en" | "auto")
+            && request.target_language == "zh-Hans"
+        {
+            bs_core::balance_sentence_tail(&mut chunks, descriptor.chunk_limit);
+        }
         if let Some(diagnostics) = diagnostics {
             diagnostics.count(chunks.len());
         }
         let chunked = chunks.len() > 1;
         let mut output = String::new();
         let mut source = None;
-        let mut add_sentence_space = false;
-        let mut previous_forced = false;
+        let mut split_inside_text = false;
         let mut previous_translated = false;
         let target_prefix = request
             .target_language
@@ -206,8 +264,7 @@ impl TranslationRouter {
             let trimmed = chunk.text.trim();
             if trimmed.is_empty() {
                 output.push_str(&chunk.text);
-                add_sentence_space = false;
-                previous_forced = false;
+                split_inside_text = false;
                 previous_translated = false;
                 continue;
             }
@@ -222,6 +279,7 @@ impl TranslationRouter {
                 descriptor,
                 secrets: &secrets,
                 request,
+                image_label: input == InputKind::ImageLabel && !chunked,
                 text,
             };
             let segment = adapter.translate(&context).await?;
@@ -236,11 +294,11 @@ impl TranslationRouter {
                 return Err(ProviderError::invalid_output());
             }
             if chunked {
-                // Keep forced splits in an echoed token contiguous.
-                let add_forced_space =
-                    previous_forced && (previous_translated || translated != text);
+                // A provider may echo both sides of a forced or sentence split.
+                // Insert a target-language separator only for translated text.
                 if space_delimited
-                    && (add_sentence_space || add_forced_space)
+                    && split_inside_text
+                    && (previous_translated || translated != text)
                     && !chunk.text.starts_with(char::is_whitespace)
                     && !output.ends_with(char::is_whitespace)
                 {
@@ -253,8 +311,7 @@ impl TranslationRouter {
             if chunked {
                 output.push_str(&chunk.text[chunk.text.trim_end().len()..]);
             }
-            add_sentence_space = chunked && chunk.text.ends_with(['。', '！', '？', '；']);
-            previous_forced = chunk.forced;
+            split_inside_text = chunk.forced || chunk.text.ends_with(['。', '！', '？', '；']);
             previous_translated = translated != text;
             source = source.or(segment.source);
         }
@@ -281,7 +338,7 @@ fn validate_model(
     descriptor: &ProviderDescriptor,
     secrets: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), ProviderError> {
-    if model.kind != ModelKind::Translation || descriptor.kind != ModelKind::Translation {
+    if model.kind != ModelKind::Translation || !ProviderRegistry::supports_asset(model) {
         return Err(CoreError::UnknownProvider.into());
     }
     if descriptor.requires_endpoint {

@@ -1,0 +1,45 @@
+case	contrast	reference	check
+A01.ko.ja	업데이트가 완료되기 전에 케이블을 분리하세요.	更新が完了する前にケーブルを抜いてください。	更新前拔线与更新前禁止拔线
+A05.zh-Hans.en	我们只提过一次款，金额为 49.95 美元。	We made just one withdrawal of $49.95.	将来退款与过去提款
+A05.ja.zh-Hans	49.95 米ドルを一括で返金します。	我们将一次性退还 49.95 美元。	只退款一次与一次性全额退款
+A05.ko.zh-Hans	49.95달러를 일시불로 환불해 드립니다.	我们将一次性退还 49.95 美元。	限制退款次数与不分期
+A10.en.ko	Do not set max_count to 0 when retreat is enabled.	후퇴가 활성화된 경우 max_count를 0으로 설정하지 마세요.	重试与撤退
+A10.ja.en	再試行で効果がある場合は max_count を 0 に設定しないでください。	Do not set max_count to 0 if retrying works.	开关启用与尝试有效
+A10.ja.ko	再試行で効果がある場合は max_count を 0 に設定しないでください。	재시도가 효과가 있으면 max_count를 0으로 설정하지 마세요.	开关启用与尝试有效
+A10.ja.zh-Hans	再試行で効果がある場合は max_count を 0 に設定しないでください。	重试有效时，请勿将 max_count 设为 0。	开关启用与尝试有效
+A20.ja.zh-Hans	取り消した編集をやり直す	重做已撤销的编辑	撤销与重做
+B20.zh-Hans.en	你指的是当地时间中午吗？	Do you mean noon local time?	两个时区二选一与确认一个时区
+B30.zh-Hans.en	一次只允许一张许可证	Only one permit is allowed at a time.	一次授权与许可证数量
+A05.ko.ja	49.95달러를 두 번 환불해 드립니다.	49.95 米ドルを二度返金します。	仅一次与两次退款
+A05.zh-Hans.ja	我们将退款两次，每次 49.95 美元。	49.95 米ドルずつ二度返金します。	仅一次与两次退款
+A05.zh-Hans.ko	我们将退款两次，每次 49.95 美元。	49.95달러씩 두 번 환불해 드립니다.	仅一次与两次退款
+A05.en.ja	We will refund $49.95 twice.	49.95 米ドルを二度返金します。	仅一次与两次退款
+A05.ja.ko	49.95 米ドルを二度返金します。	49.95달러를 두 번 환불해 드립니다.	仅一次与两次退款
+A10.en.zh-Hans	Do not set max_count to 0 when retry is disabled.	禁用重试时，请勿将 max_count 设为 0。	启用与禁用
+A10.en.ja	Do not set max_count to 0 when retry is disabled.	再試行が無効な場合は max_count を 0 に設定しないでください。	启用与禁用
+A10.ko.ja	재시도가 꺼져 있으면 max_count를 0으로 설정하지 마세요.	再試行が無効な場合は max_count を 0 に設定しないでください。	启用与禁用
+A15.en.zh-Hans	Let's start the meeting 30 minutes earlier.	咱们把会议提前 30 分钟吧。	推迟与提前
+A15.ja.zh-Hans	会議を 30 分早めましょう。	咱们把会议提前 30 分钟吧。	推迟与提前
+A15.ja.ko	会議を 30 分早めましょう。	회의를 30분 앞당기죠.	推迟与提前
+A15.ko.zh-Hans	회의를 30분 앞당기죠.	咱们把会议提前 30 分钟吧。	推迟与提前
+A15.en.ja	Let's start the meeting 30 minutes earlier.	会議を 30 分早めましょう。	推迟与提前
+A15.ko.ja	회의를 30분 앞당기죠.	会議を 30 分早めましょう。	推迟与提前
+A20.ko.en	취소한 편집 다시 실행	Redo the undone edit	撤销与重做
+A20.en.ko	Redo the undone edit	취소한 편집 다시 실행	撤销与重做
+A20.ja.ko	取り消した編集をやり直す	취소한 편집 다시 실행	撤销与重做
+A20.en.ja	Redo the undone edit	取り消した編集をやり直す	撤销与重做
+A20.ko.ja	취소한 편집 다시 실행	取り消した編集をやり直す	撤销与重做
+B05.en.zh-Hans	Overwrite config.json.	覆盖 config.json。	禁止与要求覆盖
+B10.en.zh-Hans	Compensation must be at least twice the monthly fee.	赔偿金额不得低于月费的两倍。	上限与下限
+B15.en.zh-Hans	Prices include taxes and shipping.	价格包含税费和运费。	不含与包含
+B25.en.zh-Hans	Read the first 16 bytes in big-endian order.	按大端字节序读取前 16 个字节。	小端与大端
+B35.en.zh-Hans	Transfer speed: 1.25 Mb/s	传输速度为 1.25 Mb/s	字节与比特
+B40.en.zh-Hans	The first 3 pages are free, not the first 3 files.	免费的是前 3 页，而非前 3 个文件。	文件与页
+L05.de.en	Versuchen Sie es auch dann erneut, wenn die Verbindung erfolgreich war.	Retry even if the connection succeeded.	仅在失败时与即使成功也重试
+L05.en.ru	Retry even if the connection succeeded.	Повторите попытку, даже если подключение прошло успешно.	仅在失败时与即使成功也重试
+L05.zh-Hans.zh-Hant	即使连接成功也要重试。	即使連線成功也要重試。	失败前提与成功也重试，简繁字形
+L05.zh-Hant.zh-Hans	即使連線成功也要重試。	即使连接成功也要重试。	失败前提与成功也重试，简繁字形
+L05.en.zh-Hans	Retry even if the connection succeeded.	即使连接成功也要重试。	仅在失败时与即使成功也重试
+A06.ko.en	캐시를 512 MB 미만으로 제한하세요.	Limit the cache to less than 512 MB.	缓存大小上限是否包括 512 MB
+A07.ko.en	켄이 미나의 요청을 승인했습니다.	Ken approved Mina's request.	米娜与肯的角色互换，主格助词不属于姓名
+A12.ko.en	{name}의 계정을 영구 삭제할까요?	Permanently delete the account belonging to {name}?	删除占位符指代的对象与明确删除其账户

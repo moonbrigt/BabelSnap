@@ -51,6 +51,154 @@ fn motion(editor: &mut Editor, x: i32, y: i32) {
 }
 
 #[test]
+fn first_exposure_restores_the_whole_mask_before_and_after_fast_release() {
+    let bounds = IntRect::new(0, 0, 1920, 1080);
+    let fixture = DesktopSnapshot {
+        bounds,
+        width: bounds.width as u32,
+        height: bounds.height as u32,
+        rgba: vec![255; (bounds.width * bounds.height * 4) as usize],
+    };
+    let mut e = Editor::new(Source::Desktop(fixture), bounds, String::new());
+    let mut target = Surface::new(bounds.width, bounds.height).unwrap();
+    let mut expected = Surface::new(bounds.width, bounds.height).unwrap();
+    let pixel = |surface: &mut Surface, x: usize, y: usize| {
+        let index = (y * bounds.width as usize + x) * 4;
+        let data = surface.pixels();
+        [data[index], data[index + 1], data[index + 2]]
+    };
+    for (held, preview) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut canvas = Canvas::new(bounds).unwrap();
+        let press = IntPoint::new(165, 132);
+        e.image.rect = IntRect::default();
+        e.pointer = press;
+        e.drag = Some(Drag::Pending(press, Some(bounds)));
+        assert!(canvas.needs_full_exposure(&e));
+        if preview {
+            canvas.paint_test_frame(target.dc, &e, true);
+            assert_eq!(e.preview_region(), bounds);
+            assert!(!canvas.needs_full_exposure(&e));
+            assert!(!canvas.repair_exposure(target.dc).unwrap());
+        }
+        e.drag = Some(Drag::New(press));
+        if held {
+            motion(&mut e, 986, 605);
+        } else {
+            motion(&mut e, 684, 488);
+            e.drag = None;
+        }
+        // Clip the initial paint or the one that replaces a full-screen
+        // candidate. Successful blits can leave the old unmasked pixels.
+        assert!(canvas.needs_full_exposure(&e));
+        if !preview {
+            target.pixels().fill(255);
+        }
+        unsafe {
+            let saved = SaveDC(target.dc);
+            assert_ne!(saved, 0);
+            assert_ne!(IntersectClipRect(target.dc, 0, 0, 4, 4), 0);
+            canvas.paint_test_frame(target.dc, &e, true);
+            assert_ne!(RestoreDC(target.dc, saved), 0);
+        }
+        assert!(!canvas.needs_full_exposure(&e));
+        assert_eq!(pixel(&mut target, 1440, 900), [255; 3]);
+        // The same check as the posted message must repair a stale destination
+        // and leave an already complete one alone.
+        assert!(canvas.repair_exposure(target.dc).unwrap());
+        assert!(!canvas.repair_exposure(target.dc).unwrap());
+        if held {
+            // Losing the first surface *after* its successful readback used
+            // to leave only a few dim strips around the final selection.
+            target.pixels().fill(255);
+            motion(&mut e, 684, 488);
+            assert!(!canvas.needs_full_exposure(&e));
+            e.drag = None;
+            assert!(canvas.needs_full_exposure(&e));
+            canvas.paint_test_frame(target.dc, &e, true);
+            assert!(!canvas.needs_full_exposure(&e));
+            assert!(
+                !canvas
+                    .damage()
+                    .iter()
+                    .any(|r| r.contains(IntPoint::new(1440, 900)))
+            );
+        }
+        for (x, y) in [(980, 580), (1160, 780), (26, 50), (1440, 900), (844, 300)] {
+            assert_eq!(
+                pixel(&mut target, x, y),
+                [127; 3],
+                "mask at ({x}, {y}), held={held}"
+            );
+        }
+        assert_eq!(pixel(&mut target, 424, 310), [255; 3]);
+        let [red, green, blue, _] = bs_capture::overlay_ui::palette::ACCENT;
+        for (x, y) in [(165, 132), (684, 310)] {
+            assert_eq!(
+                pixel(&mut target, x, y),
+                [blue, green, red],
+                "handle at ({x}, {y}), held={held}"
+            );
+        }
+        Canvas::new(bounds)
+            .unwrap()
+            .paint_test_frame(expected.dc, &e, false);
+        assert!(
+            target
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(expected.pixels().as_chunks::<4>().0)
+                .all(|(a, b)| a[..3] == b[..3]),
+            "full and incremental presentation differ, held={held}"
+        );
+    }
+}
+
+#[test]
+fn exposure_checks_a_shrinking_preview_away_from_the_diagonal() {
+    let bounds = IntRect::new(0, 0, 1920, 1080);
+    let mut e = fixture(bounds);
+    let preview = IntRect::new(1270, 60, 530, 790);
+    let press = IntPoint::new(1380, 120);
+    let mut canvas = Canvas::new(bounds).unwrap();
+    let mut target = Surface::new(bounds.width, bounds.height).unwrap();
+    e.pointer = press;
+    e.drag = Some(Drag::Pending(press, Some(preview)));
+    canvas.paint_test_frame(target.dc, &e, true);
+    assert!(!canvas.repair_exposure(target.dc).unwrap());
+
+    e.drag = Some(Drag::New(press));
+    motion(&mut e, 1490, 240);
+    e.drag = None;
+    assert!(canvas.needs_full_exposure(&e));
+    // Present the handles but leave the lower half of the previous preview.
+    // None of the fixed probes lie in this part of the window.
+    unsafe {
+        let saved = SaveDC(target.dc);
+        assert_ne!(saved, 0);
+        assert_ne!(IntersectClipRect(target.dc, 0, 0, bounds.width, 400), 0);
+        canvas.paint_test_frame(target.dc, &e, true);
+        assert_ne!(RestoreDC(target.dc, saved), 0);
+    }
+    assert!(canvas.repair_exposure(target.dc).unwrap());
+    assert!(!canvas.repair_exposure(target.dc).unwrap());
+    let mut expected = Surface::new(bounds.width, bounds.height).unwrap();
+    Canvas::new(bounds)
+        .unwrap()
+        .paint_test_frame(expected.dc, &e, false);
+    assert!(
+        target
+            .pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.pixels().as_chunks::<4>().0)
+            .all(|(a, b)| a[..3] == b[..3])
+    );
+}
+
+#[test]
 fn failed_bitblt_copies_updated_pixels_only_in_the_dirty_region() {
     let bounds = IntRect::new(0, 0, 900, 480);
     let mut editor = fixture(bounds);
@@ -115,6 +263,10 @@ fn dirty_frames_match_the_full_win32_repaint() {
         check(&e, "initial hover");
         motion(&mut e, 380, 220);
         check(&e, "hover magnifier moves within the same window");
+        for (x, y) in [(392, 220), (385, 210), (390, 215), (355, 233), (340, 223)] {
+            motion(&mut e, x, y);
+            check(&e, "overlapping lens and reversal");
+        }
         motion(&mut e, r.width * 4 / 5, r.height / 2);
         check(&e, "hover changes windows");
         motion(&mut e, r.width - 1, r.height - 1);
@@ -206,6 +358,25 @@ fn dirty_frames_match_the_full_win32_repaint() {
 }
 
 #[test]
+fn hover_inside_an_unchanged_4k_window_only_updates_the_two_lens_footprints() {
+    let desktop = IntRect::new(-1920, -400, 3840, 2160);
+    let mut editor = fixture(desktop);
+    let mut canvas = Canvas::new(editor.screen).unwrap();
+    let target = Surface::new(editor.screen.width, editor.screen.height).unwrap();
+    for x in [1130, 1133, 1147, 1550, 1231] {
+        motion(&mut editor, x, 721);
+        canvas.paint_test_frame(target.dc, &editor, true);
+        assert_eq!(editor.screen_pointer(), IntPoint::new(x - 1920, 321));
+        assert_eq!(canvas.sample(&editor), Some([248, 250, 252]));
+        if x != 1130 {
+            assert_eq!(canvas.damage().len(), 2);
+            let area: i32 = canvas.damage().iter().map(|r| r.width * r.height).sum();
+            assert!(area < desktop.width * desktop.height / 4);
+        }
+    }
+}
+
+#[test]
 #[ignore = "manual Release benchmark of the live renderer and GDI presentation"]
 fn capture_frame_benchmark() {
     for (width, height) in [(1920, 1080), (3840, 2160)] {
@@ -233,11 +404,13 @@ fn capture_frame_benchmark() {
                 }
                 elapsed.sort_by(f64::total_cmp);
                 eprintln!(
-                    "{width}x{height} {} {}: mean={:.3} ms/frame p95={:.3} ms/frame (n={})",
+                    "{width}x{height} {} {}: mean={:.3} ms/frame p50={:.3} p95={:.3} max={:.3} (n={})",
                     if drag { "drag" } else { "hover" },
                     if partial { "dirty" } else { "full" },
                     elapsed.iter().sum::<f64>() / elapsed.len() as f64,
+                    elapsed[elapsed.len().div_ceil(2) - 1],
                     elapsed[elapsed.len() * 95 / 100 - 1],
+                    elapsed[elapsed.len() - 1],
                     elapsed.len(),
                 );
             }
@@ -259,7 +432,9 @@ fn capture_desktop_review() {
     let mut e = fixture(desktop);
     let window = NativeWindow::popup(desktop, WS_EX_NOACTIVATE).unwrap();
     let mut canvas = Canvas::new(e.screen).unwrap();
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/review-067");
+    let dir = std::env::var_os("BABELSNAP_CAPTURE_REVIEW_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/review-067"));
     fs::create_dir_all(&dir).unwrap();
 
     let save = |name: &str, canvas: &Canvas| {
@@ -280,19 +455,30 @@ fn capture_desktop_review() {
             .unwrap();
     };
     window.show(false);
-    for (x, y) in [(280, 140), (570, 360), (350, 280), (510, 220)] {
+    for (x, y, expose) in [
+        (280, 140, true),
+        (570, 360, false),
+        (350, 280, false),
+        (510, 220, false),
+    ] {
         motion(&mut e, x, y);
-        canvas.paint(window.0, &e).unwrap();
+        assert_eq!(canvas.paint(window.0, &e).unwrap(), expose);
+        if expose {
+            canvas.verify_exposure(window.0).unwrap();
+        }
     }
     save("01-fast-hover-magnifier.png", &canvas);
 
     e.drag = Some(Drag::New(IntPoint::new(225, 122)));
-    for (x, y) in [(430, 310), (1000, 515), (945, 468)] {
+    for (x, y, expose) in [(430, 310, true), (1000, 515, false), (945, 468, false)] {
         motion(&mut e, x, y);
-        canvas.paint(window.0, &e).unwrap();
+        assert_eq!(canvas.paint(window.0, &e).unwrap(), expose);
+        if expose {
+            canvas.verify_exposure(window.0).unwrap();
+        }
     }
     e.drag = None;
-    canvas.paint(window.0, &e).unwrap();
+    assert!(!canvas.paint(window.0, &e).unwrap());
     save("02-fast-drag-toolbar.png", &canvas);
 }
 
@@ -369,7 +555,9 @@ fn desktop_border_move_after_delete() {
             .all(|(a, b)| a[..3] == b[..3]),
         "overlay was occluded or the screen differed from the renderer"
     );
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/verify-087");
+    let dir = std::env::var_os("BABELSNAP_BORDER_REVIEW_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/verify-087"));
     fs::create_dir_all(&dir).unwrap();
     super::super::image::encode(
         fs::File::create(dir.join("03-capture-border-move-after-delete.png")).unwrap(),

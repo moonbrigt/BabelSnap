@@ -32,6 +32,7 @@ pub(crate) enum Operation {
     Recording(bool),
     RefreshApps,
     Hover(u64),
+    Cancel(u64),
     Retry(u64, Option<String>, Option<String>),
     Dismiss(u64),
 }
@@ -68,17 +69,25 @@ impl Coordinator {
             updates,
         }
     }
-    pub fn sync(&mut self, service: &AppService) -> AppResult<Status> {
+    pub fn route_changed(&mut self) {
         self.queue.cancel();
+        self.reset_input();
+    }
+    fn reset_input(&mut self) {
         self.hover = None;
         self.machine = Default::default();
         self.gesture_target = None;
+        // Input already queued by the hook must not cross a change of recipient.
+        self.origin = Instant::now();
+    }
+    pub fn sync(&mut self, service: &AppService) -> AppResult<Status> {
+        self.route_changed();
         self.epoch = self.epoch.wrapping_add(1);
         self.hook.disable();
         self.hotkey.unregister_all();
         self.settings = None;
         let s = service.settings.selection()?;
-        if !service.settings.labs()?.is_enabled(MODULE) || !s.enabled || s.is_paused {
+        if !service.settings.labs()?.is_enabled(MODULE) || !settings::listening(&s) {
             return Ok(Status::Notice("selection-paused"));
         }
         if self.recording && s.mode == SelectionTriggerMode::SelectThenHotkey {
@@ -165,7 +174,7 @@ impl Coordinator {
                     && self.recording
                     && self.listen
                     && cfg!(any(windows, target_os = "linux", target_os = "macos"))
-                    && !service.settings.selection()?.is_paused
+                    && settings::listening(&service.settings.selection()?)
                     && service.settings.labs()?.is_enabled(MODULE)
                     && let Err(error) =
                         GlobalHotkeyHost::default().register(2, key, Arc::new(|_| {}))
@@ -200,7 +209,7 @@ impl Coordinator {
             }
             Operation::RefreshApps => match bs_platform::list_running_visible_apps() {
                 Ok(apps) => emit(Display::Apps(apps)),
-                Err(_) => emit(Display::notice("selection-apps-failed")),
+                Err(_) => emit(Display::Notice("selection-apps-failed")),
             },
             Operation::Hover(id) if id == self.queue.generation => {
                 if let Some(request) = self.hover.take() {
@@ -222,6 +231,7 @@ impl Coordinator {
                         let mut binding = snapshot.pool.bindings()[&MODULE].clone();
                         binding.translation_model_id = Some(model_id.clone());
                         service.select_module_binding(binding, true)?;
+                        self.reset_input();
                         true
                     } else {
                         false
@@ -233,6 +243,10 @@ impl Coordinator {
                     self.queue.retry(service.clone(), req, self.updates.clone());
                     return Ok(changed);
                 }
+            }
+            Operation::Cancel(id) if id == self.queue.session_id => {
+                self.queue.cancel_translation();
+                emit(Display::Cancelled(id));
             }
             Operation::Dismiss(id) if id == self.queue.session_id => {
                 self.queue.cancel();
@@ -255,11 +269,29 @@ impl Coordinator {
         if matches!(
             sample.input,
             SelectionInput::Down { .. } | SelectionInput::OtherButtonDown
-        ) && (self.hover.is_some() || (!cfg!(windows) && self.queue.request.is_some()))
-        {
-            emit(Display::Outside(sample.point));
+        ) {
+            // Retire only pending acquisition. A click on a popup must not
+            // discard an already acquired translation or its retry context.
+            #[cfg(windows)]
+            if matches!(
+                settings.mode,
+                SelectionTriggerMode::HoldModifierDrag | SelectionTriggerMode::AutoOnSelect
+            ) && self.queue.request.as_ref().is_some_and(|req| {
+                req.text.is_none() && matches!(req.sample.input, SelectionInput::Up { .. })
+            }) {
+                emit(Display::WaitingForCtrl(self.queue.generation, None));
+                self.queue.cancel();
+            }
+            if self.hover.is_some() || (!cfg!(windows) && self.queue.request.is_some()) {
+                emit(Display::Outside(sample.point));
+            }
         }
-        if sample.input == SelectionInput::OtherButtonDown {
+        if matches!(
+            sample.input,
+            SelectionInput::OtherButtonDown | SelectionInput::Interrupted
+        ) {
+            self.machine = Default::default();
+            self.gesture_target = None;
             return Ok(());
         }
         let check = bs_platform::selection_diag::Timer::start();
@@ -276,32 +308,53 @@ impl Coordinator {
                 selection_diag::gesture_miss(GestureMiss::TargetUnavailable, sample.time);
             }
             if sample.input == SelectionInput::Hotkey {
-                emit(Display::notice("selection-target"));
+                emit(Display::Notice("selection-target"));
             }
             return Ok(());
         };
-        self.trigger(service, sample, app, emit)
+        self.trigger(
+            service,
+            sample,
+            app,
+            || {
+                let focused = bs_platform::foreground_sample()?.target;
+                Some((focused, bs_platform::app_info(focused)?))
+            },
+            emit,
+        )
     }
     fn trigger(
         &mut self,
         service: &Arc<AppService>,
         sample: SelectionSample,
-        mut app: ForegroundAppInfo,
+        app: ForegroundAppInfo,
+        foreground: impl FnOnce() -> Option<(SelectionTarget, ForegroundAppInfo)>,
         emit: &impl Fn(Display),
     ) -> AppResult<()> {
         let Some(settings) = &self.settings else {
             return Ok(());
         };
         let previous = self.gesture_target;
-        let same_process_drag = settings.mode == SelectionTriggerMode::HoldModifierDrag
-            && matches!(
-                sample.input,
-                SelectionInput::Up { .. } | SelectionInput::Modifier { .. }
-            )
-            && previous.is_some_and(|target| target.pid != 0 && target.pid == sample.target.pid);
+        // The Windows hook already normalizes child controls to GA_ROOT. An overlapping
+        // popup can end a drag only if the window where it started still has focus.
+        // A different document in the same process may have an unrelated selection.
+        let origin = previous
+            .filter(|start| {
+                *start != sample.target
+                    && start.pid != 0
+                    && start.pid == sample.target.pid
+                    && settings.mode == SelectionTriggerMode::HoldModifierDrag
+                    && matches!(
+                        sample.input,
+                        SelectionInput::Up { .. } | SelectionInput::Modifier { .. }
+                    )
+            })
+            .and_then(|start| {
+                foreground().filter(|(focused, info)| *focused == start && info.allowed(settings))
+            });
         let window_changed =
-            previous.is_some_and(|target| target != sample.target) && !same_process_drag;
-        if previous != Some(sample.target) && !same_process_drag {
+            previous.is_some_and(|target| target != sample.target) && origin.is_none();
+        if previous != Some(sample.target) && origin.is_none() {
             self.machine = Default::default();
             self.gesture_target = Some(sample.target);
         }
@@ -338,21 +391,7 @@ impl Coordinator {
             },
             sample.time,
         );
-        let mut target = sample.target;
-        // If the pointer ended over a popup, use the original endpoint when it still has focus.
-        // Acquisition still checks the exact foreground window and the focused element.
-        if cfg!(windows)
-            && same_process_drag
-            && let Some(down) = previous.filter(|down| *down != sample.target)
-            && bs_platform::foreground_sample().is_some_and(|focused| focused.target == down)
-        {
-            let Some(focused_app) = bs_platform::app_info(down).filter(|app| app.allowed(settings))
-            else {
-                return Ok(());
-            };
-            target = down;
-            app = focused_app;
-        }
+        let (target, app) = origin.unwrap_or((sample.target, app));
         let req = Request {
             sample: SelectionSample {
                 target,
@@ -381,11 +420,19 @@ impl Coordinator {
         update: Update,
         service: &Arc<AppService>,
         emit: &impl Fn(Display),
-    ) -> AppResult<bool> {
+    ) -> AppResult<()> {
         match update {
-            Update::Input(epoch, sample) if epoch == self.epoch => {
+            Update::Input(epoch, sample) if epoch == self.epoch && sample.time >= self.origin => {
                 self.input(service, sample, emit)?
             }
+            #[cfg(windows)]
+            Update::WaitingForCtrl(id, true) if id == self.queue.generation => {
+                if let Some(req) = &self.queue.request {
+                    emit(Display::WaitingForCtrl(id, Some(req.sample.point)));
+                }
+            }
+            #[cfg(windows)]
+            Update::WaitingForCtrl(id, false) => emit(Display::WaitingForCtrl(id, None)),
             Update::Acquired(id, text) if id == self.queue.generation => {
                 if let Some(req) = &mut self.queue.request {
                     req.text = Some(text.clone());
@@ -394,17 +441,22 @@ impl Coordinator {
                         req.sample.point,
                         text,
                         req.target.clone(),
+                        self.queue.trace,
                     ));
                 }
             }
             Update::Finished(id, result) if id == self.queue.generation => match result {
                 Ok(entry) => {
-                    let history_id = service.record_translation(&entry)?;
+                    let trace = self.queue.trace;
+                    let history_id = service.enqueue_history_traced(entry.clone(), trace);
                     emit(Display::Done(
                         self.queue.session_id,
-                        TranslationOutcome { entry, history_id },
+                        TranslationOutcome {
+                            entry,
+                            history_id,
+                            trace,
+                        },
                     ));
-                    return Ok(true);
                 }
                 Err(e) => {
                     let code = match e {
@@ -429,12 +481,13 @@ impl Coordinator {
                             code,
                             "selection-empty"
                                 | "selection-clipboard"
+                                | "selection-protected"
                                 | "selection-release"
                                 | "selection-clipboard-too-large"
                         )
                     {
                         emit(Display::DragMiss(req.sample.point, code));
-                        return Ok(false);
+                        return Ok(());
                     }
                     let notify = self.queue.request.as_ref().is_some_and(|req| {
                         req.text.is_none()
@@ -451,6 +504,6 @@ impl Coordinator {
             },
             _ => {}
         }
-        Ok(false)
+        Ok(())
     }
 }

@@ -55,7 +55,7 @@ fn substantial_runs<T>(
     active: impl Fn(&T) -> bool,
     frame_width: usize,
 ) -> impl Iterator<Item = Range<usize>> {
-    let minimum = (frame_width / 30).clamp(4, 14);
+    let minimum = minimum_columns(frame_width);
     columns
         .split(move |column| !active(column))
         .scan(0, |x, run| {
@@ -64,6 +64,10 @@ fn substantial_runs<T>(
             Some(start..start + run.len())
         })
         .filter(move |run| run.len() >= minimum)
+}
+
+fn minimum_columns(width: usize) -> usize {
+    (width / 30).clamp(4, 14)
 }
 
 // Reuse the verified displacement to distinguish newly moving columns from
@@ -98,6 +102,70 @@ pub(super) fn extend_motion(
     let right = substantial_runs(&counts[right..], moving, w)
         .last()
         .map_or(right, |run| right + run.end);
+    // A wide image may first enter an otherwise empty gutter in the newly
+    // exposed rows. Accept contiguous detail touching the established body
+    // only when the whole old overlap aligns. A separate badge, a flat
+    // button or the scrollbar does not justify crossing a fixed sidebar.
+    let enters = |&x: &usize| {
+        if counts[x].1 != 0 {
+            return false;
+        }
+        let mut first = None;
+        for y in rows.end - dy..rows.end {
+            let old = &above.row(y).as_chunks::<4>().0[x];
+            let new = &below.row(y).as_chunks::<4>().0[x];
+            if changed(old, new, above, below) {
+                let value = below.gray(new);
+                if first.get_or_insert(value).abs_diff(value) > CHANGE {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    // A one-pixel animation step exposes only a single scanline, so vertical
+    // contrast cannot confirm it yet. Look for several independent edges in
+    // a contiguous new strip. A solid sidebar badge still fails this test.
+    let old = above.row(rows.end - 1).as_chunks::<4>().0;
+    let line = below.row(rows.end - 1);
+    let new = line.as_chunks::<4>().0;
+    let fresh = |x: usize| {
+        counts[x].1 == 0
+            && if above.format == below.format {
+                old[x] != new[x]
+            } else {
+                changed(&old[x], &new[x], above, below)
+            }
+    };
+    let widen = |n: usize, strip: Range<usize>| {
+        if strip.len() > n
+            && strip.len() >= minimum_columns(w)
+            && super::anchors::detailed(&line[strip.start * 4..strip.end * 4])
+        {
+            strip.len()
+        } else if n >= minimum_columns(w) {
+            n
+        } else {
+            0
+        }
+    };
+    // Inside a textured scanline, one pixel can equal the old canvas.
+    // Bridge only a single aligned pixel between changing, textured neighbors.
+    // Never cross a quiet gutter or a separate solid badge.
+    let continuous = |&x: &usize| {
+        fresh(x)
+            || (x >= 2
+                && x + 2 < w
+                && counts[x].1 == 0
+                && fresh(x - 1)
+                && fresh(x + 1)
+                && new[x - 2] != new[x - 1]
+                && new[x + 1] != new[x + 2])
+    };
+    let a = left - (0..left).rev().take_while(continuous).count();
+    let b = right + (right..w).take_while(continuous).count();
+    let left = left - widen((0..left).rev().take_while(enters).count(), a..left);
+    let right = right + widen((right..w).take_while(enters).count(), right..b);
     rect(left..right, rows)
 }
 
@@ -148,18 +216,23 @@ pub(super) fn extend(
         };
         let rows = top..bottom - dy;
         let mut adjacent = 0;
+        let mut range = (u8::MAX, u8::MIN);
         for y in rows.clone() {
             let a = p(previous, y + dy, x);
             let b = p(next, y, x);
             if a.abs_diff(b) > CHANGE {
                 return false;
             }
+            range = (range.0.min(a), range.1.max(a));
             adjacent += usize::from(
                 a.abs_diff(p(previous, y + dy, neighbor)) <= 10
                     && b.abs_diff(p(next, y, neighbor)) <= 10,
             );
         }
-        adjacent * 4 >= rows.len() * 3
+        // A whole-row motion leaves common leading digits ("000") and table
+        // stripes unchanged at zero displacement. They are still content when
+        // the entire column aligns at dy and shares the table's canvas.
+        adjacent * 4 >= rows.len() * 3 || (range.1 - range.0 > CHANGE && adjacent * 4 >= rows.len())
     };
     while left > 0 && canvas(left - 1, left) {
         left -= 1;

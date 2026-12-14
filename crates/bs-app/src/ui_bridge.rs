@@ -49,14 +49,17 @@ impl Drop for Connection {
 pub(crate) struct UiState {
     pub snapshot: Option<Box<AppSnapshot>>,
     pub pool_module: Option<ModuleId>,
+    pub choosing_model: bool,
     pub history: Vec<HistoryEntry>,
     pub history_id: String,
     pub history_ticket: i32,
     pub history_limit: usize,
     pub result: Option<TranslationOutcome>,
     pub translation_ticket: i32,
+    pub pending_languages: Option<(i32, i32)>,
     pub lookup_ticket: i32,
     pub test_ticket: i32,
+    pub testing_image: bool,
     pub runtime_model: Option<String>,
     pub rapid_model: Option<String>,
     pub files: crate::io_ui::FileUiState,
@@ -206,7 +209,32 @@ impl Bridge {
     }
 
     pub(crate) fn bind(self: &Rc<Self>, window: &MainWindow) {
+        window.on_inspect_module(self.listen(|_, ui, page| {
+            let Some(id) = vm::module(page) else { return };
+            if bs_core::LabsCatalog::all()
+                .iter()
+                .any(|f| f.id == id && f.has_settings())
+            {
+                ui.invoke_navigate(page);
+            }
+        }));
         window.on_navigate(self.listen(|bridge, ui, mut page| {
+            let disabled = vm::module(page).is_some_and(|id| {
+                bridge
+                    .state
+                    .lock()
+                    .expect("UI state poisoned")
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| !s.labs.is_enabled(id))
+            });
+            let settings = bs_core::LabsCatalog::all()
+                .iter()
+                .any(|f| vm::page(f.id) == page && f.has_settings());
+            if disabled && !settings {
+                page = UiPage::Labs;
+            }
+            ui.set_inspecting_disabled(disabled && settings);
             if page == UiPage::Developer
                 && !ui
                     .get_navigation()
@@ -220,7 +248,7 @@ impl Bridge {
             }
             if page != UiPage::Capture {
                 ui.set_recording_hotkey(false);
-                ui.set_quick_pin_recording(false);
+                ui.set_overlay_recording(-1);
             }
             if page != UiPage::Labs {
                 ui.set_silent_ocr_recording(false);
@@ -229,7 +257,7 @@ impl Bridge {
                 ui.set_selection_recording(false);
             }
             ui.set_active_page(page);
-            if page == UiPage::Selection {
+            if page == UiPage::Selection && !ui.get_inspecting_disabled() {
                 ui.invoke_selection_refresh();
             }
             if page == UiPage::General {
@@ -270,9 +298,6 @@ impl Bridge {
         window.on_filter_labs(move |_, _| filter(()));
         let toggle = self.listen(|bridge, ui, (page, value): (UiPage, bool)| {
             if let Some(module) = vm::module(page) {
-                if module == ModuleId::IoTranslate && !value {
-                    bridge.invalidate_translation(ui);
-                }
                 bridge.send(ui, Command::Lab(module, value));
             }
         });

@@ -1,12 +1,14 @@
 #[cfg(not(windows))]
 use super::CaptureWork;
-use super::{Mode, Result, image::Source, ocr_window, pin_window};
+#[cfg(not(windows))]
+use super::image::Source;
+use super::{Mode, Result, ocr_window, pin_window};
 #[cfg(windows)]
 use super::{
     image,
+    overlay_jobs::ReadyText,
     win_overlay::{self, Action, Export},
     win_scroll_host,
-    work::RecognizedText,
 };
 use crate::{
     MainWindow,
@@ -26,10 +28,18 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 pub(super) enum Output {
     Cancelled,
     Notice(String),
-    Pin(CapturedFrame, bs_core::IntPoint),
-    SilentOcr(CapturedFrame, bs_core::IntRect),
+    Pin(
+        CapturedFrame,
+        Option<(CapturedFrame, bool)>,
+        bs_core::IntPoint,
+    ),
+    SilentOcr(
+        CapturedFrame,
+        bs_core::IntRect,
+        super::silent_ocr::ConfirmedClipboard,
+    ),
     #[cfg(windows)]
-    Recognized(CapturedFrame, RecognizedText),
+    Recognized(CapturedFrame, ReadyText, bs_core::IntPoint),
     #[cfg(not(windows))]
     Ocr(CapturedFrame),
     #[cfg(not(windows))]
@@ -37,37 +47,80 @@ pub(super) enum Output {
 }
 #[cfg(windows)]
 fn capture(
+    launch: Launch,
     directory: PathBuf,
     sender: UnboundedSender<Command>,
     mode: Mode,
     english: bool,
+    bindings: crate::shortcuts::Bindings,
 ) -> Result<Output> {
+    let session = launch.guard(mode);
+    if !session.is_current() {
+        return Ok(Output::Cancelled);
+    }
+    let _typing = super::win_input::AnnotationFocus::bind(sender.clone());
+    bs_capture::overlay_ui::OverlayPainter::prepare_fonts();
+    if let Some(input) = &launch.early
+        && !input.source_active()?
+    {
+        return Ok(Output::Cancelled);
+    }
     let desktop = PlatformBundle
         .capture_virtual_desktop_rgba()
         .map_err(|e| e.to_string())?;
+    if let Some(input) = &launch.early
+        && !input.source_active()?
+    {
+        return Ok(Output::Cancelled);
+    }
+    launch
+        .trace
+        .step(bs_platform::diagnostics::Stage::DesktopGrab);
     let bounds = desktop.bounds;
     let mut notice = String::new();
     let mut recognized = None;
-    let Some((action, selected)) =
-        win_overlay::run(desktop, mode, english, sender, |action, image, text| {
+    let mut silent_clipboard = None;
+    let Some((action, mut selected)) = win_overlay::run(
+        desktop,
+        launch,
+        mode,
+        english,
+        bindings,
+        sender,
+        |action, image, text| {
+            if !session.is_current() {
+                return Ok(Export::Done);
+            }
             recognized = text;
             notice = match action {
                 Action::Save => {
-                    let Some(message) =
-                        super::native::save_png_as(&directory, |out| image.write(out))?
+                    let Some(message) = super::native::save_png_as(&directory, |out| {
+                        session.check()?;
+                        image.write(out)?;
+                        session.check()
+                    })?
                     else {
                         return Ok(Export::Cancelled);
                     };
                     message
                 }
                 Action::Copy => {
-                    image::copy(&image.materialize()?)?;
-                    "已复制截图".into()
+                    let ready = image.materialize()?;
+                    session.check()?;
+                    image::copy(&ready)?;
+                    crate::view_model::tr(english, "已复制截图", "Screenshot copied").into()
+                }
+                Action::SilentOcr => {
+                    // The overlay still owns focus. The user can copy in another window
+                    // as soon as session() restores it, even while we crop a large frame.
+                    silent_clipboard = Some(super::silent_ocr::ConfirmedClipboard::capture());
+                    return Ok(Export::Done);
                 }
                 _ => return Ok(Export::Done),
             };
             Ok(Export::Done)
-        })?
+        },
+    )?
     else {
         return Ok(Output::Cancelled);
     };
@@ -81,10 +134,18 @@ fn capture(
                 selected.rect.height,
             );
             drop(selected);
-            finish_scroll(win_scroll_host::run(bounds, region, &directory)?)
+            match win_scroll_host::run(bounds, region, &directory, english, session)? {
+                win_scroll_host::Outcome::Cancelled => Ok(Output::Cancelled),
+                win_scroll_host::Outcome::Notice(message) => Ok(Output::Notice(message)),
+                #[cfg(test)]
+                win_scroll_host::Outcome::Complete(_) => unreachable!("test-only export"),
+            }
         }
         Action::Save | Action::Copy => Ok(Output::Notice(notice)),
-        Action::Pin => Ok(Output::Pin(selected.materialize()?, origin)),
+        Action::Pin => {
+            let translated = selected.translated.take();
+            Ok(Output::Pin(selected.materialize()?, translated, origin))
+        }
         Action::SilentOcr => Ok(Output::SilentOcr(
             selected.materialize()?,
             bs_core::IntRect::new(
@@ -93,44 +154,33 @@ fn capture(
                 selected.rect.width,
                 selected.rect.height,
             ),
+            silent_clipboard.ok_or(crate::view_model::tr(
+                english,
+                "选区已失效，请重新识别",
+                "Selection expired. Run OCR again.",
+            ))?,
         )),
         Action::Ocr => Ok(Output::Recognized(
             selected.materialize()?,
             recognized.ok_or("识别结果已失效")?,
+            origin,
         )),
         Action::Translate => Err("截图翻译结果已失效".into()),
     }
 }
-#[cfg(windows)]
-fn finish_scroll(outcome: win_scroll_host::Outcome) -> Result<Output> {
-    use win_scroll_host::Outcome;
-    let copy = |frame: CapturedFrame| {
-        image::copy(&frame)?;
-        Ok(Output::Notice("已复制长截图".into()))
-    };
-    match outcome {
-        Outcome::Cancelled => Ok(Output::Cancelled),
-        Outcome::Saved => Ok(Output::Notice("已保存长截图".into())),
-        Outcome::Edited(frame) => copy(frame),
-        Outcome::Complete(session) => copy(win_scroll_host::materialize(&session)),
-        Outcome::Save(session, path) => {
-            let source = Source::Scroll(session);
-            let mut selected = image::SelectionImage {
-                rect: source.bounds(),
-                source,
-                document: Default::default(),
-                translated: None,
-            };
-            super::native::write_png(&path, |out| selected.write(out)).map(Output::Notice)
-        }
-    }
-}
 pub(super) async fn receive<T>(
     rx: oneshot::Receiver<crate::controller::AppResult<T>>,
+    english: bool,
 ) -> Result<T> {
     rx.await
-        .map_err(|_| "截图服务已关闭".to_owned())?
-        .map_err(|e| e.to_string())
+        .map_err(|_| {
+            crate::view_model::tr(
+                english,
+                "截图服务已关闭，请重启应用",
+                "Capture service stopped. Restart the app.",
+            )
+        })?
+        .map_err(|e| crate::feedback::error(&e, english))
 }
 async fn present(
     output: Output,
@@ -138,57 +188,228 @@ async fn present(
     sender: UnboundedSender<Command>,
     directory: PathBuf,
 ) -> Result<()> {
+    let english = crate::ui_bridge::english(ui);
     match output {
         Output::Cancelled => Ok(()),
         Output::Notice(message) => {
             toast(ui, message, false);
             Ok(())
         }
-        Output::Pin(frame, origin) => pin_window::open(frame, origin, directory, sender).map(drop),
-        Output::SilentOcr(frame, region) => {
-            super::silent_ocr::present(ui, sender, frame, region).await;
+        Output::Pin(frame, translated, origin) => pin_window::open_for(
+            bs_core::ModuleId::Capture,
+            frame,
+            translated,
+            origin,
+            directory,
+            sender,
+        )
+        .map(|pin| pin.global::<crate::I18n>().set_english(english)),
+        Output::SilentOcr(frame, region, clipboard) => {
+            super::silent_ocr::present(ui, sender, frame, region, clipboard).await;
             Ok(())
         }
         #[cfg(windows)]
-        Output::Recognized(frame, text) => ocr_window::open(frame, text, sender).map(drop),
+        Output::Recognized(frame, ready, origin) => {
+            ready.submitted.verify(english)?;
+            ocr_window::open_with_pin(frame, ready.text, origin, directory, sender)
+                .map(|ocr| ocr.global::<crate::I18n>().set_english(english))
+        }
         #[cfg(not(windows))]
         Output::Ocr(frame) => {
             let frame = std::sync::Arc::new(frame);
-            toast(ui, "正在识别截图…".into(), false);
+            toast(
+                ui,
+                crate::view_model::tr(english, "正在识别截图…", "Recognizing text…").into(),
+                false,
+            );
             let (tx, rx) = oneshot::channel();
             sender
                 .send(Command::CaptureWork(CaptureWork::Recognize(
+                    bs_core::ModuleId::Capture,
                     frame.clone(),
                     tx,
+                    Default::default(),
                 )))
                 .map_err(|_| "截图服务已关闭")?;
-            let text = receive(rx).await?;
-            ocr_window::open(std::sync::Arc::unwrap_or_clone(frame), text, sender)?;
-            toast(ui, "截图识别完成".into(), false);
+            let text = receive(rx, english).await?;
+            ocr_window::open(std::sync::Arc::unwrap_or_clone(frame), text, sender)?
+                .global::<crate::I18n>()
+                .set_english(english);
+            toast(
+                ui,
+                crate::view_model::tr(english, "截图识别完成", "Text recognized").into(),
+                false,
+            );
             Ok(())
         }
         #[cfg(not(windows))]
         Output::Translate(frame) => {
-            toast(ui, "正在翻译截图…".into(), false);
+            let frame = std::sync::Arc::new(frame);
+            let trace = bs_platform::diagnostics::Trace::start();
+            toast(
+                ui,
+                crate::view_model::tr(english, "正在翻译截图…", "Translating…").into(),
+                false,
+            );
             let (tx, rx) = oneshot::channel();
             sender
                 .send(Command::CaptureWork(CaptureWork::Translate(
-                    frame.into(),
+                    bs_core::ModuleId::Capture,
+                    frame.clone(),
                     tx,
+                    Default::default(),
                 )))
                 .map_err(|_| "截图服务已关闭")?;
-            ocr_window::translated(receive(rx).await?)?;
-            toast(ui, "截图翻译完成".into(), false);
+            match receive(rx, english).await?.for_display(trace) {
+                super::CaptureTranslation::Image(image) => ocr_window::translated(*image, english)?,
+                super::CaptureTranslation::Text(text) => {
+                    ocr_window::open(std::sync::Arc::unwrap_or_clone(frame), text, sender)?
+                        .global::<crate::I18n>()
+                        .set_english(english);
+                }
+            }
+            trace.step(bs_platform::diagnostics::Stage::ImageDelivered);
+            toast(
+                ui,
+                crate::view_model::tr(english, "截图翻译完成", "Screenshot translated").into(),
+                false,
+            );
             Ok(())
         }
     }
 }
 
-thread_local! {static ACTIVE:Cell<bool>=const{Cell::new(false)};}
+use std::sync::atomic::{AtomicBool, Ordering};
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+// One desktop overlay can outlive the Slint window that launched it. Keep the
+// two features independent, including disable followed by an immediate enable.
+#[cfg(windows)]
+mod sessions {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static OVERLAY: AtomicU64 = AtomicU64::new(0);
+    static SILENT: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct SessionGuard {
+        generation: &'static AtomicU64,
+        id: u64,
+    }
+    impl Default for SessionGuard {
+        fn default() -> Self {
+            Self::capture(&OVERLAY)
+        }
+    }
+    impl SessionGuard {
+        fn capture(generation: &'static AtomicU64) -> Self {
+            Self {
+                generation,
+                id: generation.load(Ordering::Acquire),
+            }
+        }
+        #[cfg(test)]
+        pub(crate) fn expired() -> Self {
+            static CLOSED: AtomicU64 = AtomicU64::new(1);
+            Self {
+                generation: &CLOSED,
+                id: 0,
+            }
+        }
+        pub(super) fn silent() -> Self {
+            Self::capture(&SILENT)
+        }
+        pub(crate) fn check(self) -> super::Result<()> {
+            if self.is_current() {
+                Ok(())
+            } else {
+                Err("截图已关闭".into())
+            }
+        }
+        pub(crate) fn is_current(self) -> bool {
+            self.id == self.generation.load(Ordering::Acquire)
+        }
+    }
+    pub(crate) fn cancel_session(module: bs_core::ModuleId) {
+        let counter = match module {
+            bs_core::ModuleId::Capture => &OVERLAY,
+            bs_core::ModuleId::SilentOcr => &SILENT,
+            _ => return,
+        };
+        counter.fetch_add(1, Ordering::AcqRel);
+    }
+    #[test]
+    fn a_later_launch_does_not_revive_a_disabled_overlay() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let old = SessionGuard::capture(&COUNTER);
+        COUNTER.fetch_add(1, Ordering::AcqRel);
+        assert!(SessionGuard::capture(&COUNTER).is_current());
+        assert!(!old.is_current());
+    }
+}
+#[cfg(windows)]
+pub(crate) use sessions::{SessionGuard, cancel_session};
+
+pub(crate) struct Launch {
+    #[cfg(windows)]
+    normal: SessionGuard,
+    #[cfg(windows)]
+    silent: SessionGuard,
+    #[cfg(windows)]
+    pub(super) trace: bs_platform::diagnostics::Trace,
+    #[cfg(windows)]
+    pub(super) early: Option<super::win_input::EarlyInput>,
+}
+
+impl Default for Launch {
+    fn default() -> Self {
+        Self::start(None)
+    }
+}
+
+impl Launch {
+    #[cfg(windows)]
+    pub(super) fn guard(&self, mode: Mode) -> SessionGuard {
+        match mode {
+            Mode::Normal => self.normal,
+            Mode::SilentOcr => self.silent,
+        }
+    }
+
+    pub(crate) fn start(hotkey: Option<Mode>) -> Self {
+        #[cfg(not(windows))]
+        let _ = hotkey;
+        Self {
+            #[cfg(windows)]
+            normal: SessionGuard::default(),
+            #[cfg(windows)]
+            silent: SessionGuard::silent(),
+            #[cfg(windows)]
+            trace: bs_platform::diagnostics::Trace::start(),
+            #[cfg(windows)]
+            early: hotkey
+                .filter(|_| !ACTIVE.load(Ordering::Acquire))
+                .and_then(super::win_input::EarlyInput::arm),
+        }
+    }
+}
+
+thread_local! {
+    static HOTKEY: Cell<Option<Launch>> = const { Cell::new(None) };
+}
+
+/// Slint callbacks are synchronous. Scope the hotkey timestamp to this one invocation.
+pub(crate) fn trigger(ui: &MainWindow, mode: Mode, launch: Launch) {
+    let previous = HOTKEY.replace(Some(launch));
+    ui.invoke_launch_capture(match mode {
+        Mode::Normal => crate::CaptureMode::Normal,
+        Mode::SilentOcr => crate::CaptureMode::SilentOcr,
+    });
+    HOTKEY.set(previous);
+}
 pub(super) struct SessionLease;
 impl SessionLease {
     pub fn acquire() -> Option<Self> {
-        if ACTIVE.replace(true) {
+        if ACTIVE.swap(true, Ordering::AcqRel) {
             None
         } else {
             Some(Self)
@@ -203,20 +424,23 @@ impl SessionLease {
 }
 impl Drop for SessionLease {
     fn drop(&mut self) {
-        ACTIVE.set(false);
+        ACTIVE.store(false, Ordering::Release);
     }
 }
 pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
     ui.on_launch_capture(bridge.listen(move |b, ui, mode: crate::CaptureMode| {
+        #[cfg(windows)]
+        let launch = HOTKEY.take().unwrap_or_default();
         let mode = match mode {
             crate::CaptureMode::Normal => Mode::Normal,
-            crate::CaptureMode::QuickPin => Mode::QuickPin,
             crate::CaptureMode::SilentOcr => Mode::SilentOcr,
         };
+        #[cfg(windows)]
+        let session = launch.guard(mode);
         let Some(lease) = SessionLease::acquire() else {
             return;
         };
-        let (hide, directory) = {
+        let (hide, directory, bindings) = {
             let state = b.state.lock().expect("UI state poisoned");
             let Some(s) = &state.snapshot else { return };
             if !s.labs.is_enabled(mode.module()) {
@@ -225,6 +449,7 @@ pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
             (
                 s.capture.hide_main_window_on_capture && mode != Mode::SilentOcr,
                 s.general.results_directory.clone(),
+                crate::shortcuts::Bindings::for_snapshot(s),
             )
         };
         #[cfg(windows)]
@@ -238,7 +463,10 @@ pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
         #[cfg(windows)]
         let guard = if hide && ui.window().is_visible() {
             match handle {
-                Some(h) => Some(bs_platform::hide_window_for_capture(h)),
+                Some(h) => Some(match launch.early.as_ref() {
+                    Some(input) => input.hide_main(h),
+                    None => bs_platform::hide_window_for_capture(h),
+                }),
                 None => {
                     toast(ui, "无法获取主窗口句柄".into(), true);
                     return;
@@ -259,13 +487,26 @@ pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
         let dest = directory.clone();
         #[cfg(windows)]
         let capture_sender = b.sender.clone();
-        #[cfg(windows)]
         let english = crate::ui_bridge::english(ui);
         if std::thread::Builder::new()
             .name("capture-overlay".into())
             .spawn(move || {
                 #[cfg(windows)]
-                let _ = tx.send(capture(dest, capture_sender, mode, english));
+                {
+                    launch
+                        .trace
+                        .step(bs_platform::diagnostics::Stage::CaptureDispatch);
+                    let _ = tx.send(capture(
+                        launch,
+                        dest,
+                        capture_sender,
+                        mode,
+                        english,
+                        bindings,
+                    ));
+                }
+                #[cfg(not(windows))]
+                let _ = bindings;
                 #[cfg(not(windows))]
                 let _ = tx.send(
                     PlatformBundle
@@ -301,6 +542,7 @@ pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
                                 Source::Desktop(snapshot),
                                 &directory,
                                 mode,
+                                english,
                             )
                             .await
                         }
@@ -312,6 +554,10 @@ pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
                 #[cfg(not(windows))]
                 if restore {
                     let _ = ui.show();
+                }
+                #[cfg(windows)]
+                if !session.is_current() {
+                    return;
                 }
                 let result = match output {
                     Ok(o) => present(o, &ui, sender, directory).await,
@@ -343,7 +589,7 @@ async fn silent_ocr_background_work_does_not_hold_the_overlay_lease() {
 
     overlay_closed.send(()).unwrap();
     assert!(session.as_mut().poll(&mut context).is_pending());
-    // Normal Capture, Quick Pin and Silent OCR all enter through this same lease.
+    // Normal Capture and Silent OCR enter through this same lease.
     let next_overlay = SessionLease::acquire().expect("OCR is pending but the overlay is closed");
     ocr_finished.send(()).unwrap();
     assert_eq!(session.as_mut().poll(&mut context), Poll::Ready(()));
@@ -395,12 +641,18 @@ fn scroll_completion_exports_the_stitched_pixels() {
         assert_eq!(s.total_height(), 80);
         s
     };
-    let finish = |action| finish_scroll(action).unwrap();
     let path = directory.path().join("滚动选区.png");
-    assert!(matches!(
-        finish(win_scroll_host::Outcome::Save(session(), path.clone())),
-        Output::Notice(_)
-    ));
+    let (retained, failed) = win_scroll_host::export_scroll(
+        session(),
+        Some(directory.path()),
+        false,
+        SessionGuard::default(),
+    );
+    assert!(failed.is_err());
+    assert_eq!(retained.total_height(), 80);
+    win_scroll_host::export_scroll(retained, Some(&path), false, SessionGuard::default())
+        .1
+        .unwrap();
     let files = std::fs::read_dir(directory.path())
         .unwrap()
         .collect::<std::io::Result<Vec<_>>>()
@@ -414,10 +666,9 @@ fn scroll_completion_exports_the_stitched_pixels() {
 
     // Only the private window station has a clipboard reserved for this test.
     if std::env::var_os("BABELSNAP_PRIVATE_CLIPBOARD_REVIEW").is_some() {
-        assert!(matches!(
-            finish(win_scroll_host::Outcome::Complete(session())),
-            Output::Notice(_)
-        ));
+        win_scroll_host::export_scroll(session(), None, false, SessionGuard::default())
+            .1
+            .unwrap();
         let copied = crate::ui_bridge::with_clipboard(|c| c.get_image()).unwrap();
         assert_eq!((copied.width, copied.height), (64, 80));
         assert_eq!(copied.bytes.as_ref(), rgba.as_slice());

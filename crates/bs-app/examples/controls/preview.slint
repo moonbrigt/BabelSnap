@@ -1,0 +1,165 @@
+import { Palette as WidgetPalette } from "std-widgets.slint";
+import { UiPage } from "../../ui/types.slint";
+import { I18n, Metrics } from "../../ui/theme.slint";
+import { Tone, FeatureItem, SearchField, LanguageField, CommandButton, CopyButton, FeatureSwitch } from "parts.slint";
+
+struct Feature {
+    page: UiPage,
+    name: string,
+    short-name: string,
+    hint: string,
+    active: bool,
+    language: int,
+}
+
+component Note inherits Text {
+    color: Tone.muted;
+    font-size: Metrics.body-type;
+    vertical-alignment: center;
+}
+
+export component Preview inherits Window {
+    title: I18n.t("BabelSnap · 组件预览", "BabelSnap · Component preview");
+    icon: @image-url("../../assets/icon.png");
+    default-font-family: I18n.english ? "" : "Microsoft YaHei UI";
+    default-font-size: 14px;
+    background: Tone.paper;
+    init => { WidgetPalette.color-scheme = ColorScheme.light; }
+    min-width: 644px; min-height: 462px;
+    preferred-width: 788px; preferred-height: 516px;
+    callback copy(string) -> bool;
+    pure callback matches(string, string) -> bool;
+    private property <[Feature]> items: [
+        {page: UiPage.io, short-name: "Window", name: I18n.t("窗口翻译", "Window Translate"), hint: I18n.t("输入或粘贴文字，也可打开图片和文档。", "Type or paste text, or open an image or document."), active: true, language: 0},
+        {page: UiPage.selection, short-name: "Selection", name: I18n.t("划词翻译", "Selection translation"), hint: I18n.t("按住 Ctrl 拖选文字，松开后查看译文。", "Hold Ctrl and drag to select text. Release to translate."), active: true, language: 0},
+        {page: UiPage.capture, short-name: "Capture", name: I18n.t("截图翻译", "Capture & translate"), hint: I18n.t("框选屏幕区域，在原图上查看译文。", "Select a screen area to translate the image in place."), active: true, language: 0},
+    ];
+    private property <[string]> languages: ["简体中文", "日本語", "Français"];
+    private property <[string]> first: ["沿着小路走到灯塔。", "小道を進んで灯台へ。", "Suivez le sentier jusqu’au phare."];
+    private property <[string]> second: ["出发前先查看潮汐。", "出発前に潮を確認してください。", "Vérifiez la marée avant de partir."];
+    private property <bool> alternate;
+    private property <int> current: 1;
+    out property <string> feature: items[current].name;
+    out property <bool> active: items[current].active;
+    out property <string> result: alternate ? second[language.current-index] : first[language.current-index];
+    out property <string> query: search.text;
+    out property <bool> copied: copy-action.confirmed;
+    out property <bool> copy-error: failure.running;
+    out property <string> copy-label: copy-action.accessible-label;
+    function clear-feedback() {
+        copy-action.reset-feedback();
+        failure.stop();
+    }
+    private property <int> first-match: match(0) ? 0 : match(1) ? 1 : match(2) ? 2 : -1;
+    pure function match(i: int) -> bool {
+        return root.query == "" || root.matches(root.items[i].name, root.query);
+    }
+    function choose(i: int) {
+        if i >= 0 {
+            root.current = i;
+            language.current-index = root.items[i].language;
+            root.clear-feedback();
+        }
+    }
+    failure := Timer {
+        interval: 1400ms; running: false;
+        triggered => { self.stop(); }
+    }
+    HorizontalLayout {
+        Rectangle {
+            width: 206px; background: Tone.sidebar;
+            VerticalLayout {
+                padding: 16px; padding-top: 24px; spacing: 4px;
+                HorizontalLayout {
+                    height: 26px; spacing: 9px; cross-axis-alignment: center;
+                    Image { source: root.icon; width: 23px; height: 23px; }
+                    Text { text: "BabelSnap"; font-size: 17px; font-weight: 600; color: Tone.ink; horizontal-stretch: 1; }
+                }
+                Rectangle { height: 14px; }
+                search := SearchField { accepted => { root.choose(root.first-match); } }
+                Rectangle { height: 14px; }
+                Note { height: 24px; text: root.query == "" ? I18n.t("翻译", "Translation") : I18n.t("搜索结果", "Search results"); }
+                for item[i] in root.items: Rectangle {
+                    height: root.match(i) ? 40px : 0px;
+                    if root.match(i): FeatureItem {
+                        width: 100%;
+                        label: I18n.english ? item.short-name : item.name; page: item.page;
+                        selected: root.current == i; show-state: true; active: item.active;
+                        activated => { root.choose(i); }
+                    }
+                }
+                if root.first-match < 0: Note { text: I18n.t("没有匹配的功能", "No matching features"); height: 36px; }
+                Rectangle { vertical-stretch: 1; }
+                Note { text: I18n.t("功能中心   /   组件预览", "Features   /   Preview"); font-size: 12px; }
+            }
+        }
+        Rectangle { width: 1px; background: Tone.line; }
+        VerticalLayout {
+            padding: 32px; spacing: 18px;
+            HorizontalLayout {
+                height: 36px; spacing: 10px; cross-axis-alignment: center;
+                Text { text: root.feature; color: Tone.ink; font-size: 22px; font-weight: 600; horizontal-stretch: 1; }
+                Note { text: root.active ? I18n.t("已启用", "Enabled") : I18n.t("已停用", "Disabled"); }
+                FeatureSwitch {
+                    label: root.feature; checked: root.active;
+                    toggled(value) => { root.items[root.current].active = value; root.clear-feedback(); }
+                }
+            }
+            Note { text: root.items[root.current].hint; height: 20px; }
+            Rectangle { height: 1px; background: Tone.line; }
+            HorizontalLayout {
+                height: 44px; cross-axis-alignment: center;
+                VerticalLayout {
+                    alignment: center; spacing: 3px;
+                    Text { text: I18n.t("目标语言", "Target language"); color: Tone.ink; }
+                    Note { text: I18n.t("仅用于" + root.feature, "For this feature only"); font-size: 12px; }
+                }
+                language := LanguageField {
+                    width: 160px; height: Metrics.h-lg; field-label: I18n.t("目标语言", "Target language");
+                    model: root.languages; enabled: root.active;
+                    selected => { root.items[root.current].language = self.current-index; root.clear-feedback(); }
+                }
+            }
+            Rectangle {
+                min-height: 134px; vertical-stretch: 1;
+                border-radius: Metrics.r-md; background: Tone.shell;
+                VerticalLayout {
+                    padding: 18px; spacing: 9px; alignment: center;
+                    Note { text: I18n.t("英语   →   ", "English   →   ") + root.languages[language.current-index]; font-size: 12px; }
+                    Text {
+                        text: root.alternate ? "Check the tide before setting out." : "Follow the path to the lighthouse.";
+                        color: Tone.muted; font-family: "Segoe UI"; font-size: 16px; wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.active ? root.result : I18n.t("启用后可试用翻译", "Enable this feature to preview it");
+                        color: root.active ? Tone.ink : Tone.muted; font-size: 19px;
+                        font-weight: 500; wrap: word-wrap;
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px; alignment: end;
+                CommandButton {
+                    large: true; label: I18n.t("换一句", "Next sample"); enabled: root.active;
+                    activated => { root.alternate = !root.alternate; root.clear-feedback(); }
+                }
+                copy-action := CopyButton {
+                    large: true; primary: true;
+                    width: I18n.english ? 150px : 116px;
+                    label: I18n.t("复制译文", "Copy translation");
+                    enabled: root.active;
+                    copy-requested => {
+                        let success = root.copy(root.result);
+                        if success { failure.stop(); }
+                        else { failure.start(); failure.restart(); }
+                        return success;
+                    }
+                }
+            }
+            Note {
+                text: root.copy-error ? I18n.t("未能写入剪贴板，请重新复制。", "Could not copy. Try again.") : I18n.t("仅供预览 · 使用本地例句，不更改应用设置", "Preview only · Local samples, no settings changed");
+                font-size: 12px; height: 18px;
+            }
+        }
+    }
+}

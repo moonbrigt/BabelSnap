@@ -11,6 +11,12 @@ pub struct SelectionTarget {
     pub window: isize,
     pub pid: u32,
 }
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+pub struct SelectionFocus {
+    pub(crate) control: SelectionTarget,
+    pub(crate) press: u64,
+}
 #[derive(Clone, Copy, Debug)]
 pub struct SelectionSample {
     pub target: SelectionTarget,
@@ -18,6 +24,9 @@ pub struct SelectionSample {
     pub point: IntPoint,
     pub time: Instant,
     pub clipboard_sequence: u32,
+    /// Captured synchronously at mouse-up, before dispatch to the worker.
+    #[cfg(windows)]
+    pub focus: Option<SelectionFocus>,
 }
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use bs_core::selection::ForegroundAppInfo;
@@ -118,7 +127,9 @@ pub use crate::win::selection_apps::{
     popup_work_area,
 };
 #[cfg(windows)]
-pub use crate::win::selection_text::acquire_selected_text;
+pub use crate::win::selection_text::{
+    SelectionSource, acquire_selected_text, acquire_selected_text_with_progress,
+};
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn popup_work_area(_: IntPoint) -> Option<IntRect> {

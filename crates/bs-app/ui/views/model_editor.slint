@@ -1,5 +1,5 @@
 import { EditorState, EditValues, PresetGroup, PresetItem, ProviderChoice } from "../types.slint";
-import { DownloadProgress, I18n, Palette, Metrics, SettingInput, SettingPicker, Card, ChoiceButton, ActionButton, SectionTitle, Hint } from "../theme.slint";
+import { ToggleSwitch, DownloadProgress, I18n, Palette, Metrics, SettingInput, SettingPicker, ChoiceField, Card, ChoiceButton, ActionButton, SectionTitle, Hint } from "../theme.slint";
 
 component Field inherits VerticalLayout {
     in property <string> label;
@@ -33,6 +33,16 @@ export component ModelEditor inherits Card {
     in property <bool> saving;
     in property <bool> testing;
     private property <bool> dirty;
+    private property <bool> image-input: root.editor.image-input;
+    private property <bool> image-known: root.editor.image-known;
+    function reset-image() {
+        if root.editor.offer-image {
+            root.image-input = false;
+            root.image-known = root.editor.id == "";
+        }
+    }
+    private property <int> fetched-index: -1;
+    changed models => { root.fetched-index = -1; }
     private property <string> name: root.editor.name;
     private property <string> endpoint: root.editor.endpoint;
     private property <string> remote: root.editor.remote;
@@ -51,6 +61,8 @@ export component ModelEditor inherits Card {
         root.name = root.editor.name;
         root.endpoint = root.editor.endpoint;
         root.remote = root.editor.remote;
+        root.image-input = root.editor.image-input;
+        root.image-known = root.editor.image-known;
         root.first = "";
         root.second = "";
         root.dirty = false;
@@ -58,6 +70,7 @@ export component ModelEditor inherits Card {
     function values() -> EditValues {
         return {
             id: root.editor.id, provider: root.editor.provider, name: root.name,
+            image-input: root.image-input, image-known: root.image-known,
             endpoint: root.endpoint, remote: root.remote, first: root.first, second: root.second,
         };
     }
@@ -70,13 +83,13 @@ export component ModelEditor inherits Card {
         spacing: 12px;
         if root.editor.id == "": Field {
             label: I18n.t("服务类型", "Provider");
-            SettingPicker {
+            ChoiceField {
                 height: Metrics.h-lg;
                 model: root.provider-names;
-                current-index: root.provider-index;
+                index: root.provider-index;
                 enabled: !root.saving;
                 field-label: I18n.t("服务类型", "Provider");
-                selected => { root.provider(root.providers[self.current-index].key); }
+                chosen(i) => { root.provider(root.providers[i].key); }
             }
         }
         if root.presets.length > 0: Presets {
@@ -84,6 +97,9 @@ export component ModelEditor inherits Card {
             apply(preset) => {
                 if !root.saving {
                     if preset.provider == root.editor.provider {
+                        if root.endpoint != preset.endpoint || (preset.remote != "" && root.remote != preset.remote) {
+                            root.reset-image();
+                        }
                         if root.endpoint != preset.endpoint {
                             root.first = "";
                             root.second = "";
@@ -115,6 +131,7 @@ export component ModelEditor inherits Card {
                 field-label: I18n.t("服务地址", "Endpoint");
                 edited => {
                     root.first = ""; root.second = "";
+                    root.reset-image();
                     root.credentials-changed();
                 }
             }
@@ -155,7 +172,7 @@ export component ModelEditor inherits Card {
                     text <=> root.remote;
                     enabled: !root.saving;
                     field-label: I18n.t("远程模型名称", "Remote model name");
-                    edited => { root.dirty = true; }
+                    edited => { root.reset-image(); root.dirty = true; }
                 }
                 if root.editor.can-fetch: ActionButton {
                     label: root.loading ? I18n.t("正在拉取…", "Fetching…") : I18n.t("拉取模型", "Fetch models");
@@ -163,13 +180,32 @@ export component ModelEditor inherits Card {
                     activated => { root.fetch(root.values()); }
                 }
             }
-            if root.models.length > 0: SettingPicker {
+            if root.models.length > 0: ChoiceField {
                 height: Metrics.h-lg;
                 model: root.models;
-                current-index: -1;
+                index: root.fetched-index >= 0 && root.fetched-index < root.models.length
+                    && root.remote == root.models[root.fetched-index] ? root.fetched-index : -1;
                 enabled: !root.saving;
                 field-label: I18n.t("选择已拉取的模型", "Select a fetched model");
-                selected => { root.remote = self.current-value; root.dirty = true; }
+                placeholder-text: self.field-label;
+                chosen(i) => { root.fetched-index = i; root.remote = root.models[i]; root.reset-image(); root.dirty = true; }
+            }
+        }
+        if root.editor.offer-image: HorizontalLayout {
+            spacing: 12px; cross-axis-alignment: center;
+            VerticalLayout {
+                horizontal-stretch: 1; spacing: 3px;
+                SectionTitle { text: I18n.t("支持图片输入", "Supports image input"); }
+                Hint {
+                    text: !root.image-known ? I18n.t("待确认。请核对模型和服务地址。", "Check the model and endpoint before enabling.")
+                        : I18n.t("仅声明能力。视觉翻译需接入本机专用模型，可用内置样图验证。", "Vision translation requires a local translation model. Test with a sample image after saving.");
+                }
+            }
+            ToggleSwitch {
+                label: I18n.t("支持图片输入", "Supports image input");
+                enabled: !root.saving && !root.testing;
+                checked: root.image-input;
+                toggled(value) => { root.image-input = value; root.image-known = true; root.dirty = true; }
             }
         }
         if root.editor.supports-region: Field {
@@ -212,7 +248,12 @@ export component DiscoveryEditor inherits Card {
     in property <bool> saving;
     callback invalidated();
     callback discover(string, string);
-    callback register(string, string, string);
+    callback register(string, string, string, bool);
+    in property <bool> offer-image;
+    private property <bool> image-input;
+    private property <int> discovered-index: -1;
+    changed models => { root.discovered-index = -1; root.image-input = false; }
+    changed discovered-index => { root.image-input = false; }
 
     VerticalLayout {
         padding: Metrics.card-inset;
@@ -263,16 +304,31 @@ export component DiscoveryEditor inherits Card {
                 height: Metrics.h-lg;
                 model: root.models;
                 enabled: !root.saving;
-                current-index: -1;
+                current-index <=> root.discovered-index;
                 field-label: I18n.t("发现的模型", "Discovered models");
+            }
+            if root.offer-image: HorizontalLayout {
+                spacing: 8px;
+                cross-axis-alignment: center;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    SectionTitle { text: I18n.t("支持图片输入", "Supports image input"); }
+                    Hint { text: I18n.t("仅为支持读图的专用翻译模型开启。注册后可在视觉翻译中验证样图。", "Enable for dedicated image translators only. Test the sample in Vision translation after registering."); }
+                }
+                ToggleSwitch {
+                    label: I18n.t("支持图片输入", "Supports image input");
+                    enabled: !root.saving && !root.loading && choice.current-value != "";
+                    checked: root.image-input;
+                    toggled(value) => { root.image-input = value; }
+                }
             }
             HorizontalLayout {
                 alignment: start;
                 ActionButton {
                     label: I18n.t("注册模型", "Register model");
                     primary: true;
-                    enabled: !root.saving && choice.current-index >= 0;
-                    activated => { root.register(endpoint.text, choice.current-value, key.text); }
+                    enabled: !root.saving && !root.loading && choice.current-value != "";
+                    activated => { root.register(endpoint.text, choice.current-value, key.text, root.offer-image && root.image-input); }
                 }
             }
         }
@@ -289,7 +345,7 @@ export component ModelFileEditor inherits Card {
     callback cancel();
     callback import-file(string, string);
     callback remove-file(string);
-    private property <bool> confirm-remove;
+    in-out property <bool> confirm-remove;
 
     VerticalLayout {
         padding: Metrics.card-inset;
@@ -308,7 +364,7 @@ export component ModelFileEditor inherits Card {
         if root.downloading: Hint {
             text: I18n.t("正在下载", "Downloading") + (root.percent >= 0 ? " · " + root.percent + "%" : "");
         }
-        if root.downloading: DownloadProgress { percent: root.percent; }
+        if root.downloading && root.percent >= 0: DownloadProgress { percent: root.percent; }
         HorizontalLayout {
             spacing: 7px;
             alignment: start;

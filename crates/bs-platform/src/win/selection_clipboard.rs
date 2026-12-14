@@ -95,61 +95,82 @@ fn is_hglobal_format(fmt: u32) -> bool {
     )
 }
 
-fn is_ole_bookkeeping(fmt: u32) -> bool {
+fn requires_live_owner(fmt: u32) -> bool {
     if fmt < 0xC000 {
         return false;
     }
     let mut name = [0; 256];
     let len = unsafe { GetClipboardFormatNameW(fmt, name.as_mut_ptr(), name.len() as i32) };
-    // These formats describe the live OLE data object and its formats, including handles
-    // owned by the source. The rendered payloads have independent format IDs.
-    matches!(
-        String::from_utf16_lossy(&name[..len as usize])
-            .to_ascii_lowercase()
-            .as_str(),
-        "dataobject" | "ole private data"
-    )
+    // A byte copy cannot recreate the source's OLE object or its private handles.
+    // If the registered format cannot be identified, leave it untouched as well.
+    len <= 0
+        || matches!(
+            String::from_utf16_lossy(&name[..len as usize])
+                .to_ascii_lowercase()
+                .as_str(),
+            "dataobject" | "ole private data"
+        )
 }
 
 struct Snapshot(Vec<Format>);
 impl Snapshot {
     fn capture(_open: &Open) -> Result<Self> {
-        unsafe {
-            let mut formats = Vec::new();
-            let mut bytes = 0usize;
-            let mut fmt = 0;
-            loop {
-                SetLastError(0);
-                fmt = EnumClipboardFormats(fmt);
-                if fmt == 0 {
-                    return if GetLastError() == 0 {
-                        Ok(Self(formats))
-                    } else {
-                        Err(failed())
-                    };
-                }
-                if !is_hglobal_format(fmt) || is_ole_bookkeeping(fmt) {
-                    continue;
-                }
-                let data = GetClipboardData(fmt);
-                if data.is_null() || GlobalFlags(data) == GMEM_INVALID_HANDLE {
-                    continue;
-                }
-                let size = GlobalSize(data);
-                if size == 0 {
-                    continue;
-                }
-                bytes = bytes.saturating_add(size);
-                if bytes > SNAPSHOT_LIMIT {
-                    return Err(PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE));
-                }
-                let duplicate = OleDuplicateData(data, fmt as u16, GMEM_MOVEABLE);
-                if duplicate.is_null() {
-                    return Err(failed());
-                }
-                formats.push(Format(fmt, duplicate));
+        let mut fmt = 0;
+        let offered = std::iter::from_fn(|| unsafe {
+            SetLastError(0);
+            fmt = EnumClipboardFormats(fmt);
+            if fmt != 0 {
+                Some(Ok(fmt))
+            } else {
+                (GetLastError() != 0).then(|| Err(failed()))
             }
+        });
+        let mut bytes = 0usize;
+        Self::collect(offered, |fmt| unsafe {
+            if requires_live_owner(fmt) {
+                return Ok(None);
+            }
+            let data = GetClipboardData(fmt);
+            if data.is_null() || GlobalFlags(data) == GMEM_INVALID_HANDLE {
+                return Ok(None);
+            }
+            let size = GlobalSize(data);
+            if size == 0 {
+                return Ok(None);
+            }
+            bytes = bytes.saturating_add(size);
+            if bytes > SNAPSHOT_LIMIT {
+                return Err(PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE));
+            }
+            let duplicate = OleDuplicateData(data, fmt as u16, GMEM_MOVEABLE);
+            if duplicate.is_null() {
+                return Err(failed());
+            }
+            Ok(Some(Format(fmt, duplicate)))
+        })
+    }
+    fn collect(
+        offered: impl IntoIterator<Item = Result<u32>>,
+        mut duplicate: impl FnMut(u32) -> Result<Option<Format>>,
+    ) -> Result<Self> {
+        let mut empty = true;
+        let mut formats = Vec::new();
+        for item in offered {
+            empty = false;
+            let fmt = item?;
+            // A text preview does not make a mixed payload restorable. Refuse the
+            // entire transaction before injecting Ctrl+C if any format is lost.
+            if !is_hglobal_format(fmt) {
+                return Err(failed());
+            }
+            formats.push(duplicate(fmt)?.ok_or_else(failed)?);
         }
+        // Restoring an empty snapshot clears the clipboard. Only do this if it
+        // really was empty. CF_LOCALE alone cannot reconstruct the payload.
+        if !empty && formats.iter().all(|f| f.0 == u32::from(CF_LOCALE)) {
+            return Err(failed());
+        }
+        Ok(Self(formats))
     }
     fn restore(mut self, _open: &Open) -> Result<()> {
         unsafe {
@@ -168,9 +189,43 @@ impl Snapshot {
         }
     }
 }
-fn sequence() -> u32 {
+pub fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
+
+/// For asynchronous OCR only. Check the sequence under the clipboard lock so another
+/// application's copy cannot land between the comparison and EmptyClipboard.
+/// Ok(false) means the user's clipboard has since changed and was left untouched.
+pub fn write_clipboard_if_unchanged(expected: u32, text: &str) -> Result<bool> {
+    if expected != sequence() {
+        return Ok(false);
+    }
+    let owner = Owner::new()?;
+    let words: Vec<_> = text.encode_utf16().chain([0]).collect();
+    let bytes = std::mem::size_of_val(words.as_slice());
+    let data = Format(u32::from(CF_UNICODETEXT), unsafe {
+        GlobalAlloc(GMEM_MOVEABLE, bytes)
+    });
+    if data.1.is_null() {
+        return Err(failed());
+    }
+    // Format owns this allocation until SetClipboardData transfers ownership to USER32.
+    unsafe {
+        let dst = GlobalLock(data.1);
+        if dst.is_null() {
+            return Err(failed());
+        }
+        std::ptr::copy_nonoverlapping(words.as_ptr(), dst.cast::<u16>(), words.len());
+        GlobalUnlock(data.1);
+    }
+    let open = Open::try_once(owner.0).ok_or_else(failed)?;
+    if expected != sequence() {
+        return Ok(false);
+    }
+    Snapshot(vec![data]).restore(&open)?;
+    Ok(true)
+}
+
 fn owner_matches(_open: &Open, source: SelectionTarget) -> bool {
     source.pid != 0 && target(unsafe { GetClipboardOwner() }).pid == source.pid
 }
@@ -393,6 +448,37 @@ mod tests {
             0xBFFF,
         ] {
             assert!(!is_hglobal_format(u32::from(fmt)), "{fmt:#x}");
+        }
+    }
+
+    #[test]
+    fn a_vector_only_clipboard_cannot_be_replaced_by_a_selection_copy() {
+        let offered = [CF_ENHMETAFILE, CF_METAFILEPICT].map(|fmt| Ok(u32::from(fmt)));
+        let snapshot = Snapshot::collect(offered, |_| panic!("not an HGLOBAL"));
+        assert!(snapshot.is_err());
+        assert!(
+            Snapshot::collect([], |_| panic!("empty"))
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        // A format can also be advertised by a delayed renderer but never materialize.
+        let text = [Ok(u32::from(CF_UNICODETEXT))];
+        assert!(Snapshot::collect(text, |_| Ok(None)).is_err());
+        let fake = |fmt| Ok(Some(Format(fmt, null_mut())));
+        assert!(Snapshot::collect([Ok(u32::from(CF_LOCALE))], fake).is_err());
+        let text = [Ok(u32::from(CF_UNICODETEXT))];
+        assert_eq!(Snapshot::collect(text, fake).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn a_text_preview_cannot_replace_an_incomplete_clipboard_snapshot() {
+        for extra in [CF_ENHMETAFILE, CF_BITMAP, 0xC123] {
+            let offered = [CF_UNICODETEXT, extra].map(|fmt| Ok(u32::from(fmt)));
+            let snapshot = Snapshot::collect(offered, |fmt| {
+                Ok((fmt == u32::from(CF_UNICODETEXT)).then_some(Format(fmt, null_mut())))
+            });
+            assert!(snapshot.is_err(), "missing clipboard format {extra:#x}");
         }
     }
 

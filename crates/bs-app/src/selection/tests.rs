@@ -19,6 +19,8 @@ fn request(text: Option<&str>) -> Request {
             point: IntPoint::default(),
             time: Instant::now(),
             clipboard_sequence: 0,
+            #[cfg(windows)]
+            focus: None,
         },
         app: ForegroundAppInfo {
             process_name: "fixture-editor".into(),
@@ -51,6 +53,75 @@ async fn finish(
     .unwrap();
     events.into_inner()
 }
+#[tokio::test(flavor = "current_thread")]
+async fn a_queued_selection_cannot_follow_an_endpoint_edit_even_before_cancellation() {
+    let fixture = Fixture::new(false);
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    configure_mock(&fixture, &first);
+    let service = &fixture.service;
+    let mut binding = service.binding(MODULE).unwrap();
+    binding.translation_model_id = Some("openai-compatible".into());
+    service.select_module_binding(binding, true).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut c = Coordinator::new(tx.clone(), false);
+    c.sync(service).unwrap();
+    c.queue
+        .submit(service.clone(), request(Some("queued for first")), tx);
+    // No yield between submit and save. Deliberately withhold route_changed.
+    configure_mock(&fixture, &second);
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if let Update::Finished(_, result) = rx.recv().await.unwrap() {
+                assert!(result.is_err());
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    for server in [first, second] {
+        assert!(
+            timeout(Duration::from_millis(80), server.accept())
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        service
+            .search_history(&HistoryQuery::default())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn selection_delivers_translation_even_when_history_cannot_open() {
+    let fixture = Fixture::new(false);
+    let service = &fixture.service;
+    std::fs::create_dir_all(&fixture.paths.history_db).unwrap();
+    let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    configure_mock(&fixture, &server);
+    let mut binding = service.binding(MODULE).unwrap();
+    binding.translation_model_id = Some("openai-compatible".into());
+    service.select_module_binding(binding, true).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut c = Coordinator::new(tx.clone(), false);
+    c.sync(service).unwrap();
+    c.queue
+        .submit(service.clone(), request(Some("history unreachable")), tx);
+    reply(
+        &mut accept_request(&server, "history unreachable").await,
+        "delivered",
+    )
+    .await;
+    let events = finish(&mut c, &mut rx, service).await;
+    assert!(
+        matches!(events.last(), Some(Display::Done(_, out)) if out.entry.translated_text == "delivered" && out.history_id.is_none())
+    );
+    assert!(service.search_history(&HistoryQuery::default()).is_err());
+    c.shutdown().await;
+}
 #[tokio::test]
 async fn selection_queue_survives_failure_and_only_latest_result_reaches_history() {
     let f = Fixture::new(false);
@@ -70,9 +141,12 @@ async fn selection_queue_survives_failure_and_only_latest_result_reaches_history
     ));
     c.queue
         .submit(s.clone(), request(Some("provider error")), tx.clone());
-    let mut denied = accept_request(&server, "provider error").await;
-    use tokio::io::AsyncWriteExt;
-    denied.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 15\r\nConnection: close\r\n\r\nprivate fixture").await.unwrap();
+    use crate::tests::mock::{Response, respond};
+    respond(
+        accept_request(&server, "provider error").await,
+        Response::Reject,
+    )
+    .await;
     assert!(matches!(
         finish(&mut c, &mut rx, s).await.last(),
         Some(Display::Failed(_, "selection-translation-failed", false))
@@ -96,7 +170,7 @@ async fn selection_queue_survives_failure_and_only_latest_result_reaches_history
     .await;
     let events = finish(&mut c, &mut rx, s).await;
     assert!(
-        matches!(events.as_slice(),[Display::Busy(_,_,text,_),Display::Done(_,out)] if text=="new selection" && out.entry.translated_text=="latest")
+        matches!(events.as_slice(),[Display::Busy(_,_,text,_,_),Display::Done(_,out)] if text=="new selection" && out.entry.translated_text=="latest")
     );
     let entries = s.search_history(&HistoryQuery::default()).unwrap();
     assert_eq!(entries.len(), 2);
@@ -111,7 +185,11 @@ async fn selection_queue_survives_failure_and_only_latest_result_reaches_history
         unreachable!()
     };
     let path = s
-        .save_text_markdown(out.entry.clone(), out.history_id.as_deref())
+        .save_text_markdown(
+            &s.paths.results_dir,
+            out.entry.clone(),
+            out.history_id.as_deref(),
+        )
         .unwrap();
     assert!(path.is_file());
     assert!(
@@ -146,6 +224,166 @@ async fn selection_queue_survives_failure_and_only_latest_result_reaches_history
     c.shutdown().await;
 }
 #[tokio::test]
+async fn each_popup_target_reaches_the_request_result_and_history() {
+    let f = Fixture::new(false);
+    let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    configure_mock(&f, &server);
+    let mut binding = f.service.binding(MODULE).unwrap();
+    binding.translation_model_id = Some("openai-compatible".into());
+    f.service.select_module_binding(binding, true).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut c = Coordinator::new(tx.clone(), false);
+    c.sync(&f.service).unwrap();
+    for &target in &bs_core::TRANSLATION_LANGUAGES[1..] {
+        let mut req = request(Some("phrase"));
+        req.target = target.into();
+        c.queue.submit(f.service.clone(), req, tx.clone());
+        let (mut socket, body) = crate::tests::mock::accept_request_body(&server).await;
+        assert!(body.contains(&format!("to {target}.")));
+        let text = format!("popup {target}");
+        reply(&mut socket, &text).await;
+        assert!(matches!(finish(&mut c, &mut rx, &f.service).await.last(),
+            Some(Display::Done(_, out)) if out.entry.target_language == target && out.entry.translated_text == text));
+        assert!(
+            f.service
+                .search_history(&HistoryQuery::default())
+                .unwrap()
+                .iter()
+                .any(|r| r.content.target_language == target
+                    && r.content.translated_text == text
+                    && r.content.source_kind == HistorySourceKind::Selection)
+        );
+    }
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_route_change_cancels_queued_input_and_invalidates_the_popup_session() {
+    let f = Fixture::new(false);
+    let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    configure_mock(&f, &server);
+    let mut binding = f.service.binding(MODULE).unwrap();
+    binding.translation_model_id = Some("openai-compatible".into());
+    f.service.select_module_binding(binding, true).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut c = Coordinator::new(tx.clone(), false);
+    c.sync(&f.service).unwrap();
+    c.queue
+        .submit(f.service.clone(), request(Some("old target")), tx.clone());
+    let mut slow = accept_request(&server, "old target").await;
+    let old_session = c.session_id();
+    let stale = rx.recv().await.unwrap();
+    let sample = request(None).sample;
+    c.route_changed();
+    assert_disconnected(&mut slow).await;
+    assert_ne!(c.session_id(), old_session);
+    assert!(c.queue.request.is_none());
+    let reject = |_: Display| panic!("stale selection was displayed");
+    c.update(stale, &f.service, &reject).unwrap();
+    c.update(Update::Input(c.epoch, sample), &f.service, &reject)
+        .unwrap();
+    c.operation(
+        Operation::Retry(old_session, None, None),
+        &f.service,
+        &reject,
+    )
+    .unwrap();
+    c.queue
+        .submit(f.service.clone(), request(Some("queued")), tx);
+    c.route_changed();
+    c.shutdown().await;
+    assert!(
+        timeout(Duration::from_millis(100), server.accept())
+            .await
+            .is_err()
+    );
+    assert!(
+        f.service
+            .search_history(&HistoryQuery::default())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn main_window_selection_binding_change_closes_old_results_before_snapshot() {
+    use crate::commands::{BindingChange, Command, Event};
+    use crate::tests::next;
+    let f = Fixture::new(false);
+    let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    configure_mock(&f, &server);
+    let (bus, mut events, controller) = f.start();
+    next(&mut events, |e| matches!(e, Event::Snapshot(_))).await;
+    bus.send(Command::Bind(
+        MODULE,
+        BindingChange::Model(ModelKind::Translation, Some("openai-compatible".into())),
+    ))
+    .unwrap();
+    let first = next(&mut events, |e| {
+        matches!(e, Event::Selection(Display::Close) | Event::Snapshot(_))
+    })
+    .await;
+    assert!(matches!(first, Event::Selection(Display::Close)));
+    next(&mut events, |e| matches!(e, Event::Snapshot(s) if s.pool.bindings()[&MODULE].translation_model_id.as_deref() == Some("openai-compatible"))).await;
+    bus.send(Command::Stop).unwrap();
+    controller.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_a_translation_allows_an_immediate_retry_and_filters_stale_results() {
+    let fixture = Fixture::new(false);
+    let service = &fixture.service;
+    let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    configure_mock(&fixture, &server);
+    let mut binding = service.binding(MODULE).unwrap();
+    binding.translation_model_id = Some("openai-compatible".into());
+    service.select_module_binding(binding, true).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut c = Coordinator::new(tx.clone(), false);
+    c.sync(service).unwrap();
+    c.queue
+        .submit(service.clone(), request(Some("retry this")), tx);
+    let mut slow = accept_request(&server, "retry this").await;
+    let session = c.session_id();
+    let generation = c.queue.generation;
+    c.update(rx.recv().await.unwrap(), service, &|event| {
+        assert!(matches!(event, Display::Busy(..)))
+    })
+    .unwrap();
+    c.operation(Operation::Cancel(session), service, &|event| {
+        assert!(matches!(event, Display::Cancelled(id) if id == session))
+    })
+    .unwrap();
+    c.operation(
+        Operation::Retry(session, Some("ko".to_owned()), None),
+        service,
+        &|_| {},
+    )
+    .unwrap();
+    let (mut socket, body) = crate::tests::mock::accept_request_body(&server).await;
+    assert!(body.contains("retry this") && body.contains("to ko."));
+    reply(&mut socket, "again").await;
+    let events = finish(&mut c, &mut rx, service).await;
+    let Some(Display::Done(id, out)) = events.last() else {
+        panic!("missing retry result")
+    };
+    assert_eq!(*id, session);
+    assert_eq!(out.entry.target_language, "ko");
+    assert_eq!(out.entry.translated_text, "again");
+    assert_disconnected(&mut slow).await;
+    let mut stale = out.entry.clone();
+    stale.translated_text = "discard this".into();
+    c.update(Update::Finished(generation, Ok(stale)), service, &|_| {
+        panic!("stale request reached UI")
+    })
+    .unwrap();
+    let history = service.search_history(&HistoryQuery::default()).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].content.translated_text, "again");
+    c.shutdown().await;
+}
+
+#[tokio::test]
 async fn hold_modifier_drag_survives_same_process_activation_and_rejects_other_targets() {
     use SelectionInput::*;
 
@@ -158,6 +396,7 @@ async fn hold_modifier_drag_survives_same_process_activation_and_rejects_other_t
         ..Default::default()
     });
 
+    let foreground = std::cell::Cell::new(Some(1));
     let mut send = |window, pid, title: &str, input, x, elapsed| {
         coordinator
             .trigger(
@@ -168,12 +407,28 @@ async fn hold_modifier_drag_survives_same_process_activation_and_rejects_other_t
                     point: IntPoint::new(x, 0),
                     time: coordinator.origin + Duration::from_millis(elapsed),
                     clipboard_sequence: 0,
+                    #[cfg(windows)]
+                    focus: None,
                 },
                 ForegroundAppInfo {
                     pid,
                     process_name: "fixture-editor".into(),
                     window_title: title.into(),
                     ..Default::default()
+                },
+                || {
+                    Some((
+                        SelectionTarget {
+                            window: foreground.get()?,
+                            pid: 10,
+                        },
+                        ForegroundAppInfo {
+                            pid: 10,
+                            process_name: "fixture-editor".into(),
+                            window_title: "document".into(),
+                            ..Default::default()
+                        },
+                    ))
                 },
                 &|_| {},
             )
@@ -197,10 +452,20 @@ async fn hold_modifier_drag_survives_same_process_activation_and_rejects_other_t
     assert_eq!(send(1, 10, "main", down, 0, 200), None);
     assert_eq!(send(2, 10, "blocked popup", release, 30, 260), None);
     assert_eq!(send(1, 10, "main", up, 40, 275), None);
-    assert_eq!(send(1, 10, "main", down, 0, 300), None);
-    assert_eq!(send(2, 10, "popup", release, 30, 365), None);
+    assert_eq!(send(1, 10, "document A", down, 0, 300), None);
+    foreground.set(Some(2));
+    assert_eq!(send(2, 10, "document B", up, 40, 375), None);
+    assert_eq!(send(1, 10, "document A", down, 0, 400), None);
+    assert_eq!(send(2, 10, "document B", release, 30, 465), None);
+    assert_eq!(send(2, 10, "document B", up, 40, 475), None);
+    foreground.set(None);
+    assert_eq!(send(1, 10, "main", down, 0, 500), None);
+    assert_eq!(send(2, 10, "popup", up, 40, 575), None);
+    foreground.set(Some(2));
+    assert_eq!(send(2, 10, "main", down, 0, 600), None);
+    assert_eq!(send(1, 10, "popup", release, 30, 665), None);
     assert_eq!(
-        send(2, 10, "popup", up, 40, 375),
+        send(1, 10, "popup", up, 40, 675),
         Some(SelectionTarget { window: 2, pid: 10 })
     );
     coordinator.shutdown().await;
@@ -233,7 +498,7 @@ async fn all_selection_modes_reach_acquisition_with_mode_specific_feedback() {
             sample.point = IntPoint::new(x, 0);
             sample.time += Duration::from_millis(20);
             coordinator
-                .trigger(service, sample, request(None).app, &|event| {
+                .trigger(service, sample, request(None).app, || None, &|event| {
                     events.borrow_mut().push(event)
                 })
                 .unwrap();
@@ -275,6 +540,63 @@ async fn all_selection_modes_reach_acquisition_with_mode_specific_feedback() {
             finish(&mut coordinator, &mut rx, service).await.as_slice(),
             [Display::Failed(_, "selection-target", actual)] if *actual == notify
         ));
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn next_press_cancels_queued_drag_before_a_second_release_or_modifier() {
+    let fixture = Fixture::new(false);
+    let service = &fixture.service;
+    for input in [
+        SelectionInput::Down { held: false },
+        SelectionInput::Down { held: true },
+        SelectionInput::OtherButtonDown,
+    ] {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut c = Coordinator::new(tx.clone(), false);
+        c.settings = Some(SelectionSettings {
+            mode: SelectionTriggerMode::HoldModifierDrag,
+            ..Default::default()
+        });
+        let mut pending = request(None);
+        pending.sample.input = SelectionInput::Up { held: true };
+        let press = SelectionSample {
+            input,
+            time: Instant::now(),
+            ..pending.sample
+        };
+        // On this current-thread runtime the first worker cannot start
+        // until after the second press. No window or clipboard is involved.
+        c.queue.submit(service.clone(), pending, tx);
+        let stale = c.queue.generation;
+        c.update(Update::Input(c.epoch, press), service, &|event| {
+            assert!(matches!(event, Display::WaitingForCtrl(id, None) if id == stale));
+        })
+        .unwrap();
+        assert!(c.queue.request.is_none());
+        assert_ne!(c.queue.generation, stale);
+        c.update(
+            Update::Acquired(stale, "other field".into()),
+            service,
+            &|_| panic!("late text reached the popup"),
+        )
+        .unwrap();
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err());
+
+        let mut acquired = request(Some("original field"));
+        acquired.sample.input = SelectionInput::Up { held: false };
+        c.queue.request = Some(acquired);
+        c.update(Update::Input(c.epoch, press), service, &|_| {
+            panic!("a popup click cancelled an acquired translation")
+        })
+        .unwrap();
+        assert_eq!(
+            c.queue.request.as_ref().unwrap().text.as_deref(),
+            Some("original field")
+        );
+        c.shutdown().await;
     }
 }
 
@@ -369,6 +691,13 @@ async fn popup_model_choice_confirms_only_selection_and_retranslates_the_same_se
     assert!(s.settings.pool_for_translation(MODULE).is_err());
 
     // Only a persisted model choice asks the controller to publish a fresh snapshot.
+    let old_input = SelectionSample {
+        time: Instant::now(),
+        input: SelectionInput::Hotkey,
+        ..request(None).sample
+    };
+    c.gesture_target = Some(old_input.target);
+    c.hover = Some(request(None));
     assert!(
         operate(
             &mut c,
@@ -376,6 +705,12 @@ async fn popup_model_choice_confirms_only_selection_and_retranslates_the_same_se
         )
         .unwrap()
     );
+    assert!(c.origin > old_input.time && c.gesture_target.is_none() && c.hover.is_none());
+    c.update(Update::Input(c.epoch, old_input), s, &|_| {
+        panic!("stale input reached the new model")
+    })
+    .unwrap();
+    assert_eq!(c.session_id(), session);
     let snapshot = s.snapshot().unwrap();
     assert!(!snapshot.unconfirmed_translation_modules.contains(&MODULE));
     assert!(
@@ -411,12 +746,43 @@ async fn popup_model_choice_confirms_only_selection_and_retranslates_the_same_se
     let events = finish(&mut c, &mut rx, s).await;
     assert!(matches!(
         events.as_slice(),
-        [Display::Busy(busy_id, _, text, target), Display::Done(done_id, out)]
+        [Display::Busy(busy_id, _, text, target, _), Display::Done(done_id, out)]
         if *busy_id == session && *done_id == session && text == "private text" && target == "de"
             && out.entry.translated_text == "translated" && out.entry.target_language == "de"
     ));
     c.shutdown().await;
 }
+#[test]
+fn legacy_disabled_selection_stays_off_until_explicit_resume() {
+    let fixture = Fixture::new(false);
+    let service = &fixture.service;
+    let legacy = SelectionSettings {
+        enabled: false,
+        is_paused: false,
+        ..Default::default()
+    };
+    service.settings.save_selection(&legacy).unwrap();
+    let mut coordinator = Coordinator::new(mpsc::unbounded_channel().0, false);
+    assert!(!settings::listening(&legacy));
+    for change in [Change::Modifier(HoldModifier::Alt), Change::Pause(true)] {
+        change.save(service).unwrap();
+        let saved = service.settings.selection().unwrap();
+        assert!(!saved.enabled && !settings::listening(&saved));
+        assert_eq!(
+            coordinator.sync(service).unwrap(),
+            Status::Notice("selection-paused")
+        );
+    }
+    Change::Pause(false).save(service).unwrap();
+    let saved = open(&fixture.paths).settings.selection().unwrap();
+    assert!(saved.enabled && !saved.is_paused && settings::listening(&saved));
+    assert_eq!(saved.hold_modifier, HoldModifier::Alt);
+    assert_eq!(
+        coordinator.sync(service).unwrap(),
+        Status::Notice("selection-both")
+    );
+}
+
 #[tokio::test]
 async fn selection_labs_pause_recording_and_settings_roundtrip() {
     let f = Fixture::new(false);
@@ -507,3 +873,5 @@ async fn selection_labs_pause_recording_and_settings_roundtrip() {
     assert!(!c.hook.is_keyboard_hook_installed() && !c.hook.is_mouse_hook_installed());
     c.shutdown().await;
 }
+
+mod soak;

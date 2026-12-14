@@ -41,41 +41,16 @@ impl TranslationAdapter for VolcengineFree {
 pub(super) struct YoudaoFree;
 
 fn youdao_pair(source: &str, target: &str) -> Result<&'static str, ProviderError> {
-    if matches!(target.to_ascii_lowercase().as_str(), "zh-hant" | "zh-tw") {
-        return Err(ProviderError::Validation(
-            "有道翻译 免费版只支持输出简体中文。请选择简体中文，或切换支持繁体中文的引擎。".into(),
-        ));
-    }
-    fn normalize(code: &str) -> String {
-        match code.to_ascii_lowercase().as_str() {
-            "zh" | "zh-hans" | "zh-cn" | "zh-hant" | "zh-tw" => "zh".into(),
-            "" => "auto".into(),
-            code => code.into(),
-        }
-    }
-    Ok(
-        match (normalize(source).as_str(), normalize(target).as_str()) {
-            ("auto", "zh") => "AUTO2ZH_CN",
-            ("auto", "en") => "ZH_CN2EN",
-            ("zh", "en") => "ZH_CN2EN",
-            ("auto" | "zh", "ja") => "ZH_CN2JA",
-            ("auto" | "zh", "ko") => "ZH_CN2KR",
-            ("auto" | "zh", "fr") => "ZH_CN2FR",
-            ("auto" | "zh", "ru") => "ZH_CN2RU",
-            ("auto" | "zh", "es") => "ZH_CN2SP",
-            ("en", "zh") => "EN2ZH_CN",
-            ("ja", "zh") => "JA2ZH_CN",
-            ("ko", "zh") => "KR2ZH_CN",
-            ("fr", "zh") => "FR2ZH_CN",
-            ("ru", "zh") => "RU2ZH_CN",
-            ("es", "zh") => "SP2ZH_CN",
-            _ => {
-                return Err(ProviderError::Validation(
-                    "有道翻译 免费版仅支持中文与英/日/韩/法/俄/西互译，请切换其他引擎".into(),
-                ));
+    use bs_core::{ProviderRegistry, registry::LanguageLimit};
+    ProviderRegistry::youdao_free_pair(source, target).ok_or_else(|| {
+        let hint = match ProviderRegistry::language_limit("youdao-free", source, target) {
+            Some(LanguageLimit::SimplifiedOnly) => {
+                "有道翻译 免费版只支持输出简体中文。请选择简体中文，或切换支持繁体中文的引擎。"
             }
-        },
-    )
+            _ => "有道翻译 免费版仅支持中文与英/日/韩/法/俄/西互译，请切换其他引擎",
+        };
+        ProviderError::Validation(hint.into())
+    })
 }
 
 #[async_trait::async_trait]

@@ -1,10 +1,90 @@
 use super::*;
-use bs_capture::{CaptureRenderer, overlay_ui::Pixmap};
+use bs_capture::{
+    CaptureRenderer,
+    overlay_ui::{Pixmap, scroll_preview},
+};
 use bs_core::{AnnotationDocument, AnnotationItem, AnnotationKind, AnnotationStyle, RgbaColor};
 use std::{fs, path::Path};
 
 #[path = "win_scroll_modal_review.rs"]
 mod modal;
+
+fn inspect_scroll(session: ScrollSession, path: Option<&Path>) -> CommitResult {
+    assert!(
+        path.is_none(),
+        "review must never write outside its fixture"
+    );
+    Ok(Outcome::Complete(session))
+}
+
+#[test]
+fn a_late_limit_or_reconnected_height_needs_a_fresh_confirmation() {
+    let h = 49_960;
+    for mode in [
+        Mode::Limit,
+        Mode::NoOverlap,
+        Mode::Interrupted,
+        Mode::CopyFailed,
+        Mode::SaveFailed,
+    ] {
+        assert!(!mode.can_finish(None, h));
+        assert!(!mode.can_finish(Some((Mode::Manual, h)), h));
+        assert!(!mode.can_finish(Some((mode, h - 3)), h));
+        assert!(mode.can_finish(Some((mode, h)), h));
+    }
+    assert!(!Mode::Limit.can_finish(Some((Mode::NoOverlap, h)), h));
+    assert!(Mode::Manual.can_finish(Some((Mode::NoOverlap, h)), h + 38));
+}
+
+#[test]
+fn a_disabled_session_never_opens_or_exports_to_a_file_or_clipboard() {
+    let guard = SessionGuard::expired();
+    let dir = tempfile::tempdir().unwrap();
+    let stopped = run_session(
+        IntRect::new(0, 0, 640, 480),
+        IntRect::new(0, 0, 10, 10),
+        dir.path(),
+        false,
+        false,
+        guard,
+        |_, _| panic!("expired session committed"),
+    )
+    .unwrap();
+    assert!(matches!(stopped, Outcome::Cancelled));
+    let frame = canvas(10, 10, [19, 20, 21, 255]);
+    let session = ScrollSession::new(view(&frame), MAX_SCROLL_HEIGHT, false).unwrap();
+    let (session, save) =
+        export_scroll(session, Some(&dir.path().join("cutoff.png")), false, guard);
+    assert!(save.is_err());
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    let (session, result) = export_with(session, None, false, guard, |_| {
+        panic!("disabled session attempted to copy");
+    });
+    assert!(result.is_err());
+    assert_eq!(materialize(&session).rgba, frame.rgba);
+}
+
+#[test]
+fn clipboard_failure_keeps_the_same_pixels_for_one_explicit_retry() {
+    let guard = SessionGuard::default();
+    let frame = canvas(32, 60, [17, 55, 88, 255]);
+    let session = ScrollSession::new(view(&frame), MAX_SCROLL_HEIGHT, false).unwrap();
+    let mut attempts = 0;
+    let mut deliver = |out: &CapturedFrame| {
+        attempts += 1;
+        assert_eq!(out.rgba, frame.rgba);
+        if attempts == 1 {
+            Err("clipboard busy".to_string())
+        } else {
+            Ok(())
+        }
+    };
+    let (session, failed) = export_with(session, None, false, guard, &mut deliver);
+    assert!(failed.is_err());
+    let (_, retried) = export_with(session, None, false, guard, deliver);
+    assert_eq!(retried.unwrap(), copied(false));
+    assert_eq!(attempts, 2);
+}
 
 #[test]
 fn manual_idle_and_automatic_bottom_keep_the_session_open() {
@@ -66,17 +146,15 @@ fn manual_idle_and_automatic_bottom_keep_the_session_open() {
 fn quiet_posts_probe_system_input_and_alternate_points_before_pausing() {
     use wheel::{Action, Method};
     let region = IntRect::new(-40, 50, 200, 400);
-    let cursor = IntPoint::new(-20, 90);
+    let cursor = IntPoint::new(20, 130);
     let viewport = IntRect::new(50, 60, 100, 140);
+    let area = wheel::target_area(region, Some(viewport));
     let center = IntPoint::new(60, 180);
-    let targets = wheel::targets(
-        region,
-        Some(cursor),
-        Some(viewport),
-        &[IntRect::new(-40, 240, 140, 30)],
-    );
+    let targets = wheel::targets(area, Some(cursor), &[IntRect::new(-40, 240, 140, 30)]);
     assert_eq!(targets[..2], [cursor, center]);
     assert!(!targets.contains(&IntPoint::new(60, 250)));
+    let outside = IntPoint::new(-20, 90);
+    assert!(!wheel::targets(area, Some(outside), &[]).contains(&outside));
     let start = Instant::now();
     let mut cycle = WheelCycle::new(vec![cursor, center]);
     let expected = [
@@ -87,7 +165,13 @@ fn quiet_posts_probe_system_input_and_alternate_points_before_pausing() {
         Action::Unavailable,
     ];
     for (attempt, action) in expected.into_iter().enumerate() {
-        let now = start + WHEEL_INTERVAL * attempt as u32;
+        let now = start + wheel::FIRST_RESPONSE * attempt as u32;
+        if attempt == 1 {
+            assert_eq!(
+                cycle.advance(start + WHEEL_INTERVAL, 400, 400, false),
+                Action::Wait
+            );
+        }
         assert_eq!(cycle.advance(now, 400, 400, false), action);
         if action == Action::Wheel(center, Method::System, -120) {
             assert!(!cycle.pointer_moved(now, cursor, center));
@@ -97,7 +181,8 @@ fn quiet_posts_probe_system_input_and_alternate_points_before_pausing() {
         cycle.observe(now + SAMPLE_INTERVAL, Sample::Unchanged);
     }
     let mut mode = Mode::Unavailable;
-    assert!(mode.hint().contains("手动"));
+    assert!(mode.hint(false).contains("手动"));
+    assert!(mode.hint(true).contains("manually"));
     mode.accepted(Sample::AlreadyCaptured, true);
     assert_eq!(mode, Mode::Manual);
 }
@@ -107,7 +192,7 @@ fn automatic_wheel_reaches_narrow_side_panes_without_hitting_controls() {
     let region = IntRect::new(-1200, 10, 1200, 800);
     let right_pane = IntRect::new(-200, 110, 180, 600);
     let bar = IntRect::new(-180, 350, 170, 100);
-    let points = wheel::targets(region, None, None, &[bar]);
+    let points = wheel::targets(wheel::target_area(region, None), None, &[bar]);
     assert!(points.iter().any(|&point| right_pane.contains(point)));
     assert!(
         points
@@ -465,13 +550,90 @@ fn interactive_scroll_session() {
     };
     bs_platform::enable_per_monitor_dpi_awareness();
     let region = IntRect::new(320, 260, 640, 320);
-    let result = run(
-        IntRect::new(100, 100, 1280, 750),
-        region,
-        &std::env::temp_dir(),
-    )
-    .unwrap();
+    let fixture_pid = matches!(action.as_str(), "fixture" | "cycles" | "retry").then(|| {
+        let pid: u32 = std::env::var("BABELSNAP_SCROLL_FIXTURE_PID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_ne!(pid, 0);
+        pid
+    });
+    let start = || {
+        if let Some(pid) = fixture_pid {
+            for x in [region.x, region.x + 320, region.right() - 1] {
+                for y in [region.y, region.y + 160, region.bottom() - 1] {
+                    let window = unsafe { WindowFromPoint(POINT { x, y }) };
+                    let mut owner = 0;
+                    unsafe { GetWindowThreadProcessId(window, &mut owner) };
+                    assert_eq!(owner, pid, "fixture obscured");
+                }
+            }
+        }
+        let mut attempts = 0;
+        let result = run_session(
+            IntRect::new(100, 100, 1280, 750),
+            region,
+            &std::env::temp_dir(),
+            fixture_pid.is_some(),
+            false,
+            SessionGuard::default(),
+            |session, path| {
+                attempts += 1;
+                if action == "retry" && attempts == 1 {
+                    return Err(Box::new(session));
+                }
+                inspect_scroll(session, path)
+            },
+        )
+        .unwrap();
+        if action == "retry" {
+            assert_eq!(attempts, 2);
+        }
+        result
+    };
+    if action == "cycles" {
+        for index in 0..100 {
+            match (index % 2, start()) {
+                (0, Outcome::Cancelled) => {}
+                (1, Outcome::Complete(s)) => assert_eq!(s.total_height(), 320),
+                _ => panic!("unexpected repeated capture outcome at {index}"),
+            }
+            eprintln!("scroll_cycle_completed={}", index + 1);
+        }
+        return;
+    }
+    let result = start();
     match (action.as_str(), result) {
+        ("fixture" | "retry", Outcome::Complete(s)) => {
+            let temporary = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.tmp")
+                .canonicalize()
+                .unwrap();
+            let directory =
+                std::path::PathBuf::from(std::env::var_os("BABELSNAP_SCROLL_FIXTURE_DIR").unwrap())
+                    .canonicalize()
+                    .unwrap();
+            assert!(directory.starts_with(temporary));
+            let expected: u32 = std::env::var("BABELSNAP_SCROLL_FIXTURE_HEIGHT")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let tick = Instant::now();
+            CaptureRenderer::render_scroll(
+                fs::File::create_new(directory.join("result.png")).unwrap(),
+                &s,
+                &AnnotationDocument::default(),
+            )
+            .unwrap();
+            eprintln!(
+                "export_us={} width={} height={} frames={}",
+                tick.elapsed().as_micros(),
+                s.width(),
+                s.total_height(),
+                s.frame_count()
+            );
+            assert_eq!((s.width(), s.total_height()), (640, expected));
+        }
         ("complete", Outcome::Complete(s)) => assert_eq!((s.width(), s.total_height()), (640, 800)),
         ("cancel", Outcome::Cancelled) => {}
         _ => panic!("unexpected scroll review outcome"),
@@ -603,7 +765,7 @@ fn export_scroll_review_pngs() {
             screen,
             layers.layout.bounds,
             layers.scale,
-            mode.hint(),
+            mode.hint(false),
         )
         .unwrap();
         let preview = scroll_preview(
@@ -688,7 +850,10 @@ fn export_scroll_review_pngs() {
                 let i = (y as usize * actual.width as usize + x as usize) * 4;
                 &actual.rgba[i..i + 3]
             };
-            assert_eq!(rgb(region.x - 1, region.y + 30), &[37, 99, 235]);
+            assert_eq!(
+                rgb(region.x - 1, region.y + 30),
+                &bs_capture::overlay_ui::palette::ACCENT[..3]
+            );
             assert!(rgb(30, 30).iter().all(|&c| c < 130));
 
             for card in [&layers.preview, &layers.hint, &layers.bar] {
@@ -741,9 +906,16 @@ fn chat_scroll_desktop_review() {
         .collect();
     let desktop = PlatformBundle.virtual_desktop_bounds().unwrap();
     let region = IntRect::new(rect[0], rect[1], rect[2], rect[3]);
-    let Outcome::Complete(session) =
-        run_session(desktop, region, &std::env::temp_dir(), true).unwrap()
-    else {
+    let Outcome::Complete(session) = run_session(
+        desktop,
+        region,
+        &std::env::temp_dir(),
+        true,
+        false,
+        SessionGuard::default(),
+        inspect_scroll,
+    )
+    .unwrap() else {
         panic!("capture did not finish")
     };
     let f = materialize(&session);

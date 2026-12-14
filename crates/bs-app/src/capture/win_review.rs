@@ -158,7 +158,9 @@ fn export_review_wechat_pngs() {
     if std::env::var("BABELSNAP_EXPORT_WECHAT_PNG").as_deref() != Ok("1") {
         return;
     }
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/review-wechat");
+    let dir = std::env::var_os("BABELSNAP_TRANSLATED_REVIEW_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/review-wechat"));
     fs::create_dir_all(&dir).unwrap();
     let (original, translated) = sample();
     let screen = IntRect::new(0, 0, 1000, 640);
@@ -186,7 +188,7 @@ fn export_review_wechat_pngs() {
         .iter()
         .find(|c| c.button == Button::Action(Action::Translate))
         .unwrap();
-    assert_eq!(restore.label, "查看原文");
+    assert_eq!(restore.label, "查看原图");
     editor.pointer = IntPoint::new(
         restore.area.x + restore.area.width / 2,
         restore.area.y + restore.area.height / 2,
@@ -301,7 +303,7 @@ fn export_polish_windows() {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/review-044"));
     fs::create_dir_all(&dir).unwrap();
     let (original, translated) = sample();
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let review_translated =
         std::env::var_os("BABELSNAP_REVIEW_FLOATING_DIR").map(|_| (translated.clone(), false));
     let pin = pin_window::open_frames(
@@ -410,10 +412,39 @@ fn export_polish_windows() {
         text.to_lowercase().contains("lighthouse"),
         "OCR text: {text}"
     );
-    pin.hide().unwrap();
+    pin.invoke_extract();
+    settle();
+    assert!(pin.get_busy());
+    let Ok(crate::commands::Command::CaptureWork(request)) = rx.try_recv() else {
+        panic!("a file pin should request OCR from its own module");
+    };
+    assert_eq!(request.module(), bs_core::ModuleId::IoTranslate);
+    request.disabled();
+    settle();
+    assert!(!pin.get_busy());
+    assert!(pin.get_message().contains("功能中心"));
+    pin.invoke_extract();
+    settle();
+    let Ok(crate::commands::Command::CaptureWork(crate::capture::CaptureWork::Recognize(
+        bs_core::ModuleId::IoTranslate,
+        _,
+        pending,
+        _,
+    ))) = rx.try_recv()
+    else {
+        panic!("missing retry");
+    };
+    pin.invoke_close_pin();
+    settle();
+    assert!(!pin.window().is_visible() && !pin.get_busy());
+    assert!(pending.is_closed());
     let ocr = ocr_window::open(
         original,
         RecognizedText {
+            #[cfg(windows)]
+            partial: None,
+            translation: None,
+            trace: Default::default(),
             text,
             lines,
             engine: "Windows 系统原生 OCR".into(),
@@ -449,9 +480,17 @@ fn export_polish_windows() {
         popup.set_model_index(0);
         popup.set_source(LINES[1].0.into());
         popup.set_translated(LINES[1].1.into());
+        popup.window().set_size(slint::LogicalSize::new(
+            popup.get_initial_width(),
+            popup.get_content_height(),
+        ));
         popup.show().unwrap();
         settle();
         save(&dir, "selection-popup.png", &slint_frame(popup.window()));
+        let short = popup.get_content_height();
+        popup.set_translated(LINES[1].1.repeat(60).into());
+        let long = popup.get_content_height();
+        assert!((192.0..long).contains(&short) && long <= 430.);
         popup.hide().unwrap();
     }
 }

@@ -1,5 +1,14 @@
+#[path = "ocr_layout.rs"]
+mod layout;
+#[path = "ocr_paragraph.rs"]
+mod paragraph;
 #[path = "ocr_reading.rs"]
 mod reading;
+pub use layout::OcrPage;
+pub use paragraph::{
+    OcrParagraph, image_literal, image_paragraphs, image_paragraphs_with_breaks,
+    starts_with_image_address,
+};
 pub use reading::{paragraph_before, reading_order};
 
 use crate::{CoreError, ModelInstallState};
@@ -85,10 +94,20 @@ pub struct OcrLine {
     pub confidence: Option<f32>,
 }
 
+/// The first word and the union of the remaining words on a line with a
+/// possible leading symbol. The original text and order stay authoritative.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrWordPair {
+    pub first: OcrQuad,
+    pub second: OcrQuad,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrResult {
     pub full_text: String,
     pub lines: Vec<OcrLine>,
+    pub word_pairs: Vec<OcrWordPair>,
     pub engine_id: String,
     pub engine_name: String,
     pub latency_ms: u64,
