@@ -1,8 +1,8 @@
 //! Re-evaluate actual OCR coordinates offline. No recognizer or provider is called.
 use std::{error::Error, fs, io::Write, path::PathBuf};
 
-use bs_core::{ModelPoolCatalog, OcrLine, OcrPage, OcrQuad};
-use bs_docs::{ImageTranslationService, InPlaceImageRenderer, RenderedImage};
+use bs_core::{OcrLine, OcrPage, OcrQuad, image_paragraphs};
+use bs_docs::{InPlaceImageRenderer, RenderedImage};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -35,10 +35,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("usage: quality_layout <fixtures> <rows.jsonl> <new-directory>".into());
     };
     fs::create_dir(output)?;
-    let model = ModelPoolCatalog::default_assets()
-        .into_iter()
-        .find(|model| model.id == bs_core::catalog::HY_MT)
-        .ok_or("missing local translation model descriptor")?;
     let mut report = fs::File::create_new(output.join("layout.jsonl"))?;
     for row in fs::read_to_string(inputs)?.lines() {
         let Sample {
@@ -90,12 +86,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 json!({"text":line.text,"box":[x,y,x+w,y+h]})
             })
             .collect();
-        let paragraphs: Vec<_> = ImageTranslationService::paragraphs(
-            &ordered,
-            language.as_deref().unwrap_or("auto"),
-            target.as_deref().unwrap_or("zh-Hans"),
-            &model,
-        )
+        let paragraphs: Vec<_> = image_paragraphs(&ordered)
         .into_iter()
         .map(|p| {
             let (prefix, body) = p.translation_parts();
