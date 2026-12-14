@@ -239,3 +239,140 @@ fn noactivate_hwnd(window: &slint::Window) -> Option<usize> {
         })
         .flatten()
 }
+
+thread_local! {
+    static FIRST_SHOW: Cell<Option<bs_core::IntRect>> = const { Cell::new(None) };
+}
+
+pub(super) fn record_show_bounds(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
+    let mut r = RECT::default();
+    if FIRST_SHOW.get().is_none() && unsafe { GetWindowRect(hwnd, &mut r) } != 0 {
+        FIRST_SHOW.set(Some(bs_core::IntRect::new(
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+        )));
+    }
+}
+
+#[test]
+#[ignore = "opens a non-activating popup on the interactive Windows desktop"]
+fn cold_busy_done_before_hwnd_matches_reopened_popup() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    bs_platform::enable_per_monitor_dpi_awareness();
+    let mut builder = EventLoop::with_user_event();
+    builder.with_any_thread(true);
+    BackendSelector::new()
+        .with_winit_event_loop_builder(builder)
+        .with_winit_window_attributes_hook(window_attributes)
+        .renderer_name("software".into())
+        .select()
+        .unwrap();
+    let ui = MainWindow::new().unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut windows = Floating::new(tx);
+    let work = bs_platform::popup_work_area(IntPoint::new(20, 20)).unwrap();
+    let anchor = IntPoint::new(work.right() - 10, work.bottom() - 12);
+    let foreground = unsafe { GetForegroundWindow() };
+    let source = "The quick brown fox jumps over the lazy dog. ".repeat(3);
+    let translated = "第一行译文\n第二行译文\n第三行译文\n第四行译文";
+    let pump = || {
+        Timer::single_shot(Duration::from_millis(120), || {
+            slint::quit_event_loop().unwrap()
+        });
+        slint::run_event_loop_until_quit().unwrap();
+    };
+    let mut first = None;
+    for id in [1, 2, 3] {
+        FIRST_SHOW.set(None);
+        windows.display(
+            &ui,
+            Display::Busy(
+                id,
+                anchor,
+                source.clone(),
+                "zh-Hans".into(),
+                Default::default(),
+            ),
+        );
+        let popup = &windows.popup.as_ref().unwrap();
+        if id == 1 {
+            assert!(popup.opening.is_some());
+            assert!(!popup.component.window().is_visible());
+        } else if id == 3 {
+            pump();
+            assert!(popup.component.get_busy());
+        }
+        windows.display(
+            &ui,
+            Display::Done(
+                id,
+                crate::commands::TranslationOutcome {
+                    entry: bs_core::NewHistoryEntry {
+                        source_kind: bs_core::HistorySourceKind::Selection,
+                        source_app: None,
+                        source_language: "en".into(),
+                        target_language: "zh-Hans".into(),
+                        source_text: source.clone(),
+                        translated_text: translated.into(),
+                        translation_model: "fixture".into(),
+                        ocr_engine_name: None,
+                        latency_ms: 1,
+                        result_file_path: None,
+                    },
+                    history_id: None,
+                    trace: Default::default(),
+                },
+            ),
+        );
+        pump();
+        let popup = &windows.popup.as_ref().unwrap().component;
+        let window = popup.window();
+        assert!(window.is_visible() && !popup.get_busy());
+        assert_eq!(popup.get_source().as_str(), source);
+        assert_eq!(popup.get_translated(), translated);
+        assert!(noactivate_hwnd(window).is_some());
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+        let bounds = window_rect(window);
+        let scale = window.scale_factor();
+        let width = ((popup.get_initial_width() * scale).round() as i32).min(work.width);
+        let height = ((popup.get_content_height() * scale).round() as i32).min(work.height);
+        let pos = popup_origin(anchor, 12, width as _, height as _, work);
+        assert_eq!(bounds, bs_core::IntRect::new(pos.x, pos.y, width, height));
+        if id == 1 {
+            assert_eq!(
+                FIRST_SHOW.get(),
+                Some(bounds),
+                "first visible frame moved or resized"
+            );
+        }
+        assert_eq!(*first.get_or_insert(bounds), bounds);
+        windows.display(&ui, Display::Close);
+        assert!(!crate::selection::popup_dismiss::test_events::active());
+    }
+}
+
+#[test]
+fn hover_reanchors_above_the_pointer_after_a_cross_dpi_move() {
+    let work = bs_core::IntRect::new(1920, 0, 1200, 900);
+    let anchor = IntPoint::new(3100, 845);
+    let size = Cell::new(36);
+    let mut moves = Vec::new();
+    place_measured(
+        anchor,
+        12,
+        work,
+        || (size.get(), size.get()),
+        |point| {
+            moves.push(point);
+            // Moving the 36 logical pixel HWND from 100% to 200% resizes it.
+            size.set(72);
+        },
+    );
+    assert_eq!(moves.first(), Some(&IntPoint::new(3084, 857)));
+    assert_eq!(moves.last(), Some(&IntPoint::new(3048, 761)));
+    assert_eq!(moves.last().unwrap().y + 72 + 12, anchor.y);
+}

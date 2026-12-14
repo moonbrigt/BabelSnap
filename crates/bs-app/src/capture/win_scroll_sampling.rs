@@ -113,6 +113,32 @@ impl Queue {
         self.ready.notify_all();
     }
 
+    // The producer already owns this capture. Keep it in flight until the
+    // stitcher takes a bridge, without allocating another frame. A one- or
+    // two-slot queue has no interior frame that can safely be thinned.
+    fn submit(&self, frame: Frame) -> MutexGuard<'_, Inbox> {
+        let mut inbox = self.inbox.lock().expect("capture queue");
+        if !frame.final_frame && frame.pixels.is_some() {
+            let full = |q: &mut Inbox| {
+                !q.closed
+                    && q.frames.len() == q.capacity
+                    && q.frames.back().is_some_and(|f| f.pixels.is_some())
+            };
+            inbox = if inbox.capacity <= 2 {
+                self.ready.wait_while(inbox, full).expect("capture queue")
+            } else {
+                // Absorb a brief scheduling stall before compacting a burst.
+                self.ready
+                    .wait_timeout_while(inbox, SAMPLE_INTERVAL, full)
+                    .expect("capture queue")
+                    .0
+            };
+        }
+        inbox.enqueue(frame);
+        self.ready.notify_one();
+        inbox
+    }
+
     fn recv(&self) -> Option<Frame> {
         let inbox = self.inbox.lock().expect("capture queue");
         let mut inbox = self
@@ -126,6 +152,7 @@ impl Queue {
         if frame.final_frame {
             inbox.closed = true;
         }
+        self.ready.notify_one();
         Some(frame)
     }
 }
@@ -213,11 +240,10 @@ fn produce(region: IntRect, queue: &Queue, debug: bool, guard: SessionGuard) -> 
             idle = idle.saturating_add(1);
             None
         };
-        let mut inbox = queue.inbox.lock().expect("capture queue");
+        let inbox = queue.submit(pending);
         if inbox.closed {
             return Ok(());
         }
-        inbox.enqueue(pending);
         let depth = inbox.frames.len();
         if debug && let Some(started) = previous.replace(at) {
             eprintln!(
@@ -230,7 +256,6 @@ fn produce(region: IntRect, queue: &Queue, debug: bool, guard: SessionGuard) -> 
             );
         }
         drop(inbox);
-        queue.ready.notify_one();
         if final_frame {
             return Ok(());
         }
@@ -502,6 +527,49 @@ mod tests {
         assert_eq!(final_frame.at, start);
         assert!(final_frame.pixels.is_none());
         assert!(queue.recv().is_none());
+    }
+
+    #[test]
+    fn burst_keeps_the_only_bridge_even_with_one_queue_slot() {
+        let queue = Arc::new(Queue::new(IntRect::new(0, 0, 3840, 2160)));
+        let page = (0..176u8)
+            .flat_map(|y| {
+                (0..96u8).flat_map(move |x| [y, x.wrapping_mul(47) ^ y, y.wrapping_mul(39), 255])
+            })
+            .collect::<Vec<_>>();
+        let mut state =
+            ScrollSession::new(bs_core::FrameView::rgba(96, 80, &page), 256, false).unwrap();
+        let frame = |top: usize| Frame {
+            at: Instant::now(),
+            pixels: Some(Arc::new(CapturedFrame {
+                width: 96,
+                height: 80,
+                rgba: page[top * 384..(top + 80) * 384].to_vec(),
+            })),
+            final_frame: false,
+        };
+        drop(queue.submit(frame(48)));
+        let latest = frame(96);
+        let producer = queue.clone();
+        let worker = thread::spawn(move || {
+            drop(producer.submit(latest));
+            drop(producer.submit(Frame {
+                at: Instant::now(),
+                pixels: None,
+                final_frame: true,
+            }));
+        });
+        for height in [128, 176] {
+            let bridge = queue.recv().unwrap();
+            assert!(matches!(
+                append(&mut state, &bridge).unwrap(),
+                Sample::Frame(ScrollMatchOutcome::Matched { shift_px: 48, .. })
+            ));
+            assert_eq!(state.total_height(), height);
+        }
+        assert!(queue.recv().unwrap().final_frame);
+        worker.join().unwrap();
+        assert!(state.strips().iter().flat_map(|s| &s.pixels_rgba).eq(&page));
     }
 
     #[test]

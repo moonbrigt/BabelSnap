@@ -998,3 +998,237 @@ fn small_moving_block_with_color_drift_beats_indicator_fallback() {
     }
     assert_eq!(session.total_height() as usize, H + 75);
 }
+
+const SHORT: usize = 80;
+
+fn animated(offset: usize, height: usize, blend: u16, period: Option<usize>) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity(height * STRIDE);
+    for row in offset..offset + height {
+        let y = period.map_or(row, |p| row % p);
+        for x in 0..W {
+            // A fractional vertical translation blends two neighbouring scanlines.
+            // The last pixel identifies the original row independently of the matcher.
+            let a = photo(x, y);
+            let b = photo(x, period.map_or(y + 1, |p| (y + 1) % p));
+            if x == W - 1 {
+                pixels.extend_from_slice(&[y as u8, (y >> 8) as u8, 0, 255]);
+            } else {
+                for c in 0..4 {
+                    pixels.push(
+                        ((u16::from(a[c]) * (100 - blend) + u16::from(b[c]) * blend + 50) / 100)
+                            as u8,
+                    );
+                }
+            }
+        }
+    }
+    pixels
+}
+
+fn check_animated(height: usize, offsets: &[(usize, u16, bool)]) {
+    let initial = animated(0, height, 0, None);
+    let mut session = ScrollSession::new(
+        FrameView::rgba(W as _, height as _, &initial),
+        MAX_SCROLL_HEIGHT,
+        false,
+    )
+    .unwrap();
+    let mut end = height;
+    for &(offset, blend, connected) in offsets {
+        let pixels = animated(offset, height, blend, None);
+        let result = session
+            .append_frame(FrameView::rgba(W as _, height as _, &pixels))
+            .unwrap();
+        assert_eq!(
+            result != ScrollMatchOutcome::NoOverlap,
+            connected,
+            "offset={offset}, blend={blend}: {result:?}"
+        );
+        if connected {
+            end = end.max(offset + height);
+        }
+        assert_eq!(session.total_height() as usize, end);
+        let rows = session
+            .strips()
+            .iter()
+            .flat_map(|s| s.pixels_rgba.as_chunks::<STRIDE>().0)
+            .map(|line| usize::from(u16::from_le_bytes([line[STRIDE - 4], line[STRIDE - 3]])));
+        assert!(rows.eq(0..end), "lost or duplicated rows at {offset}");
+    }
+}
+
+#[test]
+fn short_smooth_scroll_keeps_large_notches_connected() {
+    check_animated(
+        SHORT,
+        &[
+            (48, 6, true),
+            (108, 0, true),
+            (167, 9, true),
+            (222, 0, true),
+        ],
+    );
+    check_animated(160, &[(120, 20, true), (221, 0, true), (338, 17, true)]);
+}
+
+#[test]
+fn smooth_rollback_rejoins_without_losing_committed_rows() {
+    check_animated(
+        SHORT,
+        &[
+            (48, 4, true),
+            (102, 0, true),
+            (235, 8, false),
+            (190, 0, false),
+            (162, 9, true),
+            (128, 0, true),
+            (83, 5, true),
+            (140, 0, true),
+            (200, 8, true),
+        ],
+    );
+}
+
+#[test]
+fn jitter_cannot_connect_repeated_or_unrelated_frames() {
+    for (period, offset) in [(Some(12), 53), (Some(37), 57), (None, 120), (None, 257)] {
+        let mut session = ScrollSession::new(
+            FrameView::rgba(W as _, SHORT as _, &animated(0, SHORT, 0, period)),
+            MAX_SCROLL_HEIGHT,
+            false,
+        )
+        .unwrap();
+        let next = animated(offset, SHORT, 8, period);
+        assert_eq!(
+            session
+                .append_frame(FrameView::rgba(W as _, SHORT as _, &next))
+                .unwrap(),
+            ScrollMatchOutcome::NoOverlap
+        );
+        assert_eq!(session.total_height(), SHORT as u32);
+    }
+}
+
+#[test]
+fn a_fractional_match_cannot_ignore_a_conflicting_boundary_row() {
+    let first = animated(0, 160, 0, None);
+    let mut next = animated(120, 160, 20, None);
+    let row = (160 - 120 - 1) * STRIDE;
+    for pixel in next[row..row + STRIDE].as_chunks_mut::<4>().0 {
+        *pixel = [0, 0, 0, 255];
+    }
+    assert_eq!(
+        bs_core::ScrollMatcher::match_frames(
+            FrameView::rgba(W as _, 160, &first),
+            FrameView::rgba(W as _, 160, &next)
+        ),
+        ScrollMatchOutcome::NoOverlap
+    );
+}
+
+#[test]
+fn short_overlap_rejects_periodic_rollback_with_a_plausible_reverse_blend() {
+    let frame = |offset: usize, blend: u16| {
+        let mut pixels = Vec::with_capacity(SHORT * STRIDE);
+        for row in offset..offset + SHORT {
+            for x in 0..W {
+                let color = |row: usize| {
+                    let y = row % 70;
+                    let n = photo(x, y);
+                    if (11..55).contains(&y) {
+                        n
+                    } else {
+                        [104 + n[0] / 5, 104 + n[1] / 5, 104 + n[2] / 5, 255]
+                    }
+                };
+                let a = color(row);
+                let b = color(row + 1);
+                for c in 0..4 {
+                    pixels.push(
+                        ((u16::from(a[c]) * (100 - blend) + u16::from(b[c]) * blend + 50) / 100)
+                            as u8,
+                    );
+                }
+            }
+        }
+        pixels
+    };
+    let a = frame(70, 0);
+    let b = frame(60, 8);
+    let mut session = ScrollSession::new(
+        FrameView::rgba(W as _, SHORT as _, &a),
+        MAX_SCROLL_HEIGHT,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        session
+            .append_frame(FrameView::rgba(W as _, SHORT as _, &b))
+            .unwrap(),
+        ScrollMatchOutcome::NoOverlap
+    );
+    assert_eq!(session.total_height(), SHORT as u32);
+    assert!(session.strips().iter().flat_map(|s| &s.pixels_rgba).eq(&a));
+}
+
+#[test]
+fn short_overlap_rejects_one_blackened_row_despite_low_average_error() {
+    let first = animated(0, SHORT, 0, None);
+    let mut next = animated(60, SHORT, 1, None);
+    for pixel in next[19 * STRIDE..20 * STRIDE].as_chunks_mut::<4>().0 {
+        *pixel = [0, 0, 0, 255];
+    }
+    assert_eq!(
+        bs_core::ScrollMatcher::match_frames(
+            FrameView::rgba(W as _, SHORT as _, &first),
+            FrameView::rgba(W as _, SHORT as _, &next)
+        ),
+        ScrollMatchOutcome::NoOverlap
+    );
+}
+
+#[test]
+fn fractional_overlap_checks_real_preceding_row_outside_overlap() {
+    let first = animated(0, 160, 0, None);
+    let mut next = animated(119, 160, 80, None);
+    let match_next = |pixels: &[u8]| {
+        bs_core::ScrollMatcher::match_frames(
+            FrameView::rgba(W as _, 160, &first),
+            FrameView::rgba(W as _, 160, pixels),
+        )
+    };
+    assert!(matches!(
+        match_next(&next),
+        ScrollMatchOutcome::Matched { shift_px: 120, .. }
+    ));
+    for (p, q) in first[120 * STRIDE..121 * STRIDE]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(next[..STRIDE].as_chunks_mut::<4>().0)
+    {
+        for c in 0..3 {
+            q[c] = ((u16::from(p[c]) * 80 + 50) / 100) as u8;
+        }
+    }
+    assert_eq!(match_next(&next), ScrollMatchOutcome::NoOverlap);
+}
+
+#[test]
+fn exact_short_overlap_cannot_hide_a_near_exact_reverse_match() {
+    let first = animated(0, SHORT, 0, Some(70));
+    let mut next = animated(60, SHORT, 0, Some(70));
+    // Outside the exact +60 overlap, but inside the longer -10 rollback.
+    for pixel in next[30 * STRIDE..31 * STRIDE].as_chunks_mut::<4>().0 {
+        for value in &mut pixel[..3] {
+            *value = value.saturating_add(1);
+        }
+    }
+    assert_eq!(
+        bs_core::ScrollMatcher::match_frames(
+            FrameView::rgba(W as _, SHORT as _, &first),
+            FrameView::rgba(W as _, SHORT as _, &next),
+        ),
+        ScrollMatchOutcome::NoOverlap,
+    );
+}

@@ -50,6 +50,7 @@ pub(crate) struct Floating {
     #[cfg(windows)]
     release_hint: Option<(u64, crate::capture::win_toast::ReleaseHint)>,
     popup_id: u64,
+    popup_anchor: std::rc::Rc<Cell<Option<IntPoint>>>,
     sender: UnboundedSender<Command>,
     hover: Option<FloatingWindow<SelectionHover>>,
     popup: Option<FloatingWindow<SelectionPopup>>,
@@ -98,21 +99,28 @@ impl<T: ComponentHandle + 'static> FloatingWindow<T> {
     fn show(
         &mut self,
         _ui: &MainWindow,
-        anchor: Option<IntPoint>,
+        prepare: impl FnOnce(&T) + 'static,
         timing: bs_platform::selection_diag::Timer,
         stage: &'static str,
         on_shown: impl Fn(&T) + 'static,
     ) -> Result<(), slint::PlatformError> {
         self.cancel_opening();
         let w = &self.component;
-        if let Some(p) = anchor {
-            place(w.window(), p, 12);
-        }
         if w.window().is_visible() {
+            prepare(w);
             on_shown(w);
             timing.finish(stage, "already_visible");
             return Ok(());
         }
+        // Both paths measure the current component only once its native window
+        // exists. A fast completion may have replaced the busy text by then.
+        let reveal = move |w: &T| {
+            prepare(w);
+            w.show()?;
+            on_shown(w);
+            timing.finish(stage, "shown");
+            Ok(())
+        };
         #[cfg(windows)]
         match w.window().with_winit_window(set_noactivate) {
             Some(true) => {}
@@ -127,14 +135,11 @@ impl<T: ComponentHandle + 'static> FloatingWindow<T> {
                         .winit_window()
                         .await
                         .is_ok_and(|native| set_noactivate(&native));
-                    let shown = configured && w.show().is_ok();
-                    timing.finish(stage, if shown { "shown" } else { "failed" });
-                    if shown {
-                        if let Some(p) = anchor {
-                            place(w.window(), p, 12);
-                        }
-                        on_shown(&w);
-                    } else if let Some(ui) = main.upgrade() {
+                    if configured && reveal(&w).is_ok() {
+                        return;
+                    }
+                    timing.finish(stage, "failed");
+                    if let Some(ui) = main.upgrade() {
                         let code = "selection-service-failed";
                         ui.set_selection_status(feedback::notice(code, english(&ui)).into());
                         show_notice(&ui, code, false);
@@ -145,13 +150,7 @@ impl<T: ComponentHandle + 'static> FloatingWindow<T> {
                 return Ok(());
             }
         }
-        w.show()?;
-        if let Some(p) = anchor {
-            place(w.window(), p, 12);
-        }
-        on_shown(w);
-        timing.finish(stage, "shown");
-        Ok(())
+        reveal(w)
     }
 }
 impl<T: ComponentHandle + 'static> Drop for FloatingWindow<T> {
@@ -162,6 +161,16 @@ impl<T: ComponentHandle + 'static> Drop for FloatingWindow<T> {
 // CoreGraphics reports desktop points. Winit's window geometry uses backing pixels.
 fn window_rect(w: &slint::Window) -> bs_core::IntRect {
     let pos = w.position();
+    // Winit on Windows applies SetWindowPos immediately but queues Resized.
+    // Slint's cached size can still describe the previous frame here.
+    #[cfg(windows)]
+    let size = w
+        .with_winit_window(|native| {
+            let size = native.inner_size();
+            slint::PhysicalSize::new(size.width, size.height)
+        })
+        .unwrap_or_else(|| w.size());
+    #[cfg(not(windows))]
     let size = w.size();
     #[cfg(target_os = "macos")]
     let (pos, size) = (
@@ -194,16 +203,43 @@ fn place(w: &slint::Window, anchor: IntPoint, offset: i32) {
         }
         return;
     };
-    let rect = window_rect(w);
-    let width = rect.width.min(work.width.max(1)) as u32;
-    let height = rect.height.min(work.height.max(1)) as u32;
-    if (width, height) != (rect.width as u32, rect.height as u32) {
-        #[cfg(target_os = "macos")]
-        w.set_size(slint::LogicalSize::new(width as f32, height as f32));
-        #[cfg(not(target_os = "macos"))]
-        w.set_size(slint::PhysicalSize::new(width, height));
+    place_measured(
+        anchor,
+        offset,
+        work,
+        || {
+            let rect = window_rect(w);
+            let width = rect.width.min(work.width.max(1)) as u32;
+            let height = rect.height.min(work.height.max(1)) as u32;
+            if (width, height) != (rect.width as u32, rect.height as u32) {
+                #[cfg(target_os = "macos")]
+                w.set_size(slint::LogicalSize::new(width as f32, height as f32));
+                #[cfg(not(target_os = "macos"))]
+                w.set_size(slint::PhysicalSize::new(width, height));
+            }
+            (width, height)
+        },
+        |p| position(w, p),
+    );
+}
+
+fn place_measured(
+    anchor: IntPoint,
+    offset: i32,
+    work: bs_core::IntRect,
+    measure: impl Fn() -> (u32, u32),
+    mut move_to: impl FnMut(IntPoint),
+) {
+    let (width, height) = measure();
+    move_to(popup_origin(anchor, offset, width, height, work));
+    // A cross-monitor move can synchronously resize the HWND. Recompute the
+    // flip from the pointer, not the clamped origin on the previous scale.
+    if offset != 0 {
+        let (w, h) = measure();
+        if (w, h) != (width, height) {
+            move_to(popup_origin(anchor, offset, w, h, work));
+        }
     }
-    position(w, popup_origin(anchor, offset, width, height, work));
 }
 
 fn popup_origin(
@@ -237,12 +273,52 @@ fn popup_origin(
     bs_platform::clamp_to_work_area(preferred, width, height, work)
 }
 
-fn fit_popup(popup: &SelectionPopup) {
-    if !popup.get_pinned() {
-        popup.window().set_size(slint::LogicalSize::new(
-            popup.get_initial_width(),
-            popup.get_content_height(),
-        ));
+fn fit_popup(popup: &SelectionPopup, anchor: Option<IntPoint>) {
+    if popup.get_pinned() {
+        return;
+    }
+    let window = popup.window();
+    #[cfg(windows)]
+    if let Some(p) = anchor {
+        // Use the destination monitor even on the first show across monitors.
+        // WM_DPICHANGED reaches Slint later, after the first pre-render.
+        use windows_sys::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromWindow},
+            UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+        };
+        let mut dpi = 0;
+        let mut y = 0;
+        let monitor =
+            unsafe { MonitorFromPoint(POINT { x: p.x, y: p.y }, MONITOR_DEFAULTTONEAREST) };
+        // Moving between monitors can itself resize the HWND. Complete the
+        // transfer before requesting the final physical size, while still hidden.
+        if window.with_winit_window(native_hwnd).flatten().is_some_and(
+            |hwnd| unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) } != monitor,
+        ) {
+            place(window, p, 12);
+        }
+        if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y) } == 0
+            && dpi > 0
+            && std::env::var_os("SLINT_SCALE_FACTOR").is_none()
+        {
+            let scale_factor = dpi as f32 / 96.;
+            if window.scale_factor() != scale_factor {
+                window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+                    scale_factor,
+                });
+            }
+        }
+    }
+    let size = slint::LogicalSize::new(popup.get_initial_width(), popup.get_content_height());
+    #[cfg(windows)]
+    let size = slint::PhysicalSize::new(
+        (size.width * window.scale_factor()).round() as u32,
+        (size.height * window.scale_factor()).round() as u32,
+    );
+    window.set_size(size);
+    if let Some(p) = anchor {
+        place(window, p, 12);
     }
 }
 fn reclamp(w: &slint::Window) {
@@ -280,6 +356,7 @@ impl Floating {
             #[cfg(windows)]
             release_hint: None,
             popup_id: 0,
+            popup_anchor: Default::default(),
             hover: None,
             popup: None,
             models: Vec::new(),
@@ -453,7 +530,9 @@ impl Floating {
                         )
                         .into(),
                     );
-                    fit_popup(w);
+                    if w.window().is_visible() {
+                        fit_popup(w, self.popup_anchor.get());
+                    }
                 }
             }
             Display::Done(id, out) => {
@@ -467,7 +546,9 @@ impl Floating {
                         &out.entry.translated_text,
                     ));
                     w.set_session_status(format!("{} ms", out.entry.latency_ms).into());
-                    fit_popup(w);
+                    if w.window().is_visible() {
+                        fit_popup(w, self.popup_anchor.get());
+                    }
                     out.trace.step(Stage::SelectionDelivered);
                     let tx = self.sender.clone();
                     w.on_save(move || {
@@ -510,7 +591,9 @@ impl Floating {
                 {
                     w.set_busy(false);
                     w.set_session_status(feedback::notice(code, english(ui)).into());
-                    fit_popup(w);
+                    if w.window().is_visible() {
+                        fit_popup(w, self.popup_anchor.get());
+                    }
                 }
             }
         }
@@ -539,21 +622,22 @@ impl Floating {
                     reclamp(w.window());
                 }
             });
-            w.window().on_winit_window_event(|win, ev| {
-                if matches!(
-                    ev,
-                    WindowEvent::Resized(_)
-                        | WindowEvent::ScaleFactorChanged { .. }
-                        | WindowEvent::Moved(_)
-                ) {
-                    reclamp(win);
-                }
-                EventResult::Propagate
-            });
             self.hover = Some(FloatingWindow::new(w));
         }
         let hover = self.hover.as_mut().expect("hover window initialized");
         let w = &hover.component;
+        // Some backends deliver the destination size only after show. The
+        // reused HWND must always use the current gesture's anchor.
+        w.window().on_winit_window_event(move |win, ev| {
+            match ev {
+                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                    place(win, p, 12)
+                }
+                WindowEvent::Moved(_) => reclamp(win),
+                _ => {}
+            }
+            EventResult::Propagate
+        });
         w.set_cjk_font_family(ui.get_cjk_font_family());
         let weak = w.as_weak();
         let tx = self.sender.clone();
@@ -563,7 +647,13 @@ impl Floating {
             }
             let _ = tx.send(Command::Selection(Operation::Hover(id)));
         });
-        hover.show(ui, Some(p), timing, "hover_first_show", |_| {})
+        hover.show(
+            ui,
+            move |w| place(w.window(), p, 12),
+            timing,
+            "hover_first_show",
+            |_| {},
+        )
     }
     fn show_popup(
         &mut self,
@@ -585,7 +675,7 @@ impl Floating {
                 w.get_initial_width(),
                 w.get_initial_height(),
             ));
-            bind_popup_window(&w);
+            bind_popup_window(&w, self.popup_anchor.clone());
             self.popup = Some(FloatingWindow::new(w));
         }
         let w = &self.popup.as_ref().expect("popup initialized").component;
@@ -616,7 +706,9 @@ impl Floating {
         if new_session {
             w.invoke_reset_session();
         }
-        fit_popup(w);
+        if reposition {
+            self.popup_anchor.set(Some(p));
+        }
         let weak = w.as_weak();
         let tx = self.sender.clone();
         w.on_dismiss(move || {
@@ -647,7 +739,7 @@ impl Floating {
         let popup = self.popup.as_mut().expect("popup initialized");
         popup.show(
             ui,
-            reposition.then_some(p),
+            move |w| fit_popup(w, reposition.then_some(p)),
             timing,
             "popup_show",
             move |w| {
@@ -690,11 +782,13 @@ fn bind_copy(w: &SelectionPopup, write: impl Fn(&str) -> bool + 'static) {
     });
 }
 
-fn bind_popup_window(w: &SelectionPopup) {
+fn bind_popup_window(w: &SelectionPopup, anchor: std::rc::Rc<Cell<Option<IntPoint>>>) {
     #[cfg(windows)]
     {
         let weak = w.as_weak();
+        let pin_anchor = anchor.clone();
         w.on_pin_changed(move || {
+            pin_anchor.set(None);
             if let Some(w) = weak.upgrade() {
                 w.window().with_winit_window(|native| {
                     if let Some(hwnd) = native_hwnd(native) {
@@ -715,6 +809,7 @@ fn bind_popup_window(w: &SelectionPopup) {
     });
     let weak = w.as_weak();
     w.on_drag(move || {
+        anchor.set(None);
         if let Some(w) = weak.upgrade() {
             w.window().with_winit_window(|native| {
                 let _ = native.drag_window();
@@ -722,7 +817,7 @@ fn bind_popup_window(w: &SelectionPopup) {
         }
     });
     bind_copy(w, |text| {
-        crate::ui_bridge::write_clipboard_text(text).is_ok()
+        !cfg!(test) && crate::ui_bridge::write_clipboard_text(text).is_ok()
     });
     let weak = w.as_weak();
     w.window().on_winit_window_event(move |win, ev| {
@@ -821,6 +916,10 @@ unsafe extern "system" fn noactivate_window_proc(
         },
     };
 
+    #[cfg(test)]
+    if message == WM_SHOWWINDOW && wparam != 0 {
+        tests::record_show_bounds(hwnd);
+    }
     if message == WM_MOUSEACTIVATE {
         if pinned != 0 && (lparam >> 16) as u32 == WM_LBUTTONDOWN {
             return MA_ACTIVATE as isize;
