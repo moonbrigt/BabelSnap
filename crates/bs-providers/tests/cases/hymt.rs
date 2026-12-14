@@ -57,20 +57,16 @@ async fn local_translation_corpus() {
         let req = support::translation(MODEL, field("text"), field("source"), field("target"));
         let cold = !runtime.status().await.running;
         let start = Instant::now();
-        let result = if case["image_label"] == true {
-            router.translate_image_label(&req, &selected).await
-        } else {
-            router.translate(&req).await
-        };
+        let result = router.translate_with_model(&req, &selected).await;
         let ms = start.elapsed().as_millis();
         let mut row = json!({
             "id":field("id"),"split":field("split"),"source":req.source_language,
             "target":req.target_language,"text":req.text,"engine": MODEL,
             "version":source.sha256,"privacy":"local","cost":0,"ms":ms,
-            "strategy":if std::env::var_os("BABELSNAP_HYMT_TRIAL").as_deref() == Some("1".as_ref()) {
-                "hymt-single-user-greedy"
+            "strategy":if bs_providers::hymt_trial_enabled(&selected) {
+                "hymt-target-greedy-balanced-tail"
             } else {
-                "default-chat"
+                "hymt-target-greedy"
             },
             "cold":cold,"rss_bytes":runtime.status().await.rss_bytes
         });

@@ -13,8 +13,6 @@ use crate::{
     image_renderer::{decode, encode},
 };
 
-mod labels;
-
 pub struct ImageTranslationResult {
     pub original_png: Vec<u8>,
     pub original_rgba: Vec<u8>,
@@ -65,22 +63,6 @@ pub struct ImageTranslationService<'a> {
 }
 
 impl<'a> ImageTranslationService<'a> {
-    /// Request boundaries are the same for every provider. Only the local
-    /// HY-MT trial can retain a single line break inside an English paragraph.
-    pub fn paragraphs(
-        lines: &[OcrLine],
-        source: &str,
-        target: &str,
-        model: &ModelAsset,
-    ) -> Vec<OcrParagraph> {
-        paragraph_inputs(
-            lines,
-            source,
-            target,
-            bs_providers::hymt_trial_enabled(model),
-        )
-    }
-
     pub fn new(
         store: &'a JsonSettingsStore,
         ocr: &'a OcrPoolRouter,
@@ -259,18 +241,7 @@ impl<'a> ImageTranslationService<'a> {
         }
         // Retain the original lines for correction. A paragraph corresponds
         // to one request, regardless of where the translated words wrap.
-        let mut paragraphs = image_paragraphs(&lines);
-        let adjusted = labels::separate_icons(&image, &lines, &mut paragraphs, &ocr.word_pairs);
-        let paint = adjusted
-            .as_ref()
-            .map_or(lines.as_slice(), |layout| &layout.lines);
-        apply_layout_hint(
-            paint,
-            &mut paragraphs,
-            source,
-            target,
-            bs_providers::hymt_trial_enabled(&model),
-        );
+        let paragraphs = image_paragraphs(&lines);
         let request = TranslationRequest {
             text: String::new(),
             source_language: source.to_owned(),
@@ -331,16 +302,12 @@ impl<'a> ImageTranslationService<'a> {
                 let original = (preview && !overlay)
                     .then(|| encode(image.clone()))
                     .transpose()?;
-                let (paint, protected) = match &adjusted {
-                    Some(layout) => (layout.lines.as_slice(), layout.protected.as_slice()),
-                    None => (lines.as_slice(), &[][..]),
-                };
                 let (pixels, omitted) = InPlaceImageRenderer::overlay_pixels(
                     image,
-                    paint,
+                    &lines,
                     &paragraphs,
                     &translations,
-                    protected,
+                    &[],
                     &render_stop,
                 )?;
                 check_cancel(&render_stop)?;
@@ -397,84 +364,9 @@ async fn translate_paragraph(
     }
     let (prefix, body) = block.translation_parts();
     request.text = body.to_owned();
-    let mut reply = if block.lines.len() == 1 && prefix.is_empty() {
-        router.translate_image_label(&request, model).await?
-    } else {
-        router.translate_with_model(&request, model).await?
-    };
+    let mut reply = router.translate_with_model(&request, model).await?;
     reply.translated_text.insert_str(0, prefix);
     Ok(Some(reply))
-}
-
-fn paragraph_inputs(
-    lines: &[OcrLine],
-    source: &str,
-    target: &str,
-    hymt_trial: bool,
-) -> Vec<OcrParagraph> {
-    let mut paragraphs = image_paragraphs(lines);
-    apply_layout_hint(lines, &mut paragraphs, source, target, hymt_trial);
-    paragraphs
-}
-
-fn apply_layout_hint(
-    lines: &[OcrLine],
-    paragraphs: &mut [OcrParagraph],
-    source: &str,
-    target: &str,
-    hymt_trial: bool,
-) {
-    if !hymt_trial || target != "zh-Hans" || !matches!(source, "en" | "auto") {
-        return;
-    }
-    for block in paragraphs {
-        if block.verbatim || block.lines.len() < 2 || !english_prose(&block.text, source) {
-            continue;
-        }
-        // Leave dehyphenation and scripts with no spaces untouched. Never
-        // concatenate independent labels: this model may omit a second item.
-        let rows: Vec<_> = lines[block.lines.clone()]
-            .iter()
-            .map(|l| l.text.trim())
-            .collect();
-        if rows.join(" ") == block.text {
-            block.text = rows.join("\n");
-        }
-    }
-}
-
-fn english_prose(text: &str, source: &str) -> bool {
-    if text.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
-        return false;
-    }
-    // Auto remains auto in the request. A pair of common function words
-    // limits the layout hint to likely English, not arbitrary Latin text.
-    source == "en"
-        || text
-            .split(|c: char| !c.is_ascii_alphabetic())
-            .filter(|word| {
-                matches!(
-                    word.to_ascii_lowercase().as_str(),
-                    "the"
-                        | "to"
-                        | "with"
-                        | "before"
-                        | "after"
-                        | "from"
-                        | "unless"
-                        | "not"
-                        | "of"
-                        | "for"
-                        | "until"
-                        | "and"
-                        | "it"
-                        | "is"
-                        | "in"
-                        | "by"
-                )
-            })
-            .nth(1)
-            .is_some()
 }
 
 #[cfg(test)]

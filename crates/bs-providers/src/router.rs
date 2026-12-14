@@ -49,7 +49,6 @@ pub struct ModelTestResult {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputKind {
     Text,
-    ImageLabel,
     Probe,
 }
 
@@ -100,17 +99,6 @@ impl TranslationRouter {
         model: &ModelAsset,
     ) -> Result<TranslationResult, ProviderError> {
         self.translate_inner(request, InputKind::Text, Some(model))
-            .await
-    }
-
-    /// An independent label identified by the image layout pass. Keep the
-    /// original text intact and validate the destination exactly as for prose.
-    pub async fn translate_image_label(
-        &self,
-        request: &TranslationRequest,
-        model: &ModelAsset,
-    ) -> Result<TranslationResult, ProviderError> {
-        self.translate_inner(request, InputKind::ImageLabel, Some(model))
             .await
     }
 
@@ -279,7 +267,6 @@ impl TranslationRouter {
                 descriptor,
                 secrets: &secrets,
                 request,
-                image_label: input == InputKind::ImageLabel && !chunked,
                 text,
             };
             let segment = adapter.translate(&context).await?;

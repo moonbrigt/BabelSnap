@@ -16,15 +16,12 @@ fn addressed_messages_keep_the_name_but_translate_the_body() {
         ("@alice ", "Do 2"),
         ("@alice @bob @cara ", "Stop 3"),
         ("0 @alice, ", "Do not send it."),
-        ("0 @alice ", "Retry 0"),
+        ("0 O  @alice, ", "Do not send it."),
+        ("0 @alice, ", "Retry 0"),
         ("O @alice, ", "Retry"),
         ("O ＠小张、", "保存 2"),
-        ("0 @alice ", "Stop 0"),
-        ("0 @alice ", "Send 0"),
-        ("0 @alice ", "发送 0"),
-        ("0 @alice ", "停止 0"),
-        ("0 @alice ", "删除 0"),
-        ("@alice ", "Save 0"),
+        ("0 @alice：", "发送 0"),
+        ("@alice: ", "Save 0"),
         ("0 @ alice, ", "Stop"),
         ("0 ＠ 小张，", "打开窗口。"),
         ("0  ＠小张、@alex.k-2: ", "Retry 2"),
@@ -51,6 +48,9 @@ fn addressed_messages_keep_the_name_but_translate_the_body() {
         "0 @ alice",
         "0 @sample author 0",
         "0 @sample Sender 0",
+        "0 @alice Retry 0",
+        "@alice Save 0",
+        "0 @alice 发送 0",
         "0 @sample 将军 0",
         "0 ＠小明 @bob，",
         "@alice @bob，@cara:",
@@ -75,26 +75,8 @@ fn addressed_messages_keep_the_name_but_translate_the_body() {
 }
 
 #[test]
-fn long_parallel_commands_are_separate_but_connected_prose_stays_together() {
+fn aligned_prose_uses_line_spacing_and_punctuation() {
     let rows = |a, b| [line(a, 24., 20., 260., 20.), line(b, 24., 50., 260., 20.)];
-    for (a, b) in [
-        ("将本页保存到个人收藏夹", "打开新的隐私浏览窗口"),
-        ("Close all tabs to the right", "Reopen recently closed tabs"),
-        (
-            "Save this file as a template...",
-            "Export all pages as PDF...",
-        ),
-        ("Save this file as a template…", "Export all pages as PDF…"),
-        ("open all links in the background", "close tabs to the left"),
-        ("打开上次访问过的全部页面", "清除最近访问的网站记录"),
-    ] {
-        for (first, second) in [(a, b), (b, a)] {
-            let blocks = image_paragraphs(&rows(first, second));
-            assert_eq!(blocks.len(), 2, "{first} {second}");
-            assert_eq!(blocks[0].text, first);
-            assert_eq!(blocks[1].text, second);
-        }
-    }
     for (a, b, sep) in [
         (
             "Close all tabs to the right",
@@ -170,12 +152,12 @@ fn review_hyphenated_compounds_keep_their_meaning() {
         (
             "Use the trans-",
             "lation package.",
-            "Use the translation package.",
+            "Use the trans-lation package.",
         ),
         (
             "Read the informa-",
             "tion below.",
-            "Read the information below.",
+            "Read the informa-tion below.",
         ),
     ] {
         let input = [line(a, 24., 32., 244., 16.), line(b, 25., 80., 246., 21.)];
@@ -196,7 +178,7 @@ fn line(text: &str, x: f64, y: f64, width: f64, height: f64) -> OcrLine {
 }
 
 #[test]
-fn sparse_lines_merge_conditions_references_and_broken_words_only() {
+fn aligned_continuations_keep_hard_hyphens_and_remove_soft_hyphens() {
     for (first, second, expected) in [
         (
             "Do not disconnect the cable",
@@ -209,7 +191,7 @@ fn sparse_lines_merge_conditions_references_and_broken_words_only() {
             "Leave the drive connected unless the light turns green.",
         ),
         (
-            "Install the latest trans-",
+            "Install the latest trans\u{ad}",
             "lation package first.",
             "Install the latest translation package first.",
         ),
@@ -217,16 +199,6 @@ fn sparse_lines_merge_conditions_references_and_broken_words_only() {
             "Install a real-",
             "time monitor.",
             "Install a real-time monitor.",
-        ),
-        (
-            "Set the flag to true.",
-            "It expires after 20 minutes.",
-            "Set the flag to true. It expires after 20 minutes.",
-        ),
-        (
-            "Set the flag t0 true.",
-            "lt expires after 20 minutes.",
-            "Set the flag t0 true. lt expires after 20 minutes.",
         ),
     ] {
         let source = [
@@ -250,6 +222,10 @@ fn retain_menus_chats_and_independent_metadata() {
         ("Save as", "Export selected pages"),
         ("Cache size: 64 MB", "Cache hit rate: 75%"),
         ("Are you still there?", "Give me a minute."),
+        ("Set the flag to true.", "It expires after 20 minutes."),
+        ("Set the flag t0 true.", "lt expires after 20 minutes."),
+        ("Save this file as a template…", "Export all pages as PDF…"),
+        ("Close all tabs to the right", "Reopen recently closed tabs"),
         ("搜索历史记录", "清空搜索内容"),
         ("Select all items", "• remove selection"),
         ("https://example.org/samples", "see also the help page"),
@@ -354,6 +330,27 @@ fn split_code_and_full_width_punctuation_do_not_turn_into_prose() {
 }
 
 #[test]
+fn repeated_markers_protect_literals_without_changing_the_ocr_text() {
+    for text in [
+        "0 0 @alice",
+        "0 O https://example.org/private",
+        "0 O return buf[0];",
+        "O\t0  O ＠小张",
+    ] {
+        let input = [line(text, 20., 20., 260., 21.)];
+        let blocks = image_paragraphs(&input);
+        assert!(blocks[0].verbatim, "{text}");
+        assert_eq!(blocks[0].text, text);
+        assert_eq!(input[0].text, text);
+    }
+    for text in ["0 0 items left", "O 0 ordinary prose", "0 O@alice"] {
+        let blocks = image_paragraphs(&[line(text, 20., 20., 260., 21.)]);
+        assert!(!blocks[0].verbatim, "{text}");
+        assert_eq!(blocks[0].translation_parts(), ("", text));
+    }
+}
+
+#[test]
 fn a_possible_icon_never_makes_a_standalone_url_or_code_translatable() {
     for marker in ["0 ", "O ", "0  "] {
         for literal in ["https://example.invalid/a", "return buf[0];", "var a = 3;"] {
@@ -371,35 +368,15 @@ fn a_possible_icon_never_makes_a_standalone_url_or_code_translatable() {
 }
 
 #[test]
-fn detached_bullet_leaves_the_following_condition_and_instruction_together() {
-    for (first, next, join) in [
-        (
-            "この端末だけで使う場合は、",
-            "同期をオンにしないでください。",
-            "",
-        ),
-        ("若不想在鎖定畫面顯示訊息內容，", "請關閉通知預覽。", ""),
-        (
-            "If the upload is still running,",
-            "do not close the window.",
-            " ",
-        ),
-    ] {
-        for mark in ["●", "•"] {
-            let rows = [
-                line(mark, 13.4, 17.8, 31.4, 34.),
-                line(first, 68.4, 18.8, 259.7, 24.8),
-                line(next, 67.2, 52.4, 303.5, 23.9),
-            ];
-            let blocks = image_paragraphs(&rows);
-            assert_eq!(blocks.len(), 2, "{first}");
-            assert!(blocks[0].verbatim);
-            assert_eq!(blocks[0].text, mark);
-            assert_eq!(blocks[1].text, format!("{first}{join}{next}"));
-            assert_eq!(blocks[1].lines, 1..3);
-            assert_eq!(image_paragraphs_with_breaks(&rows, |_, _| true).len(), 3);
-        }
-    }
+fn explicit_breaks_can_split_an_otherwise_continuous_paragraph() {
+    let rows = [
+        line("If the upload is still running,", 68., 19., 258., 24.),
+        line("do not close the window.", 68., 52., 310., 24.),
+    ];
+    assert_eq!(image_paragraphs(&rows)[0].lines, 0..2);
+    let blocks = image_paragraphs_with_breaks(&rows, |start, next| (start, next) == (0, 1));
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[1].text, rows[1].text);
 }
 
 #[test]
@@ -408,6 +385,8 @@ fn detached_bullet_does_not_merge_cells_counts_or_new_items() {
     let first = line("登録がまだの場合は、", 68., 19., 258., 24.);
     let next = line("先に登録してください。", 68., 52., 310., 24.);
     for other in [
+        line("●", 13., 17., 30., 32.),
+        line("•", 13., 17., 30., 32.),
         line("0", 13., 17., 30., 32.),
         line("O", 13., 17., 30., 32.),
         line("●", 13., 17., 8., 32.),
@@ -493,11 +472,11 @@ fn a_bullet_never_opens_a_setting_value_cell_or_overlapping_region() {
     ] {
         assert_eq!(image_paragraphs(&items).len(), items.len(), "{items:?}");
     }
-    assert_eq!(image_paragraphs(&[mark, title, body]).len(), 2);
+    assert_eq!(image_paragraphs(&[mark, title, body]).len(), 3);
 }
 
 #[test]
-fn a_marked_clause_does_not_swallow_a_lettered_choice() {
+fn a_shared_row_does_not_swallow_a_lettered_choice() {
     for choice in [
         "B) Delete this file.",
         "A. Delete this file.",
@@ -514,7 +493,7 @@ fn a_marked_clause_does_not_swallow_a_lettered_choice() {
 }
 
 #[test]
-fn a_completed_bullet_does_not_take_a_third_line() {
+fn a_detached_bullet_preserves_shared_row_and_sentence_boundaries() {
     let items = [
         line("●", 13., 17., 30., 32.),
         line("If your upload fails,", 68., 19., 258., 24.),
@@ -522,6 +501,9 @@ fn a_completed_bullet_does_not_take_a_third_line() {
         line("O Delete this file.", 67., 83., 270., 25.),
     ];
     let blocks = image_paragraphs(&items);
-    assert_eq!(blocks[1].lines, 1..3);
-    assert_eq!(blocks[2].text, items[3].text);
+    assert_eq!(blocks.len(), items.len());
+    assert!(blocks[0].verbatim);
+    for (block, row) in blocks.iter().zip(&items) {
+        assert_eq!(block.text, row.text);
+    }
 }

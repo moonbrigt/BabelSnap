@@ -30,9 +30,8 @@ pub fn image_paragraphs(lines: &[OcrLine]) -> Vec<OcrParagraph> {
     image_paragraphs_with_breaks(lines, |_, _| false)
 }
 
-/// Respect additional boundaries supported by the image, such as an
-/// independently located status marker. The predicate receives the first
-/// row of the current block and the index of the next candidate row.
+/// Apply explicit layout boundaries in addition to the normal grouping rules.
+/// The predicate receives the first row of the block and the next candidate.
 pub fn image_paragraphs_with_breaks(
     lines: &[OcrLine],
     break_before: impl Fn(usize, usize) -> bool,
@@ -62,11 +61,6 @@ pub fn image_paragraphs_with_breaks(
             }
             block.text.push_str(text);
             block.lines.end = i + 1;
-            // Only the first continuation was checked against a detached
-            // bullet. Its closing punctuation ends this list item.
-            previous_independent = i >= 2
-                && bullet(lines[i - 2].text.trim())
-                && same_row(&lines[i - 2], &lines[i - 1]);
         } else {
             blocks.push(OcrParagraph {
                 lines: i..i + 1,
@@ -81,8 +75,7 @@ pub fn image_paragraphs_with_breaks(
 
 pub fn image_literal(text: &str) -> bool {
     let text = text.trim();
-    // Keep a standalone code or URL local even when geometry does not
-    // allow removing the suspected icon from a copy of the OCR line.
+    // An extra OCR token must not expose a standalone URL or code line.
     let body = marker_body(text);
     handle(text)
         || (!body.contains(char::is_whitespace)
@@ -149,13 +142,15 @@ fn numeric_operation(expr: &str) -> bool {
             .all(|c| c.is_ascii_digit() || "+-*/%., ，".contains(c))
 }
 
-// An avatar or badge can appear as an extra word in the same OCR box.
-// Both a zero and the letter O stay in the local prefix, even for a count.
-fn marker_body(text: &str) -> &str {
-    text.strip_prefix(['0', 'O'])
-        .filter(|tail| tail.starts_with(char::is_whitespace))
-        .map(str::trim_start)
-        .unwrap_or(text)
+// Look past standalone markers for literal detection, keeping the original
+// text intact for review and any local address prefix.
+fn marker_body(mut text: &str) -> &str {
+    while let Some(tail) = text.strip_prefix(['0', 'O'])
+        && tail.starts_with(char::is_whitespace)
+    {
+        text = tail.trim_start();
+    }
+    text
 }
 
 /// Leave a possible handle untouched when its exact bounds are unknown.
@@ -199,16 +194,6 @@ fn handle(text: &str) -> bool {
     // A colon or comma before a message is a stronger signal than a badge.
     let words = body.split_whitespace();
     let badge = words.clone().next_back().unwrap_or("");
-    if badge == "0"
-        && let Some(action) = words.clone().next()
-        && (command(action, true)
-            || ["retry", "stop", "send", "cancel"]
-                .iter()
-                .any(|word| action.eq_ignore_ascii_case(word))
-            || matches!(action, "重试" | "重試" | "停止" | "发送" | "發送" | "取消"))
-    {
-        return false;
-    }
     prefix.ends_with(char::is_whitespace)
         && !prefix.contains([',', ':', '，', '：'])
         && words.count() <= 2
@@ -258,137 +243,16 @@ fn same_row(a: &OcrLine, b: &OcrLine) -> bool {
     (top + h).min(y + height) - top.max(y) > h.min(height) * 0.5
 }
 
-// A detached list marker beside a wrapped sentence occupies its own
-// box. Keep the marker local and let continuation() check the prose.
-// Both lines must clear the marker, even after their boxes are united.
-fn marked_clause(lines: &[OcrLine], i: usize) -> bool {
-    let marker = &lines[i - 1];
-    let clause = &lines[i];
-    if !bullet(marker.text.trim())
-        || marker.bounds.estimated
-        || i >= 2 && same_row(&lines[i - 2], clause)
-    {
-        return false;
-    }
-    let Some(next) = lines.get(i + 1) else {
-        return false;
-    };
-    let text = clause.text.trim();
-    let tail = next.text.trim();
-    let field = ['@', '＠', '|', '｜', ':', '：', '='];
-    if !text.ends_with([',', '，', '、'])
-        || !tail.ends_with(['。', '.', '！', '!', '？', '?'])
-        || !text.starts_with(char::is_alphabetic)
-        || !tail.starts_with(char::is_alphabetic)
-        || text.contains(field)
-        || tail.contains(field)
-        || text.chars().filter(|c| c.is_alphabetic()).nth(3).is_none()
-        || matches!(tail.split_whitespace().next(), Some("O"))
-        || tail
-            .chars()
-            .nth(1)
-            .is_some_and(|c| matches!(c, ')' | '）' | '.' | '．' | '、'))
-    {
-        return false;
-    }
-    let (x, y, w, h) = marker.bounds.bounding_rect();
-    let (left, top, _, height) = clause.bounds.bounding_rect();
-    let (indent, ..) = next.bounds.bounding_rect();
-    (0.65..=1.5).contains(&(w / h))
-        && (0.45..=1.6).contains(&(h / height))
-        && (0.15..=1.5).contains(&((left - x - w) / height))
-        && indent >= x + w + 1.
-        && (y + h / 2. - top - height / 2.).abs() <= height / 3.
-}
-
 fn shares_row(lines: &[OcrLine], i: usize) -> bool {
     let line = &lines[i];
     lines.get(i + 1).is_some_and(|next| same_row(line, next))
-        || i > 0 && same_row(&lines[i - 1], line) && !marked_clause(lines, i)
+        || i > 0 && same_row(&lines[i - 1], line)
 }
 
 enum Join {
     Space,
     Direct,
     RemoveHyphen,
-}
-
-fn parallel_commands(a: &str, b: &str) -> bool {
-    // A menu ellipsis can be one glyph or three OCR punctuation marks.
-    let a = a.strip_suffix("...").unwrap_or(a).trim_end();
-    let b = b.strip_suffix("...").unwrap_or(b).trim_end();
-    if a.ends_with(['.', ',', '，', '、', '；', '。'])
-        || b.ends_with(['.', '!', '?', '。', '！', '？'])
-        || a.ends_with(['并', '並', '请', '請'])
-        || a.ends_with("重新")
-        || matches!(
-            a.split_whitespace().next_back(),
-            Some("and" | "or" | "to" | "then")
-        )
-    {
-        return false;
-    }
-    command(a, false) && command(b, false)
-}
-
-// Adjacent menu items may start with a command. A word between a handle
-// and a possible count must match it exactly to avoid exposing a name.
-fn command(s: &str, exact: bool) -> bool {
-    let first = s.split_whitespace().next().unwrap_or("");
-    matches!(
-        first.to_ascii_lowercase().as_str(),
-        "open"
-            | "reopen"
-            | "close"
-            | "save"
-            | "export"
-            | "import"
-            | "copy"
-            | "paste"
-            | "print"
-            | "remove"
-            | "delete"
-            | "add"
-            | "show"
-            | "hide"
-            | "enable"
-            | "disable"
-            | "move"
-            | "restore"
-            | "clear"
-            | "create"
-    ) || [
-        "将",
-        "將",
-        "打开",
-        "打開",
-        "开启",
-        "開啟",
-        "关闭",
-        "關閉",
-        "重新打开",
-        "保存",
-        "儲存",
-        "另存",
-        "新建",
-        "新增",
-        "复制",
-        "複製",
-        "粘贴",
-        "貼上",
-        "删除",
-        "刪除",
-        "清空",
-        "清除",
-        "导出",
-        "导入",
-        "显示",
-        "顯示",
-        "隐藏",
-        "隱藏",
-    ]
-    .iter()
-    .any(|prefix| s == *prefix || (!exact && s.starts_with(prefix)))
 }
 
 fn continuation(previous: &OcrLine, next: &OcrLine) -> Option<Join> {
@@ -410,11 +274,11 @@ fn continuation(previous: &OcrLine, next: &OcrLine) -> Option<Join> {
     let a = previous.text.trim();
     let b = next.text.trim();
     let first = b.chars().next()?;
-    if a.ends_with(['?', '!', '？', '！', ':', '：'])
+    if a.ends_with(['.', '。', '?', '!', '？', '！', '…', ':', '：'])
         || a.contains("://")
         || b.contains("://")
         || address(b).is_some()
-        || parallel_commands(a, b)
+        || a.split_whitespace().any(|word| word.ends_with(':'))
     {
         return None;
     }
@@ -428,39 +292,8 @@ fn continuation(previous: &OcrLine, next: &OcrLine) -> Option<Join> {
         && lower
         && stem.ends_with(|c: char| c.is_alphabetic())
     {
-        // Avoid changing compound identifiers and hyphenated phrases.
-        let left = stem.split_whitespace().next_back()?;
-        let right = b.split(|c: char| !c.is_alphabetic()).next()?;
-        // A whole second word (hosting, creation) can end with a suffix
-        // without being one. Preserve ambiguous compounds by default.
-        let suffix = matches!(
-            right,
-            "tion"
-                | "tions"
-                | "ation"
-                | "ations"
-                | "lation"
-                | "lations"
-                | "lated"
-                | "lating"
-                | "ment"
-                | "ments"
-                | "mentation"
-                | "ence"
-                | "ing"
-                | "ical"
-                | "ness"
-                | "ity"
-                | "ive"
-                | "ize"
-        );
-        return Some(
-            if suffix && left.len() >= 3 && left.chars().all(|c| c.is_ascii_lowercase()) {
-                Join::RemoveHyphen
-            } else {
-                Join::Direct
-            },
-        );
+        // Only a soft hyphen is unambiguously discretionary.
+        return Some(Join::Direct);
     }
     let comma = a.ends_with([',', '，', '、', '；']);
     if first.is_numeric() && !comma {
@@ -472,33 +305,15 @@ fn continuation(previous: &OcrLine, next: &OcrLine) -> Option<Join> {
         return (tight && (comma || a.chars().count() >= 10 && b.chars().count() >= 4))
             .then_some(Join::Direct);
     }
-    if a.ends_with(['。', '！', '？']) || a.split_whitespace().any(|word| word.ends_with(':')) {
-        return None;
-    }
-    let period = a.ends_with('.');
-    let pronounced = words >= 3 && next_words >= 2;
-    if period {
-        let referent = b.split_whitespace().next()?.to_ascii_lowercase();
-        let related = matches!(
-            referent.as_str(),
-            "it" | "its"
-                | "they"
-                | "this"
-                | "these"
-                | "that"
-                | "he"
-                | "she"
-                | "however"
-                | "therefore"
-        );
-        return (pronounced && (related || (b.ends_with('.') && (lower || tight))))
-            .then_some(Join::Space);
-    }
-    ((lower && pronounced)
+    ((lower && words >= 3 && next_words >= 2)
         || (tight
             && (comma || lower && words >= 2 && next_words >= 2 && width >= next_width * 0.5))
-        || (tight && words >= 5 && next_words >= 3 && width >= 12. * height))
-        .then_some(Join::Space)
+        || (tight
+            && words >= 5
+            && next_words >= 3
+            && width >= 12. * height
+            && b.ends_with(['.', '!', '?'])))
+    .then_some(Join::Space)
 }
 
 #[cfg(test)]

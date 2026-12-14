@@ -24,7 +24,7 @@ fn addressed_text_is_readable_in_full_without_painting_over_the_handle_or_avatar
         "@alice：请保留原文件！",
         "0 @alice, Do not send it.",
         "0 @ alice, Stop",
-        "0 @alice Retry 0",
+        "0 @alice, Retry 0",
         "0  ＠小张、@alex.k-2: Retry 2",
     ] {
         let mut source = RgbaImage::from_pixel(340, 110, Rgba([255; 4]));

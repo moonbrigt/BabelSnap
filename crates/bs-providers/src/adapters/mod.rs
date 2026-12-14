@@ -44,7 +44,6 @@ pub(crate) struct Context<'a> {
     pub secrets: &'a BTreeMap<String, String>,
     pub request: &'a TranslationRequest,
     pub text: &'a str,
-    pub image_label: bool,
 }
 
 impl Context<'_> {
