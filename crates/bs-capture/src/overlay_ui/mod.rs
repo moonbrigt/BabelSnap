@@ -1,7 +1,7 @@
 //! Physical-pixel layout shared by the Win32 host and raster previews.
 mod backdrop;
 mod commands;
-pub use backdrop::Backdrop;
+pub use backdrop::{Backdrop, mask_desktop_bgra};
 pub use commands::{COMMANDS, Group, OverlayOp, command_index};
 mod icons;
 mod paint;

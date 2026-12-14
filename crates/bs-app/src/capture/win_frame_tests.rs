@@ -9,6 +9,7 @@ use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 struct FrameProbe {
     start: Instant,
     next: usize,
+    immediate_rect: IntRect,
     samples: Vec<(&'static str, f64)>,
 }
 
@@ -16,7 +17,50 @@ thread_local! {
     static PROBE: std::cell::RefCell<Option<FrameProbe>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(super) fn after_paint(hwnd: HWND, s: &Editor, paint: Instant) {
+pub(crate) fn stage(name: &'static str, start: Instant) {
+    elapsed_stage(name, start.elapsed());
+}
+
+pub(crate) fn elapsed_stage(name: &'static str, elapsed: std::time::Duration) {
+    PROBE.with_borrow_mut(|probe| {
+        if let Some(p) = probe
+            && matches!(p.next, 0 | 6)
+        {
+            p.samples.push((name, elapsed.as_secs_f64() * 1000.));
+        }
+    });
+}
+
+thread_local! {
+    static FIRST_SELECTION: std::cell::Cell<Option<IntRect>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn expect_first_selection(rect: Option<IntRect>) -> Option<IntRect> {
+    FIRST_SELECTION.replace(rect)
+}
+
+pub(super) fn after_paint(hwnd: HWND, s: &Editor, paint: Instant, canvas: &Canvas) {
+    if let Some(expected) = FIRST_SELECTION.take() {
+        assert_eq!(s.image.rect, expected);
+        assert!(!s.dragging());
+        let (rect, layout) = canvas.toolbar.as_ref().expect("toolbar on first paint");
+        assert_eq!(*rect, expected);
+        assert!(
+            layout
+                .cells
+                .iter()
+                .any(|cell| cell.enabled && cell.button == Button::Action(Action::Copy))
+        );
+        let frame = canvas.review_frame();
+        for (p, _) in handles(expected) {
+            let offset = (p.y as usize * frame.width as usize + p.x as usize) * 4;
+            assert_eq!(
+                &frame.rgba[offset..offset + 4],
+                &bs_capture::overlay_ui::palette::ACCENT,
+                "{p:?}"
+            );
+        }
+    }
     PROBE.with_borrow_mut(|probe| {
         let Some(probe) = probe else { return };
         let submitted = Instant::now();
@@ -34,12 +78,34 @@ pub(super) fn after_paint(hwnd: HWND, s: &Editor, paint: Instant) {
             ("edge", IntRect::from_points(a, edge), true),
             ("reversal", IntRect::from_points(a, rev), false),
             ("reselect", IntRect::from_points(b, c), false),
-            ("immediate", IntRect::from_points(a, b), false),
+            ("immediate", probe.immediate_rect, false),
         ];
         let (name, rect, held) = steps[probe.next];
         assert_eq!((s.image.rect, s.dragging()), (rect, held), "{name}");
         assert_eq!(unsafe { DwmFlush() }, 0);
         let visible = probe.start.elapsed();
+        if name == "immediate" {
+            let [r, g, b, _] = bs_capture::overlay_ui::palette::ACCENT;
+            let check = |target| unsafe {
+                let dc = GetDC(target);
+                let origin = if target == hwnd {
+                    IntPoint::default()
+                } else {
+                    IntPoint::new(s.desktop.x, s.desktop.y)
+                };
+                let valid = handles(rect)
+                    .iter()
+                    .all(|(p, _)| GetPixel(dc, origin.x + p.x, origin.y + p.y) == rgb(r, g, b));
+                ReleaseDC(target, dc);
+                valid
+            };
+            assert_eq!(canvas.toolbar.as_ref().map(|(r, _)| *r), Some(rect));
+            assert!(
+                check(null_mut()),
+                "missing desktop handles, window ok={}",
+                check(hwnd)
+            );
+        }
         probe.samples.push((name, visible.as_secs_f64() * 1000.));
         if matches!(name, "first" | "immediate") {
             let ms = |t: Instant| (t - probe.start).as_secs_f64() * 1000.;
@@ -50,6 +116,18 @@ pub(super) fn after_paint(hwnd: HWND, s: &Editor, paint: Instant) {
             };
             probe.samples.push((gdi, ms(submitted)));
             probe.samples.push((render, ms(submitted) - ms(paint)));
+        }
+        if !matches!(name, "first" | "immediate") {
+            probe.samples.push((
+                match name {
+                    "press" => "press_submit",
+                    "edge" => "edge_submit",
+                    "reversal" => "reversal_submit",
+                    "reselect" => "reselect_submit",
+                    _ => "continuous_submit",
+                },
+                (submitted - probe.start).as_secs_f64() * 1000.,
+            ));
         }
         let post = |msg, p: IntPoint| {
             let xy = ((p.y as isize) << 16) | p.x as isize;
@@ -86,6 +164,16 @@ pub(super) fn after_paint(hwnd: HWND, s: &Editor, paint: Instant) {
 fn capture_session_benchmark() {
     use super::super::win_input::{EarlyInput, Pointer};
     bs_platform::enable_per_monitor_dpi_awareness();
+    // A virtual-desktop fraction can fall in a gap between monitors.
+    // Keep all eight desktop probes on one real display.
+    let monitor = monitor_bounds(IntRect::new(0, 0, 1, 1), IntRect::default());
+    assert!(!monitor.is_empty());
+    let point = move |k| {
+        IntPoint::new(
+            monitor.x + monitor.width / k,
+            monitor.y + monitor.height / k,
+        )
+    };
     let baseline = std::env::var_os("BABELSNAP_BENCH_SEPARATE_DIB").is_some();
     let mut all = std::collections::BTreeMap::<_, Vec<f64>>::new();
     for round in 0..22 {
@@ -94,10 +182,10 @@ fn capture_session_benchmark() {
             let start = Instant::now();
             let samples = std::thread::spawn(move || {
                 bs_capture::overlay_ui::OverlayPainter::prepare_fonts();
-                let (snap, surface) = if baseline {
+                let (snap, prepared) = if baseline {
                     (PlatformBundle.capture_virtual_desktop_rgba().unwrap(), None)
                 } else {
-                    let (snap, surface) = bs_platform::CaptureSurface::desktop().unwrap();
+                    let (snap, surface) = Canvas::grab().unwrap();
                     (snap, Some(surface))
                 };
                 let d = snap.bounds;
@@ -106,26 +194,29 @@ fn capture_session_benchmark() {
                 e.candidates = bs_platform::capture_window_candidates(d);
                 let candidates = start.elapsed() - grab;
                 let window = NativeWindow::popup(d, WS_EX_NOACTIVATE).unwrap();
-                let canvas = match surface {
-                    Some(dib) => Canvas::with_surface(e.screen, dib),
-                    None => Canvas::new(e.screen),
-                }
-                .unwrap();
+                let created = start.elapsed() - grab - candidates;
+                let canvas = prepared.unwrap_or_else(|| Canvas::new(e.screen).unwrap());
                 e.first_frame = Some(Trace::default());
                 if immediate {
                     let event = |message, k| Pointer {
                         message,
-                        point: IntPoint::new(d.x + d.width / k, d.y + d.height / k),
+                        point: point(k),
                     };
                     e.early = Some(EarlyInput::replay(vec![
                         event(WM_LBUTTONDOWN, 6),
+                        event(WM_MOUSEMOVE, 3),
                         event(WM_LBUTTONUP, 2),
                     ]));
                 }
                 PROBE.replace(Some(FrameProbe {
                     start,
                     next: if immediate { 6 } else { 0 },
+                    immediate_rect: IntRect::from_points(
+                        IntPoint::new(point(6).x - d.x, point(6).y - d.y),
+                        IntPoint::new(point(2).x - d.x, point(2).y - d.y),
+                    ),
                     samples: vec![
+                        ("create", created.as_secs_f64() * 1000.),
                         ("grab", grab.as_secs_f64() * 1000.),
                         ("candidates", candidates.as_secs_f64() * 1000.),
                         (
@@ -134,7 +225,9 @@ fn capture_session_benchmark() {
                         ),
                     ],
                 }));
+                let showing = Instant::now();
                 window.show(false);
+                stage("show", showing);
                 unsafe { InvalidateRect(window.0, null(), 0) };
                 let output = message_loop(e, &window, canvas, None, |_, _, _| panic!()).unwrap();
                 assert!(output.is_none());
@@ -159,6 +252,82 @@ fn capture_session_benchmark() {
             samples[n.div_ceil(2) - 1],
             samples[(95 * n).div_ceil(100) - 1]
         );
+    }
+}
+
+#[test]
+fn exported_crop_keeps_original_rgba_after_mask_and_toolbar_paints() {
+    let bounds = IntRect::new(-811, -90, 901, 501);
+    let mut editor = fixture(bounds);
+    let rect = IntRect::new(153, 75, 419, 265);
+    let expected = CapturedFrame {
+        width: rect.width as u32,
+        height: rect.height as u32,
+        rgba: match &editor.image.source {
+            Source::Desktop(snap) => snap
+                .rgba
+                .chunks_exact(bounds.width as usize * 4)
+                .skip(rect.y as usize)
+                .take(rect.height as usize)
+                .flat_map(|line| {
+                    line[rect.x as usize * 4..rect.right() as usize * 4]
+                        .iter()
+                        .copied()
+                })
+                .collect(),
+            _ => unreachable!(),
+        },
+    };
+    let mut png = Vec::new();
+    super::super::image::encode(&mut png, &expected).unwrap();
+    let target = Surface::new(bounds.width, bounds.height).unwrap();
+    let mut canvas = Canvas::simulated_grab(&editor);
+    editor.candidates.clear();
+    canvas.paint_test_frame(target.dc, &editor, true);
+    editor.image.rect = rect;
+    canvas.paint_test_frame(target.dc, &editor, true);
+    drop(canvas);
+    let mut saved = Vec::new();
+    editor.image.write(&mut saved).unwrap();
+    assert!(png == saved);
+    let action = editor.action_frame().unwrap();
+    let crop = editor.image.materialize().unwrap();
+    for frame in [&*action, &crop] {
+        assert_eq!(
+            (frame.width, frame.height),
+            (expected.width, expected.height)
+        );
+        assert!(frame.rgba == expected.rgba);
+    }
+}
+
+#[test]
+fn raw_desktop_mask_matches_full_paint_across_lens_moves_and_early_release() {
+    let desktop = IntRect::new(-901, -480, 901, 481);
+    let mut e = fixture(desktop);
+    let mut reference = Surface::new(desktop.width, desktop.height).unwrap();
+    let mut actual = Surface::new(desktop.width, desktop.height).unwrap();
+    let selected = IntRect::new(113, 97, 515, 245);
+    for initial in [IntRect::default(), selected] {
+        let mut dirty = Canvas::simulated_grab(&e);
+        let mut full = Canvas::new(e.screen).unwrap();
+        for (x, y, rect) in [
+            (210, 100, initial),
+            (250, 120, initial),
+            (582, 295, initial),
+            (899, 480, IntRect::default()),
+            (628, 342, selected),
+        ] {
+            e.image.rect = rect;
+            e.pointer = IntPoint::new(x, y);
+            full.paint_test_frame(reference.dc, &e, false);
+            dirty.paint_test_frame(actual.dc, &e, true);
+            assert!(
+                actual.pixels() == reference.pixels(),
+                "initial={initial:?} point={x},{y}"
+            );
+            assert!(!dirty.repair_exposure(actual.dc).unwrap());
+        }
     }
 }
 

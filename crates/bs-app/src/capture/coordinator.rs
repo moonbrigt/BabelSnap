@@ -67,7 +67,7 @@ fn capture(
     {
         return Ok(Output::Cancelled);
     }
-    let desktop = bs_platform::CaptureSurface::desktop().map_err(|e| e.to_string())?;
+    let desktop = super::painting::Canvas::grab()?;
     if let Some(input) = &launch.early
         && !input.source_active()?
     {

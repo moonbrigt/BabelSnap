@@ -43,6 +43,7 @@ pub struct Canvas {
     preview_pixels: Vec<u8>,
     frame: Pixmap,
     surface: CaptureSurface,
+    raw_desktop: bool,
     previous: Option<Painted>,
     pub(super) toolbar: Option<(IntRect, Layout)>,
     lens: Option<LensPatch>,
@@ -52,6 +53,30 @@ pub struct Canvas {
     composited_pixels: usize,
 }
 impl Canvas {
+    pub(super) fn grab() -> Result<(bs_platform::DesktopSnapshot, Self)> {
+        // Only a software painter crosses threads. DCs, the DIB and window
+        // stay on the overlay thread. Recheck the actual scale at paint time.
+        std::thread::scope(|scope| {
+            let warm = std::thread::Builder::new().spawn_scoped(scope, || {
+                let mut painter = OverlayPainter::default();
+                if let Some(p) = bs_platform::cursor_position() {
+                    painter.prepare_lens(monitor_scale(windows_sys::Win32::Foundation::POINT {
+                        x: p.x,
+                        y: p.y,
+                    }));
+                }
+                painter
+            });
+            let (snapshot, surface) = CaptureSurface::desktop().map_err(|e| e.to_string())?;
+            let mut canvas = Self::with_surface(snapshot.bounds, surface)?;
+            canvas.raw_desktop = true;
+            if let Ok(worker) = warm {
+                canvas.painter = worker.join().map_err(|_| "截图画布不可用")?;
+            }
+            Ok((snapshot, canvas))
+        })
+    }
+
     pub fn new(area: IntRect) -> Result<Self> {
         let surface = CaptureSurface::blank(area.width, area.height).map_err(|e| e.to_string())?;
         Self::with_surface(area, surface)
@@ -68,6 +93,7 @@ impl Canvas {
             offset: None,
             preview_pixels: Vec::new(),
             surface,
+            raw_desktop: false,
             previous: None,
             toolbar: None,
             lens: None,
@@ -85,6 +111,24 @@ impl Canvas {
             [pixels[0], pixels[1], pixels[2]]
         })
     }
+    #[cfg(test)]
+    pub(super) fn simulated_grab(s: &Editor) -> Self {
+        let mut canvas = Self::new(s.screen).unwrap();
+        let rgba = s.image.source.pixels(s.screen);
+        for (dst, &[r, g, b, _]) in canvas
+            .surface
+            .pixels()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(rgba.as_chunks::<4>().0)
+        {
+            *dst = [b, g, r, 0];
+        }
+        canvas.raw_desktop = true;
+        canvas
+    }
+
     #[cfg(test)]
     pub(super) fn review_frame(&self) -> bs_platform::CapturedFrame {
         bs_platform::CapturedFrame {
@@ -112,23 +156,42 @@ impl Canvas {
     /// Returns whether a fresh window DC should be checked after this paint.
     pub fn paint(&mut self, hwnd: HWND, s: &Editor) -> Result<bool> {
         let expose = self.needs_full_exposure(s);
+        let initial = self.offset.is_none();
         self.render(s, true)?;
+        #[cfg(test)]
+        let timer = std::time::Instant::now();
         self.update_surface();
+        #[cfg(test)]
+        super::win_overlay::frame_tests::stage("surface", timer);
         unsafe {
             if expose && IsWindowVisible(hwnd) != 0 {
                 // A fast press and release can straddle two paints. Both the
                 // initial popup and the first mask replacing a window preview
                 // need a complete destination, even if the update region was
                 // clipped. Reuse the incrementally composed surface.
-                ValidateRect(hwnd, std::ptr::null());
                 let dc = GetDC(hwnd);
                 if dc.is_null() {
                     return Err("截图画布不可用".into());
                 }
                 let bounds =
                     IntRect::new(0, 0, self.frame.width() as i32, self.frame.height() as i32);
+                #[cfg(test)]
+                let timer = std::time::Instant::now();
                 let displayed = self.present(dc, bounds);
+                #[cfg(test)]
+                super::win_overlay::frame_tests::stage("present", timer);
                 ReleaseDC(hwnd, dc);
+                // Keep the initial exposure invalid until the complete surface
+                // has been flushed. Do not mark a blank popup as painted.
+                if displayed {
+                    ValidateRect(hwnd, std::ptr::null());
+                    if initial {
+                        // Exposure checks need the complete initial damage,
+                        // not just the decorations copied from the pixmap.
+                        self.damage.clear();
+                        self.damage.push(bounds);
+                    }
+                }
                 return displayed
                     .then_some(true)
                     .ok_or_else(|| "截图画布绘制失败".into());
@@ -208,16 +271,18 @@ impl Canvas {
             .max_by_key(|a| i64::from(a.width) * i64::from(a.height))
             .filter(|&&area| area != bounds)
             .map(|a| IntPoint::new(a.x + a.width / 2, a.y + a.height / 2));
+        // The DIB is the complete presentation cache. On a fresh grab
+        // the RGBA scratch pixmap only contains the decoration footprints.
+        let data = self.surface.pixels();
         let stale = probes
             .into_iter()
             .chain(changed)
             .filter(|p| bounds.contains(*p))
             .any(|p| {
                 let offset = (p.y as usize * self.frame.width() as usize + p.x as usize) * 4;
-                let data = self.frame.data();
                 let actual = unsafe { GetPixel(dc, p.x, p.y) };
                 actual != CLR_INVALID
-                    && actual != rgb(data[offset], data[offset + 1], data[offset + 2])
+                    && actual != rgb(data[offset + 2], data[offset + 1], data[offset])
             });
         if !stale {
             return Ok(false);
@@ -420,13 +485,32 @@ impl Canvas {
         {
             self.damage.clear();
             self.damage.extend([patch.area, area]);
+            // The new lens may move over pixels never touched by tiny-skia.
+            // Read the previous display before restoring the overlapping patch.
+            swizzle_area(
+                self.frame.data_mut(),
+                self.surface.pixels(),
+                bounds.width as usize * 4,
+                area,
+            );
             copy_marked(&mut self.frame, patch.area, patch.area, &patch.pixels);
             patch.remember(&self.frame, area);
             self.painter
                 .lens(&mut self.frame, &scene, |p| backdrop.sample(p));
             return Ok(());
         }
-        if let Some(previous) = self.previous.as_ref().filter(|_| partial) {
+        #[cfg(test)]
+        let timer = std::time::Instant::now();
+        let mask_grab = std::mem::take(&mut self.raw_desktop)
+            && partial
+            && view == bounds
+            && local.items().is_empty()
+            && matches!(s.image.source, super::image::Source::Desktop(_));
+        if mask_grab {
+            // Pixels outside the chrome already have the right channel order.
+            // Future damage restores its own background from the immutable snapshot.
+            self.damage.extend_from_slice(&self.decorations);
+        } else if let Some(previous) = self.previous.as_ref().filter(|_| partial) {
             self.damage.extend_from_slice(&self.decorations);
             self.damage.extend(
                 bs_platform::compute_dim_mask_rects(previous.preview, current.preview)
@@ -504,28 +588,66 @@ impl Canvas {
                 copy_marked(&mut self.frame, repaint, sample, &pixels);
             }
         }
-        if let Some(full) = s.crop_bounds {
-            self.painter
-                .crop_edges(&mut self.frame, full, r, scene.scale);
-        }
-        if let Some(area) = lens {
-            scene.magnifier = false;
-            self.painter
-                .overlay(&mut self.frame, &scene, |p| backdrop.sample(p));
-            let mut patch = LensPatch {
-                monitor: scene.screen,
-                scale,
-                area,
-                pixels: Vec::new(),
+        #[cfg(test)]
+        super::win_overlay::frame_tests::stage("restore", timer);
+        #[cfg(test)]
+        let timer = std::time::Instant::now();
+        let mut draw = || {
+            if let Some(full) = s.crop_bounds {
+                self.painter
+                    .crop_edges(&mut self.frame, full, r, scene.scale);
+            }
+            if let Some(area) = lens {
+                scene.magnifier = false;
+                self.painter
+                    .overlay(&mut self.frame, &scene, |p| backdrop.sample(p));
+                let mut patch = LensPatch {
+                    monitor: scene.screen,
+                    scale,
+                    area,
+                    pixels: Vec::new(),
+                };
+                patch.remember(&self.frame, area);
+                self.lens = Some(patch);
+                self.painter
+                    .lens(&mut self.frame, &scene, |p| backdrop.sample(p));
+            } else {
+                self.lens = None;
+                self.painter
+                    .overlay(&mut self.frame, &scene, |p| backdrop.sample(p));
+            }
+            #[cfg(test)]
+            super::win_overlay::frame_tests::stage("chrome", timer);
+        };
+        if mask_grab {
+            // The worker owns only the flushed BGRA slice. The overlay thread
+            // draws into a separate pixmap and joins before updating the DIB.
+            let pixels = self.surface.pixels();
+            let mask = |data: &mut [u8]| {
+                bs_capture::overlay_ui::mask_desktop_bgra(data, bounds.width as usize, preview)
             };
-            patch.remember(&self.frame, area);
-            self.lens = Some(patch);
-            self.painter
-                .lens(&mut self.frame, &scene, |p| backdrop.sample(p));
+            #[cfg(test)]
+            let mut elapsed = std::time::Duration::ZERO;
+            let started = std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new().spawn_scoped(scope, || {
+                    #[cfg(test)]
+                    let start = std::time::Instant::now();
+                    mask(pixels);
+                    #[cfg(test)]
+                    {
+                        elapsed = start.elapsed();
+                    }
+                });
+                draw();
+                worker.is_ok()
+            });
+            #[cfg(test)]
+            super::win_overlay::frame_tests::elapsed_stage("mask", elapsed);
+            if !started {
+                mask(pixels);
+            }
         } else {
-            self.lens = None;
-            self.painter
-                .overlay(&mut self.frame, &scene, |p| backdrop.sample(p));
+            draw();
         }
         if scene.toolbar {
             self.toolbar = Some((r, layout));
@@ -548,24 +670,28 @@ impl Canvas {
         let src = self.frame.data();
         let dst = self.surface.pixels();
         for &area in &self.damage {
-            let x = area.x as usize * 4;
-            let width = area.width as usize * 4;
-            for y in area.y as usize..area.bottom() as usize {
-                let start = y * stride + x;
-                let row = start..start + width;
-                for (dst, src) in dst[row.clone()]
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(src[row].as_chunks::<4>().0)
-                {
-                    // RGBA → ABGR → BGRA in one word, preserving alpha.
-                    *dst = u32::from_le_bytes(*src)
-                        .swap_bytes()
-                        .rotate_right(8)
-                        .to_le_bytes();
-                }
-            }
+            swizzle_area(dst, src, stride, area);
+        }
+    }
+}
+
+// RGBA ↔ BGRA. Both directions preserve alpha.
+fn swizzle_area(dst: &mut [u8], src: &[u8], stride: usize, area: IntRect) {
+    let x = area.x as usize * 4;
+    let width = area.width as usize * 4;
+    for y in area.y as usize..area.bottom() as usize {
+        let start = y * stride + x;
+        let row = start..start + width;
+        for (dst, src) in dst[row.clone()]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src[row].as_chunks::<4>().0)
+        {
+            *dst = u32::from_le_bytes(*src)
+                .swap_bytes()
+                .rotate_right(8)
+                .to_le_bytes();
         }
     }
 }

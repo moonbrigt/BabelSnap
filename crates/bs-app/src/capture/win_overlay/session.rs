@@ -2,7 +2,7 @@ use super::*;
 use crate::capture::{Launch, coordinator};
 
 pub fn run(
-    (snapshot, surface): (bs_platform::DesktopSnapshot, bs_platform::CaptureSurface),
+    (snapshot, canvas): (bs_platform::DesktopSnapshot, Canvas),
     launch: Launch,
     mode: Mode,
     english: bool,
@@ -28,7 +28,7 @@ pub fn run(
     session(
         editor,
         window,
-        Canvas::with_surface(desktop, surface)?,
+        canvas,
         (mode == Mode::Normal).then_some(service),
         export,
     )
