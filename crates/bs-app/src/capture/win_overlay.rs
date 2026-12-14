@@ -584,7 +584,7 @@ mod review;
 mod annotation_tests;
 #[cfg(test)]
 #[path = "win_frame_tests.rs"]
-mod frame_tests;
+pub(super) mod frame_tests;
 
 #[cfg(test)]
 #[path = "win_input_tests.rs"]

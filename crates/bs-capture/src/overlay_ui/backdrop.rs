@@ -113,12 +113,43 @@ impl<P: AsRef<[u8]>> Backdrop<P> {
     }
 }
 
+/// Dim an untouched, top-down desktop DIB in place. The mask is symmetric
+/// in R and B, so the same arithmetic applies to both pixel orders.
+pub fn mask_desktop_bgra(pixels: &mut [u8], width: usize, region: IntRect) {
+    let pixels = pixels.as_chunks_mut::<4>().0;
+    for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
+        let y = y as i32;
+        let (left, right) = if (region.y..region.bottom()).contains(&y) {
+            (
+                region.x.clamp(0, width as i32) as usize,
+                region.right().clamp(0, width as i32) as usize,
+            )
+        } else {
+            (0, 0)
+        };
+        let (before, tail) = row.split_at_mut(left);
+        let (inside, after) = tail.split_at_mut(right.saturating_sub(left));
+        for span in [before, after] {
+            for p in span {
+                *p = masked(*p);
+            }
+        }
+        for p in inside {
+            p[3] = 255;
+        }
+    }
+}
+
+fn masked(p: [u8; 4]) -> [u8; 4] {
+    let rgb = (u32::from_le_bytes(p) >> 1) & 0x007f_7f7f;
+    (rgb | 0xff00_0000).to_le_bytes()
+}
+
 fn dim(dst: &mut [[u8; 4]], src: &[[u8; 4]]) {
     for (out, p) in dst.iter_mut().zip(src) {
         // Divide each channel by two. Mask off the bit carried from the
         // next byte and always make the desktop mask opaque.
-        let rgb = (u32::from_le_bytes(*p) >> 1) & 0x007f_7f7f;
-        *out = (rgb | 0xff00_0000).to_le_bytes();
+        *out = masked(*p);
     }
 }
 

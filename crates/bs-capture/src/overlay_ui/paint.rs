@@ -781,6 +781,23 @@ impl OverlayPainter {
             }
         }
     }
+    /// Build only the scale-dependent chrome. No desktop pixels or text
+    /// are needed, so the Windows host can overlap this with BitBlt.
+    pub fn prepare_lens(&mut self, scale: f32) {
+        if self.lens_shell.as_ref().is_some_and(|(s, _)| *s == scale) {
+            return;
+        }
+        let pad = px(20., scale) + 2;
+        let panel = IntRect::new(pad, pad, px(160., scale), px(176., scale));
+        let bounds = inset(panel, -pad);
+        if let Some(mut shell) = Pixmap::new(bounds.width as _, bounds.height as _) {
+            card(&mut shell, panel, scale, 6.);
+            self.lens_shell = Some((scale, shell));
+        } else {
+            self.lens_shell = None;
+        }
+    }
+
     pub fn lens_damage(ui: &Scene<'_>) -> IntRect {
         inset(magnifier_bounds(ui), -(px(20., ui.scale) + 2))
     }
@@ -797,17 +814,7 @@ impl OverlayPainter {
         let Some(rgb) = sample(p) else { return };
         let r = magnifier_bounds(ui);
         let bounds = Self::lens_damage(ui);
-        // Shadow and rounded chrome do not change between pointer positions.
-        if self
-            .lens_shell
-            .as_ref()
-            .is_none_or(|(scale, _)| *scale != s)
-            && let Some(mut shell) = Pixmap::new(bounds.width as _, bounds.height as _)
-        {
-            let panel = IntRect::new(r.x - bounds.x, r.y - bounds.y, r.width, r.height);
-            card(&mut shell, panel, s, 6.);
-            self.lens_shell = Some((s, shell));
-        }
+        self.prepare_lens(s);
         if let Some((_, shell)) = &self.lens_shell {
             pm.draw_pixmap(
                 bounds.x,

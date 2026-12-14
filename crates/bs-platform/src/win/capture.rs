@@ -139,13 +139,14 @@ impl CaptureSurface {
         let bounds = PlatformBundle.virtual_desktop_bounds()?;
         let source = ScreenDc::acquire(bounds)?;
         let mut surface = Self::new(source.0, bounds.width, bounds.height)?;
-        let frame = surface.read(source.0, bounds.x, bounds.y, SRCCOPY | CAPTUREBLT)?;
+        let pixels = surface.blit(source.0, bounds.x, bounds.y, SRCCOPY | CAPTUREBLT)?;
+        let rgba = desktop_rgba(pixels);
         Ok((
             DesktopSnapshot {
                 bounds,
-                width: frame.width,
-                height: frame.height,
-                rgba: frame.rgba,
+                width: bounds.width as u32,
+                height: bounds.height as u32,
+                rgba,
             },
             surface,
         ))
@@ -231,6 +232,26 @@ impl CaptureSurface {
         src_y: i32,
         rop: u32,
     ) -> Result<CapturedFrame, PlatformError> {
+        let pixels = self.blit(source, src_x, src_y, rop)?;
+        let rgba = pixels
+            .iter()
+            .map(|p| [p[2], p[1], p[0], 255])
+            .collect::<Vec<_>>()
+            .into_flattened();
+        Ok(CapturedFrame {
+            width: self.width as u32,
+            height: self.height as u32,
+            rgba,
+        })
+    }
+
+    fn blit(
+        &mut self,
+        source: HDC,
+        src_x: i32,
+        src_y: i32,
+        rop: u32,
+    ) -> Result<&[[u8; 4]], PlatformError> {
         // SAFETY: this DIB is selected into destination for the lifetime of self.
         // The mutable borrow excludes another blit while the pixels are read.
         let pixels = unsafe {
@@ -253,22 +274,58 @@ impl CaptureSurface {
             }
             std::slice::from_raw_parts(self.bits, self.len)
         };
-        let rgba = pixels
-            .iter()
-            .map(|p| [p[2], p[1], p[0], 255])
-            .collect::<Vec<_>>()
-            .into_flattened();
-        Ok(CapturedFrame {
-            width: self.width as u32,
-            height: self.height as u32,
-            rgba,
-        })
+        Ok(pixels)
     }
+}
+
+// Split the full desktop only. The scoped worker reads flushed pixel bytes,
+// never a Win32 handle. Region captures keep their single-threaded path.
+fn desktop_rgba(pixels: &[[u8; 4]]) -> Vec<u8> {
+    fn convert(dst: &mut [[u8; 4]], src: &[[u8; 4]]) {
+        for (out, &[b, g, r, _]) in dst.iter_mut().zip(src) {
+            *out = [r, g, b, 255];
+        }
+    }
+    let mut rgba = vec![[0; 4]; pixels.len()];
+    if pixels.len() >= 1_000_000 {
+        let mid = pixels.len() / 2;
+        let (top, bottom) = pixels.split_at(mid);
+        let (a, b) = rgba.split_at_mut(mid);
+        let started = std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, || convert(a, top));
+            convert(b, bottom);
+            worker.is_ok()
+        });
+        if !started {
+            convert(a, top);
+        }
+    } else {
+        convert(&mut rgba, pixels);
+    }
+    rgba.into_flattened()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_conversion_matches_opaque_rgba_across_the_split() {
+        for n in [15, 1_000_003] {
+            let pixels: Vec<_> = (0..n)
+                .map(|i| [i as u8, (i >> 4) as u8, !(i as u8), (i >> 8) as u8])
+                .collect();
+            let rgba = desktop_rgba(&pixels);
+            assert_eq!(rgba.len(), 4 * n);
+            assert!(
+                rgba.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(pixels)
+                    .all(|(p, [b, g, r, _])| *p == [r, g, b, 255])
+            );
+        }
+    }
 
     #[test]
     fn bitblt_converts_bgra_dib_to_opaque_rgba() {

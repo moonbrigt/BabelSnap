@@ -27,10 +27,12 @@ pub(super) fn message_loop(
         }
         None => Default::default(),
     };
+    let handoff = !early.is_empty();
     let mut pending = early.into_iter();
     let mut first_pointer = s.first_frame;
     let mut pointer_paint = None;
     let mut checking_exposure = false;
+    let mut verify_after_paint = false;
     if let Some(trace) = s.first_frame {
         trace.step(Stage::OverlayInputReady);
     }
@@ -115,11 +117,31 @@ pub(super) fn message_loop(
             }
             VERIFY_EXPOSURE if is_main => {
                 if std::mem::take(&mut checking_exposure) {
-                    canvas.verify_exposure(hwnd)?;
+                    if next_message(hwnd) == Some(WM_LBUTTONDOWN) {
+                        // Reading the old preview can stall the queued press
+                        // for a refresh. Check the replacement surface once,
+                        // even if the press only changes the cursor.
+                        verify_after_paint = true;
+                        unsafe { RedrawWindow(hwnd, null(), null_mut(), RDW_INTERNALPAINT) };
+                    } else {
+                        canvas.verify_exposure(hwnd)?;
+                    }
                 }
                 continue;
             }
             WM_PAINT if is_main => {
+                // The hook can hand a held drag to the window just as the
+                // initial paint is posted. Keep a contiguous release (and
+                // any preceding motion) ahead of that paint. Never search
+                // past another button, cancellation, key or another window.
+                if handoff
+                    && s.first_frame.is_some()
+                    && s.dragging_selection()
+                    && matches!(next_message(hwnd), Some(WM_MOUSEMOVE | WM_LBUTTONUP))
+                {
+                    unsafe { RedrawWindow(hwnd, null(), null_mut(), RDW_INTERNALPAINT) };
+                    continue;
+                }
                 #[cfg(test)]
                 let paint_start = std::time::Instant::now();
                 let exposed = if let Some(stats) = &mut frame_stats {
@@ -136,7 +158,7 @@ pub(super) fn message_loop(
                         SetTimer(hwnd, RECHECK_EXPOSURE_TIMER, 16, None);
                     }
                 }
-                if exposed && !checking_exposure {
+                if (std::mem::take(&mut verify_after_paint) || exposed) && !checking_exposure {
                     checking_exposure = unsafe { PostMessageW(hwnd, VERIFY_EXPOSURE, 0, 0) != 0 };
                     if !checking_exposure {
                         canvas.verify_exposure(hwnd)?;
@@ -146,7 +168,7 @@ pub(super) fn message_loop(
                     trace.step(Stage::OverlayPointerPaint);
                 }
                 #[cfg(test)]
-                frame_tests::after_paint(hwnd, &s, paint_start);
+                frame_tests::after_paint(hwnd, &s, paint_start, &canvas);
                 continue;
             }
             WM_CLOSE | REQUEST_CLOSE if is_main => return Ok(None),
@@ -276,7 +298,9 @@ pub(super) fn message_loop(
                 // Process every state transition, including threshold crossings
                 // and brush points. Defer cursor/layout work only for superseded
                 // motion, never across a click, release, key or cancellation.
-                if (s.dragging() || s.image.rect.is_empty()) && more_motion(hwnd) {
+                if (s.dragging() || s.image.rect.is_empty())
+                    && next_message(hwnd) == Some(WM_MOUSEMOVE)
+                {
                     continue;
                 }
                 if !s.dragging() && !s.image.rect.is_empty() {
@@ -359,6 +383,11 @@ pub(super) fn message_loop(
                 Err(e) => s.status = e,
             },
             Flow::Continue => {}
+        }
+        // No paint can run between replayed events. Commit the batch
+        // once, with the release coordinates and the final toolbar state.
+        if pending.len() != 0 {
+            continue;
         }
         s.refresh_cursor(hwnd);
         unsafe {
@@ -451,11 +480,10 @@ pub(super) fn pointer_button(
     }
 }
 
-fn more_motion(hwnd: HWND) -> bool {
+fn next_message(hwnd: HWND) -> Option<u32> {
     let mut next = MSG::default();
     unsafe {
-        PeekMessageW(&mut next, null_mut(), 0, 0, PM_NOREMOVE) != 0
-            && next.hwnd == hwnd
-            && next.message == WM_MOUSEMOVE
+        (PeekMessageW(&mut next, null_mut(), 0, 0, PM_NOREMOVE) != 0 && next.hwnd == hwnd)
+            .then_some(next.message)
     }
 }

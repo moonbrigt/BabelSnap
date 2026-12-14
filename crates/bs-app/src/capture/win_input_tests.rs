@@ -3,6 +3,43 @@ use super::*;
 use bs_core::CaptureSettings;
 use bs_platform::HotkeyModifiers;
 
+#[test]
+fn immediate_drag_commits_handles_and_toolbar_on_the_first_paint() {
+    let expected = IntRect::new(112, 110, 679, 338);
+    for split in [false, true] {
+        let mut editor = fixture();
+        editor.first_frame = Some(Trace::default());
+        let window = NativeWindow::popup(AREA, WS_EX_NOACTIVATE).unwrap();
+        let mut events = vec![
+            event(WM_LBUTTONDOWN, 112, 110),
+            event(WM_MOUSEMOVE, 512, 270),
+        ];
+        if split {
+            // A posted paint can already be ahead of the native release.
+            post(window.0, WM_PAINT, 0, 0);
+            post(window.0, WM_LBUTTONUP, 0, (448 << 16) | 791);
+        } else {
+            events.push(event(WM_LBUTTONUP, 791, 448));
+        }
+        editor.early = Some(EarlyInput::replay(events));
+        post(window.0, WM_PAINT, 0, 0);
+        post(window.0, WM_CLOSE, 0, 0);
+        frame_tests::expect_first_selection(Some(expected));
+        let canvas = Canvas::simulated_grab(&editor);
+        let output = message_loop(editor, &window, canvas, None, |_, _, _| {
+            panic!("no export on release")
+        })
+        .unwrap();
+        assert!(output.is_none());
+        assert_eq!(
+            frame_tests::expect_first_selection(None),
+            None,
+            "missed first paint"
+        );
+        assert_ne!(unsafe { GetCapture() }, window.0);
+    }
+}
+
 const AREA: IntRect = IntRect {
     x: -600,
     y: -200,
