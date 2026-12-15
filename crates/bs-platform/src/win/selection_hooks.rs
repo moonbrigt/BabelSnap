@@ -20,6 +20,9 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+// Age belongs to each queued endpoint, not the duration of the gesture.
+const MAX_ENDPOINT_AGE: Duration = Duration::from_millis(300);
+
 struct Context {
     callback: SelectionCallback,
     modifier: HoldModifier,
@@ -166,6 +169,18 @@ impl Context {
     }
 
     fn dispatch(&mut self, event: Event) {
+        self.resolve(event, Instant::now(), client_target, |foreground| {
+            SelectionFocus::capture(target(foreground as HWND), press_generation())
+        });
+    }
+
+    fn resolve(
+        &mut self,
+        event: Event,
+        now: Instant,
+        hit_test: impl FnOnce(IntPoint) -> Option<SelectionTarget>,
+        capture: impl FnOnce(isize) -> Option<SelectionFocus>,
+    ) {
         let Event {
             input,
             point,
@@ -177,15 +192,14 @@ impl Context {
         let (input, target) = match input {
             RawInput::Button(message, down) => {
                 let pointer = if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP)
-                    && time.elapsed() < Duration::from_millis(100)
+                    && now.saturating_duration_since(time) < MAX_ENDPOINT_AGE
                 {
-                    client_target(point)
+                    hit_test(point)
                 } else {
                     None
                 };
                 if message == WM_LBUTTONUP {
-                    let current =
-                        SelectionFocus::capture(target(foreground as HWND), press_generation());
+                    let current = capture(foreground);
                     self.release(pointer, down, focus, current)
                 } else {
                     self.endpoint(message, pointer, down)
@@ -264,7 +278,12 @@ unsafe extern "system" fn keyboard(code: i32, msg: usize, data: isize) -> isize 
                         if up || !first || !held(VK_CONTROL) || held(VK_MENU) || held(VK_SHIFT) {
                             return;
                         }
-                        RawInput::Copy(super::selection_clipboard::sequence())
+                        // The hook lifecycle test can overlap a real key press.
+                        RawInput::Copy(if cfg!(test) {
+                            0
+                        } else {
+                            super::selection_clipboard::sequence()
+                        })
                     }
                     SelectionTriggerMode::HoldModifierDrag
                         if key == VK_TAB || modifier_keys(c.modifier).contains(&key) =>
@@ -391,6 +410,87 @@ impl Drop for Worker {
 mod tests {
     use super::*;
     use bs_core::selection::{ForegroundAppInfo, GestureMiss, SelectionTriggerStateMachine};
+
+    #[test]
+    fn delayed_first_drag_keeps_preheld_ctrl_and_rejects_stale_endpoints_and_tab() {
+        let frame = SelectionTarget { window: 1, pid: 10 };
+        let focus = SelectionFocus {
+            control: SelectionTarget { window: 2, ..frame },
+            press: 7,
+        };
+        let settings = SelectionSettings::default();
+        let app = ForegroundAppInfo {
+            pid: frame.pid,
+            process_name: "editor".into(),
+            ..Default::default()
+        };
+        for (down_age, up_age, tab, held, expected) in [
+            (200, 120, false, true, true),
+            (120, 200, false, false, true),
+            (290, 25, false, false, true),
+            (300, 20, false, true, false),
+            (120, 500, false, true, false),
+            (200, 120, true, true, false),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let mut context = Context {
+                callback: Arc::new(move |sample| tx.send(sample).unwrap()),
+                modifier: HoldModifier::Ctrl,
+                drag_target: None,
+                modifier_down: [None; 3],
+            };
+            let start = Instant::now();
+            let mut send = |input, x, ms, age| {
+                let time = start + Duration::from_millis(ms);
+                context.resolve(
+                    Event {
+                        input,
+                        point: IntPoint::new(x, 0),
+                        time,
+                        foreground: frame.window,
+                        focus: Some(focus),
+                    },
+                    time + Duration::from_millis(age),
+                    |_| Some(frame),
+                    |_| Some(focus),
+                );
+            };
+            send(
+                RawInput::Button(WM_LBUTTONDOWN, [false, true, false]),
+                0,
+                0,
+                down_age,
+            );
+            if tab {
+                send(RawInput::Modifier(VK_TAB, true), 20, 300, 80);
+            }
+            if !held {
+                send(RawInput::Modifier(VK_LCONTROL, false), 30, 310, 70);
+            }
+            send(
+                RawInput::Button(WM_LBUTTONUP, [false, held, false]),
+                40,
+                400,
+                up_age,
+            );
+            let mut machine = SelectionTriggerStateMachine::default();
+            let last = rx
+                .try_iter()
+                .map(|s| {
+                    machine.handle(
+                        &settings,
+                        &app,
+                        s.input,
+                        s.point,
+                        s.time.duration_since(start).as_millis() as u64,
+                    )
+                })
+                .last()
+                .unwrap();
+            assert_eq!(matches!(last, Ok(Some(_))), expected);
+        }
+    }
+
     #[test]
     fn auto_selection_cannot_rebind_to_a_sibling_after_mouse_up() {
         let frame = SelectionTarget { window: 1, pid: 10 };
@@ -410,6 +510,7 @@ mod tests {
         let original = Some(focus(2, 7));
         for (release, current) in [
             (original, Some(focus(3, 7))), // Tab to another field, no new mouse press
+            (Some(focus(1, 7)), original), // root to child cannot prove identity
             (original, Some(focus(2, 8))),
             (original, None),
             (None, original),

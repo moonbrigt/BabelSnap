@@ -1,5 +1,5 @@
 use super::{
-    selection_apps::{focused_hwnd, foreground_target, still_foreground, target},
+    selection_apps::{app_info, focused_hwnd, foreground_target, still_foreground, target},
     selection_clipboard as clipboard,
 };
 use crate::{
@@ -7,15 +7,28 @@ use crate::{
 };
 use bs_core::{SelectionTriggerMode, selection::SelectionInput};
 use std::{
+    cell::OnceCell,
     thread,
     time::{Duration, Instant},
 };
-use windows::Win32::{System::Com::*, UI::Accessibility::*};
+use windows::{
+    Win32::{
+        Foundation::{ERROR_TIMEOUT, S_OK},
+        System::{
+            Com::*,
+            Variant::{VARIANT, VT_BOOL},
+        },
+        UI::Accessibility::*,
+    },
+    core::HRESULT,
+};
 use windows_sys::Win32::{
     Foundation::HWND,
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+#[cfg(test)]
+mod cold_start;
 mod edit;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -51,12 +64,16 @@ impl Drop for Apartment {
     }
 }
 fn password_property(element: &IUIAutomationElement) -> Option<bool> {
-    let value = unsafe { element.GetCurrentPropertyValue(UIA_IsPasswordPropertyId) }.ok()?;
-    use windows::Win32::System::Variant::VT_BOOL;
+    // An unsupported property must not become UIA's default false.
+    let value =
+        unsafe { element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok()?;
+    variant_bool(&value)
+}
+fn variant_bool(value: &VARIANT) -> Option<bool> {
     if unsafe { value.Anonymous.Anonymous.vt } != VT_BOOL {
         return None;
     }
-    bool::try_from(&value).ok()
+    bool::try_from(value).ok()
 }
 fn is_focus_password_safe(uia: Option<bool>, native: Option<bool>) -> bool {
     uia != Some(true) && native != Some(true)
@@ -67,6 +84,8 @@ enum FocusIssue {
     ForegroundChanged,
     NativeFocusChanged,
     UiaFocusMissing,
+    UiaQueryFailed(HRESULT),
+    UiaPasswordUnknown,
     UiaElementChanged,
     UiaCompareError,
     Cancelled,
@@ -78,7 +97,8 @@ impl FocusIssue {
         match self {
             Self::ForegroundChanged => "foreground_changed",
             Self::NativeFocusChanged => "native_focus_changed",
-            Self::UiaFocusMissing => "uia_focus_missing",
+            Self::UiaFocusMissing | Self::UiaPasswordUnknown => "uia_focus_missing",
+            Self::UiaQueryFailed(_) => "unavailable",
             Self::UiaElementChanged => "uia_element_changed",
             Self::UiaCompareError => "uia_compare_error",
             Self::Cancelled => "cancelled",
@@ -139,10 +159,29 @@ fn compare_focus<E>(
     }
 }
 
+// windows-rs maps a successful null COM interface to Error::empty() (S_OK).
+// Only null, transient element loss and timeouts may be retried.
+fn focused_result<E>(result: windows::core::Result<E>) -> Result<Option<E>, FocusIssue> {
+    match result {
+        Ok(element) => Ok(Some(element)),
+        Err(error) => {
+            let code = error.code();
+            if code == S_OK
+                || matches!(code.0 as u32, UIA_E_ELEMENTNOTAVAILABLE | UIA_E_TIMEOUT)
+                || code == HRESULT::from_win32(ERROR_TIMEOUT.0)
+            {
+                Ok(None)
+            } else {
+                Err(FocusIssue::UiaQueryFailed(code))
+            }
+        }
+    }
+}
+
 fn refresh_focus_after_release<E>(
     check_target: impl Fn() -> Result<(), FocusIssue>,
     native_password: impl Fn() -> Option<bool>,
-    focused_element: impl Fn() -> Option<(E, Option<bool>)>,
+    focused_element: impl Fn() -> Result<Option<(E, Option<bool>)>, FocusIssue>,
     verify: impl Fn(&E) -> Result<(), FocusIssue>,
     wait_to_retry: impl Fn() -> bool,
 ) -> Result<E, FocusIssue> {
@@ -151,7 +190,7 @@ fn refresh_focus_after_release<E>(
             break;
         }
         check_target()?;
-        let current = focused_element();
+        let current = focused_element()?;
         let native = native_password();
         check_target()?;
         let uia = current.as_ref().and_then(|(_, password)| *password);
@@ -164,34 +203,109 @@ fn refresh_focus_after_release<E>(
                 check_target()?;
                 Ok(element)
             } else {
-                Err(FocusIssue::UiaFocusMissing)
+                Err(FocusIssue::UiaPasswordUnknown)
             };
         }
     }
     Err(FocusIssue::UiaFocusMissing)
 }
 
+// Only absence is recoverable. Never turn an unverified property, a comparison
+// failure or a different element into permission to simulate a copy.
+fn guarded_focus<E>(
+    result: Result<E, FocusIssue>,
+    check_missing: impl FnOnce() -> Result<Option<bool>, FocusIssue>,
+) -> Result<Option<E>, FocusIssue> {
+    match result {
+        Err(FocusIssue::UiaFocusMissing) => match check_missing()? {
+            Some(false) => Ok(None),
+            Some(true) => Err(FocusIssue::Protected),
+            None => Err(FocusIssue::UiaPasswordUnknown),
+        },
+        other => other.map(Some),
+    }
+}
+
+// A document can host multiple virtual inputs under one HWND. Once an owner
+// was observed, a missing GetFocusedElement must not erase that identity.
+fn check_previous_owner(password: Option<bool>, has_focus: Option<bool>) -> Result<(), FocusIssue> {
+    match (password, has_focus) {
+        (Some(true), _) => Err(FocusIssue::Protected),
+        (None, _) => Err(FocusIssue::UiaPasswordUnknown),
+        (_, Some(false)) => Err(FocusIssue::UiaElementChanged),
+        (_, None) => Err(FocusIssue::UiaFocusMissing),
+        (Some(false), Some(true)) => Ok(()),
+    }
+}
+
+const FOCUS_RETRY_WINDOW: Duration = Duration::from_millis(250);
+const FOCUS_RETRY_DELAY: Duration = Duration::from_millis(100);
+
 // Use provider timeouts even on the blocking acquisition worker. A stalled
 // provider must not indefinitely hold the serial clipboard permit.
-fn automation() -> Option<IUIAutomation> {
+fn automation() -> windows::core::Result<IUIAutomation2> {
     unsafe {
-        let client: IUIAutomation2 =
-            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
-        client.SetConnectionTimeout(300).ok()?;
-        client.SetTransactionTimeout(300).ok()?;
-        Some(client.into())
+        let client: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+        client.SetConnectionTimeout(80)?;
+        client.SetTransactionTimeout(80)?;
+        Ok(client)
+    }
+}
+
+// Chromium classes alone also match Electron editors and terminal hosts.
+fn read_only_browser_document(
+    process: &str,
+    class: &str,
+    control: UIA_CONTROLTYPE_ID,
+    read_only: Option<bool>,
+) -> bool {
+    control == UIA_DocumentControlTypeId
+        && read_only == Some(true)
+        && matches!(
+            (process, class),
+            (
+                "chrome" | "msedge" | "chromium" | "brave" | "opera" | "vivaldi",
+                "chrome_renderwidgethosthwnd" | "intermediate d3d window"
+            ) | ("firefox", "mozillawindowclass")
+        )
+}
+
+fn document_read_only(element: &IUIAutomationElement) -> Option<bool> {
+    unsafe {
+        let pattern = element
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .ok()?;
+        let range = pattern.DocumentRange().ok()?;
+        // Mixed, unsupported or writable ranges cannot prove a read-only surface.
+        variant_bool(&range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok()?)
+    }
+}
+
+fn native_password_from_char(class: &str, password: usize) -> Option<bool> {
+    // A custom RichEdit-prefixed class can ignore EM_GETPASSWORDCHAR and
+    // return zero. Only known controls can establish a negative result.
+    if password != 0 {
+        Some(true)
+    } else if matches!(
+        class,
+        "edit" | "richedit" | "richedit20a" | "richedit20w" | "richedit50w"
+    ) {
+        Some(false)
+    } else {
+        None
     }
 }
 
 struct Focus {
-    automation: Option<IUIAutomation>,
+    automation: IUIAutomation2,
     target: SelectionTarget,
-    initial: Option<IUIAutomationElement>,
+    initial: OnceCell<IUIAutomationElement>,
     native_focus: HWND,
+    source: SelectionSource,
 }
 impl Focus {
-    fn element(&self) -> Option<IUIAutomationElement> {
-        unsafe { self.automation.as_ref()?.GetFocusedElement().ok() }
+    fn element(&self) -> Result<Option<IUIAutomationElement>, FocusIssue> {
+        focused_result(unsafe { self.automation.GetFocusedElement() })
     }
     fn class_name(hwnd: HWND) -> String {
         let mut name = [0u16; 128];
@@ -209,8 +323,19 @@ impl Focus {
             }
             let mut password = 0;
             // EM_GETPASSWORDCHAR on a known Edit or RichEdit control.
-            (SendMessageTimeoutW(hwnd, 0x00d2, 0, 0, SMTO_ABORTIFHUNG, 60, &mut password) != 0)
-                .then_some(password != 0)
+            if SendMessageTimeoutW(
+                hwnd,
+                0x00d2,
+                0,
+                0,
+                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                60,
+                &mut password,
+            ) == 0
+            {
+                return None;
+            }
+            native_password_from_char(&class, password)
         }
     }
     fn owns_element(&self, element: &IUIAutomationElement) -> bool {
@@ -220,10 +345,15 @@ impl Focus {
         }
         // Virtual elements often have no HWND. When a handle is provided,
         // a matching process alone cannot distinguish two documents.
-        let hwnd = unsafe { element.CurrentNativeWindowHandle() }
-            .unwrap_or_default()
-            .0;
-        hwnd.is_null() || unsafe { GetAncestor(hwnd, GA_ROOT) } == self.target.window as HWND
+        let Ok(handle) = (unsafe { element.CurrentNativeWindowHandle() }) else {
+            return false;
+        };
+        let hwnd = handle.0;
+        hwnd.is_null()
+            || (unsafe { GetAncestor(hwnd, GA_ROOT) } == self.target.window as HWND
+                && (self.native_focus.is_null()
+                    || hwnd == self.native_focus
+                    || unsafe { IsChild(hwnd, self.native_focus) } != 0))
     }
     fn check_target(
         &self,
@@ -236,82 +366,105 @@ impl Focus {
         })
     }
 
-    fn verify_element(&self, current: Option<&IUIAutomationElement>) -> Result<(), FocusIssue> {
-        if current.is_some_and(|element| !self.owns_element(element)) {
+    fn verify_element(&self, current: &IUIAutomationElement) -> Result<(), FocusIssue> {
+        if !self.owns_element(current) {
             return Err(FocusIssue::UiaElementChanged);
         }
-        compare_focus(self.initial.as_ref(), current, |initial, current| {
-            unsafe { self.automation.as_ref()?.CompareElements(initial, current) }
+        compare_focus(self.initial.get(), Some(current), |initial, current| {
+            unsafe { self.automation.CompareElements(initial, current) }
                 .ok()
                 .map(|same| same.as_bool())
-        })
-    }
-
-    fn safe(&self, cancelled: &dyn Fn() -> bool) -> Result<bool, PlatformError> {
-        Ok(focus_check(|| {
-            self.check_target(cancelled, false)?;
-            let current = self.element();
-            self.verify_element(current.as_ref())?;
-            let uia = current.as_ref().and_then(password_property);
-            let native = Self::editable_password(self.native_focus);
-            if !is_focus_password_safe(uia, native) {
-                return Err(FocusIssue::Protected);
-            }
-            self.check_target(cancelled, false)
-        })?
-        .is_some())
-    }
-
-    fn refresh_after_release(
-        &mut self,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<bool, PlatformError> {
-        // Chromium may briefly lose its UIA element. Retry a missing element,
-        // but never replace a known selection owner with a different control.
-        let refreshed = focus_check(|| {
-            let deadline = Instant::now() + Duration::from_millis(40);
-            refresh_focus_after_release(
-                || self.check_target(cancelled, true),
-                || Self::editable_password(self.native_focus),
-                || {
-                    self.element().map(|element| {
-                        let password = password_property(&element);
-                        (element, password)
-                    })
-                },
-                |element| self.verify_element(Some(element)),
-                || {
-                    let delay = Duration::from_millis(12);
-                    if self.automation.is_none() || Instant::now() + delay >= deadline {
-                        return false;
-                    }
-                    thread::sleep(delay);
-                    Instant::now() < deadline
-                },
-            )
         })?;
-        let Some(element) = refreshed else {
+        // Bind the first observable owner, even if it appears during copy.
+        self.initial.get_or_init(|| current.clone());
+        Ok(())
+    }
+
+    fn safe(&self, cancelled: &dyn Fn() -> bool, empty: bool) -> Result<bool, PlatformError> {
+        let Some(current) = focus_check(|| self.probe(cancelled, false))? else {
             return Ok(false);
         };
-        self.initial = Some(element);
-        Ok(true)
+        if !empty {
+            return Ok(true);
+        }
+        let Some(element) = current else {
+            return Ok(false);
+        };
+        let Ok(control) = (unsafe { element.CurrentControlType() }) else {
+            return Ok(false);
+        };
+        if control != UIA_DocumentControlTypeId {
+            return Ok(false);
+        }
+        let Some(app) = app_info(self.target) else {
+            return Ok(false);
+        };
+        Ok(read_only_browser_document(
+            &app.process_name.to_ascii_lowercase(),
+            &Self::class_name(self.native_focus),
+            control,
+            document_read_only(&element),
+        ) && self.check_target(cancelled, true).is_ok())
+    }
+
+    fn probe(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+        after_release: bool,
+    ) -> Result<Option<IUIAutomationElement>, FocusIssue> {
+        self.check_target(cancelled, after_release)?;
+        let native = Self::editable_password(self.native_focus);
+        if native == Some(true) {
+            return Err(FocusIssue::Protected);
+        }
+        let cold = self.initial.get().is_none() && native.is_none();
+        let deadline = Instant::now() + FOCUS_RETRY_WINDOW;
+        let result = refresh_focus_after_release(
+            || self.check_target(cancelled, after_release),
+            || Self::editable_password(self.native_focus),
+            || {
+                Ok(self.element()?.map(|element| {
+                    let password = password_property(&element);
+                    (element, password)
+                }))
+            },
+            |element| self.verify_element(element),
+            || {
+                if !(cold || after_release) || Instant::now() + FOCUS_RETRY_DELAY >= deadline {
+                    return false;
+                }
+                thread::sleep(FOCUS_RETRY_DELAY);
+                Instant::now() < deadline
+            },
+        );
+        guarded_focus(result, || {
+            let password = if let Some(owner) = self.initial.get() {
+                if self.source != SelectionSource::UiaOrCopy || !self.owns_element(owner) {
+                    return Err(FocusIssue::UiaFocusMissing);
+                }
+                let password = password_property(owner);
+                check_previous_owner(
+                    password,
+                    unsafe { owner.CurrentHasKeyboardFocus() }
+                        .ok()
+                        .map(|v| v.as_bool()),
+                )?;
+                password
+            } else {
+                Self::editable_password(self.native_focus)
+            };
+            self.check_target(cancelled, true)?;
+            Ok(password)
+        })
     }
     fn selection(
         &self,
         cancelled: &dyn Fn() -> bool,
-        uia_stage: &'static str,
+        after_release: bool,
     ) -> Result<SelectionRead, PlatformError> {
-        if self.check_target(cancelled, false).is_err() {
+        let Some(current) = focus_check(|| self.probe(cancelled, after_release))? else {
             return Ok(SelectionRead::Stale);
-        }
-        if let Some(element) = self.initial.as_ref() {
-            if !self.owns_element(element) {
-                return Ok(SelectionRead::Stale);
-            }
-            if password_property(element) == Some(true) {
-                return Err(PlatformError::SelectionProtected);
-            }
-        }
+        };
         if Self::class_name(self.native_focus) == "edit"
             && target(self.native_focus).pid == self.target.pid
             && unsafe { IsWindowUnicode(self.native_focus) } != 0
@@ -325,7 +478,7 @@ impl Focus {
                 return Ok(selected);
             }
         }
-        let Some(element) = self.initial.as_ref() else {
+        let Some(element) = current.as_ref() else {
             return Ok(SelectionRead::Unavailable);
         };
         if self.check_target(cancelled, false).is_err() {
@@ -335,7 +488,14 @@ impl Focus {
         let selected =
             Self::selected_ranges(element, &|| self.check_target(cancelled, false).is_ok())
                 .unwrap_or(SelectionRead::Unavailable);
-        timer.finish(uia_stage, selected.status());
+        timer.finish(
+            if after_release {
+                "uia_selection_after_release"
+            } else {
+                "uia_selection"
+            },
+            selected.status(),
+        );
         Ok(selected)
     }
     fn selected_ranges(
@@ -500,57 +660,105 @@ pub fn acquire_selected_text_with_progress(
             .ok()
             .map(|_| Apartment)
     };
-    let automation = automation();
-    init.finish(
-        "uia_init",
-        if automation.is_some() {
-            "ready"
-        } else {
-            "unavailable"
-        },
-    );
-    let mut focus = Focus {
+    let Ok(automation) = automation() else {
+        init.finish("uia_init", "unavailable");
+        return Ok(None);
+    };
+    init.finish("uia_init", "ready");
+    let focus = Focus {
         automation,
         target: sample.target,
-        initial: None,
+        initial: OnceCell::new(),
         native_focus,
+        source,
     };
-    if focus.check_target(cancelled, false).is_err() {
-        return Ok(None);
-    }
     let initial = selection_diag::Timer::start();
     initial.finish("uia_initial_focus", "started");
-    focus.initial = focus.element();
+    let Some(element) = focus_check(|| focus.probe(cancelled, false))? else {
+        return Ok(None);
+    };
     initial.finish(
         "uia_initial_focus",
-        if focus.initial.is_some() {
+        if element.is_some() {
             "found"
         } else {
             "unavailable"
         },
     );
-    if focus.native_focus.is_null() && focus.initial.is_none() {
-        return Ok(None);
-    }
     if let Some(seq) = copied {
         let timer = selection_diag::Timer::start();
-        let result = clipboard::direct(sample.target, seq, &|| focus.safe(cancelled));
+        let result = clipboard::direct(sample.target, seq, &|| focus.safe(cancelled, false));
         timer.finish("clipboard_direct", outcome(&result));
         return result;
     }
-    if !focus.safe(cancelled)? {
-        return Ok(None);
-    }
     let modifier_drag = mode == SelectionTriggerMode::HoldModifierDrag
         && matches!(sample.input, SelectionInput::Up { .. });
-    match focus.selection(cancelled, "uia_selection")? {
-        SelectionRead::Text(text) => return Ok(focus.safe(cancelled)?.then_some(text)),
-        SelectionRead::Stale => return Ok(None),
-        SelectionRead::Empty if !modifier_drag || Focus::class_name(native_focus) == "edit" => {
+    acquire_with_fallback(
+        source,
+        modifier_drag,
+        Focus::class_name(native_focus) == "edit",
+        |after_release| focus.selection(cancelled, after_release),
+        || wait_for_release(&focus, modifier_drag, cancelled, trace, waiting_for_ctrl),
+        |empty| focus.safe(cancelled, empty),
+        |safe| {
+            if focus.check_target(cancelled, true).is_err() {
+                return Ok(None);
+            }
+            let timer = selection_diag::Timer::start();
+            let result = clipboard::copy(sample.target, safe);
+            timer.finish("clipboard_copy", outcome(&result));
+            result
+        },
+    )
+}
+
+fn acquire_with_fallback(
+    source: SelectionSource,
+    modifier_drag: bool,
+    native_edit: bool,
+    read: impl Fn(bool) -> Result<SelectionRead, PlatformError>,
+    wait_for_release: impl FnOnce() -> Result<bool, PlatformError>,
+    safe: impl Fn(bool) -> Result<bool, PlatformError>,
+    copy: impl FnOnce(&dyn Fn() -> Result<bool, PlatformError>) -> Result<Option<String>, PlatformError>,
+) -> Result<Option<String>, PlatformError> {
+    let mut selected = read(false)?;
+    let first_empty = selected == SelectionRead::Empty;
+    if matches!(selected, SelectionRead::Unavailable)
+        || (first_empty && modifier_drag && !native_edit)
+    {
+        if !wait_for_release()? {
             return Ok(None);
         }
-        _ => {}
+        // The hook precedes the target's mouse-up. Retry after release, but
+        // an empty browser TextPattern can still mean a cold accessibility tree.
+        if modifier_drag {
+            selected = read(true)?;
+        }
     }
+    match selected {
+        SelectionRead::Text(text) => Ok(safe(false)?.then_some(text)),
+        SelectionRead::Stale => Ok(None),
+        SelectionRead::Empty if native_edit || !modifier_drag => Ok(None),
+        _ if source != SelectionSource::UiaOrCopy => Ok(None),
+        _ => {
+            // A failed second lookup must not erase an earlier empty selection.
+            let empty = first_empty || selected == SelectionRead::Empty;
+            let check = || safe(empty);
+            if !check()? {
+                return Ok(None);
+            }
+            copy(&check)
+        }
+    }
+}
+
+fn wait_for_release(
+    focus: &Focus,
+    modifier_drag: bool,
+    cancelled: &dyn Fn() -> bool,
+    trace: crate::diagnostics::Trace,
+    waiting_for_ctrl: impl Fn(bool),
+) -> Result<bool, PlatformError> {
     let start = Instant::now();
     let release_timeout = if modifier_drag {
         Duration::from_secs(4)
@@ -580,7 +788,7 @@ pub fn acquire_selected_text_with_progress(
             if modifier_drag && skip == "timeout" {
                 return Err(PlatformError::SelectionKeysHeld);
             }
-            return Ok(None);
+            return Ok(false);
         }
         let show = pending_release(modifier_drag, start.elapsed(), unsafe {
             GetAsyncKeyState(i32::from(VK_CONTROL)) < 0
@@ -599,25 +807,7 @@ pub fn acquire_selected_text_with_progress(
         start.elapsed(),
     );
     selection_diag::record("conflicting_keys", "released", start);
-    if modifier_drag {
-        if !focus.refresh_after_release(cancelled)? {
-            return Ok(None);
-        }
-        // The low-level mouse hook runs before the app commits the selection.
-        // Some controls only expose the selected ranges once Ctrl is released.
-        match focus.selection(cancelled, "uia_selection_after_release")? {
-            SelectionRead::Text(text) => return Ok(focus.safe(cancelled)?.then_some(text)),
-            SelectionRead::Stale | SelectionRead::Empty => return Ok(None),
-            SelectionRead::Unavailable => {}
-        }
-    }
-    if source == SelectionSource::UiaOnly || !focus.safe(cancelled)? {
-        return Ok(None);
-    }
-    let timer = selection_diag::Timer::start();
-    let result = clipboard::copy(sample.target, &|| focus.safe(cancelled));
-    timer.finish("clipboard_copy", outcome(&result));
-    result
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -685,7 +875,7 @@ mod tests {
             || None,
             || {
                 calls.set(calls.get() + 1);
-                (calls.get() == 2).then_some((2, Some(false)))
+                Ok((calls.get() == 2).then_some((2, Some(false))))
             },
             |element| compare_focus(None, Some(element), compare),
             || true,
@@ -709,7 +899,7 @@ mod tests {
             let result = refresh_focus_after_release(
                 || check_target(TARGET, &|| false, || TARGET, || true),
                 || Some(false),
-                || Some((2, Some(false))),
+                || Ok(Some((2, Some(false)))),
                 |element| compare_focus(Some(&1), Some(element), |_, _| same),
                 || panic!("unexpected retry after comparing a known element"),
             );
@@ -751,7 +941,7 @@ mod tests {
                 || None,
                 || {
                     assert!(!after_uia.replace(true), "retried after a guard failed");
-                    None::<(i32, Option<bool>)>
+                    Ok(None::<(i32, Option<bool>)>)
                 },
                 |_| panic!("lost target must not be verified"),
                 || panic!("waited after a guard failed"),
@@ -767,13 +957,13 @@ mod tests {
             (Some((2, Some(true))), None, FocusIssue::Protected),
             (Some((2, Some(false))), Some(true), FocusIssue::Protected),
             (None, Some(true), FocusIssue::Protected),
-            (Some((2, None)), None, FocusIssue::UiaFocusMissing),
+            (Some((2, None)), None, FocusIssue::UiaPasswordUnknown),
         ] {
             assert_eq!(
                 refresh_focus_after_release(
                     || Ok(()),
                     || native,
-                    || uia,
+                    || Ok(uia),
                     |_| panic!("protected element must not be accepted"),
                     || panic!("retried without a transient UIA focus failure"),
                 ),
@@ -788,7 +978,7 @@ mod tests {
                     || None,
                     || {
                         count.set(count.get() + 1);
-                        None::<(i32, Option<bool>)>
+                        Ok(None::<(i32, Option<bool>)>)
                     },
                     |_| panic!("missing element must not be accepted"),
                     || within_deadline,
