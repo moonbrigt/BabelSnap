@@ -36,6 +36,18 @@ pub(super) fn invalidate_drag() {
 }
 
 fn foreground_focus_hwnd() -> HWND {
+    // A foreground queue can briefly be unavailable during activation.
+    // Retry the state query in place, never bind a missing release to a later event.
+    for _ in 0..2 {
+        let hwnd = query_focus();
+        if !hwnd.is_null() {
+            return hwnd;
+        }
+    }
+    null_mut()
+}
+
+fn query_focus() -> HWND {
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as _,
         ..Default::default()
@@ -132,7 +144,9 @@ fn hit_test(hwnd: HWND, point: isize) -> Option<usize> {
             0,
             point,
             SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
-            25,
+            // Allow a busy client one frame of extra scheduling time. Both
+            // child and frame must still explicitly answer HTCLIENT.
+            50,
             &mut result,
         )
     };
