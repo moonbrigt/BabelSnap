@@ -26,7 +26,7 @@ use bs_core::catalog::{RAPID_MULTILANG, rapid_package as package_files};
 
 mod rapid_package;
 
-const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests;
@@ -647,6 +647,13 @@ impl From<io::Error> for TransferError {
     }
 }
 
+fn check_length(bytes: u64) -> Result<()> {
+    if bytes > MAX_BYTES {
+        return Err(ModelDownloadError::TooLarge);
+    }
+    Ok(())
+}
+
 async fn receive(
     client: &Client,
     url: &str,
@@ -716,8 +723,8 @@ async fn receive(
         }
         _ => return Err(TransferError::Fatal(ModelDownloadError::Network)),
     };
-    if total.is_some_and(|n| n > MAX_BYTES) {
-        return Err(TransferError::Fatal(ModelDownloadError::TooLarge));
+    if let Some(total) = total {
+        check_length(total).map_err(TransferError::Fatal)?;
     }
 
     let mut hash = if size > 0 {
@@ -734,9 +741,7 @@ async fn receive(
         .map_err(|_| TransferError::Fallback)?
     {
         size += chunk.len() as u64;
-        if size > MAX_BYTES {
-            return Err(TransferError::Fatal(ModelDownloadError::TooLarge));
-        }
+        check_length(size).map_err(TransferError::Fatal)?;
         file.write_all(&chunk)?;
         hash.update(&chunk);
         report(size, total);

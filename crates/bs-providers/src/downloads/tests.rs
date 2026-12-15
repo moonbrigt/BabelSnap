@@ -12,6 +12,35 @@ use super::*;
 const ID: &str = "local-qwen25-1.5b";
 const CONTENT: &[u8] = b"GGUF fixture bytes for streaming";
 
+#[test]
+fn every_builtin_download_fits_the_bounded_transfer_limit() {
+    for asset in ModelPoolCatalog::default_assets()
+        .into_iter()
+        .filter(|a| a.is_downloadable())
+    {
+        assert!(
+            check_length(asset.size_bytes.unwrap()).is_ok(),
+            "{}",
+            asset.id
+        );
+    }
+}
+
+#[test]
+fn large_download_and_resume_lengths_remain_bounded() {
+    let (_, end, total) = content_range("bytes 4294967296-7300794111/7300794112").unwrap();
+    assert_eq!(end + 1, total);
+    assert_eq!(total, 7_300_794_112);
+    check_length(total).unwrap();
+    check_length(MAX_BYTES).unwrap();
+    let (_, _, oversized) =
+        content_range(&format!("bytes 4-{MAX_BYTES}/{}", MAX_BYTES + 1)).unwrap();
+    assert!(matches!(
+        check_length(oversized),
+        Err(ModelDownloadError::TooLarge)
+    ));
+}
+
 #[tokio::test]
 async fn rapid_base_manifest_and_idempotent_removal() {
     use bs_core::catalog::{RAPID_BASE_FILES, RAPID_DEFAULT, RAPID_DICTIONARY};

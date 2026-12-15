@@ -3,7 +3,7 @@ use std::rc::Rc;
 use bs_core::{
     CaptureTranslationMode, ModelKind, ModelSource, ModuleBinding, ModuleId, ProviderRegistry,
 };
-use slint::SharedString;
+use slint::{ComponentHandle, SharedString};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -17,6 +17,10 @@ use crate::{
 
 impl Bridge {
     pub(crate) fn bind_pool(self: &Rc<Self>, ui: &MainWindow) {
+        ui.global::<crate::I18n>()
+            .on_model_preview(|editor, endpoint, remote, english| {
+                model_view::preview(&editor, &endpoint, &remote, english)
+            });
         let open = self.listen(|b, ui, (kind, contextual)| {
             let module = if contextual {
                 vm::module(ui.get_active_page())
@@ -288,7 +292,11 @@ impl Bridge {
             return;
         }
         let mut editor = model_view::editor(provider, None, false, english(ui));
-        if let Some(preset) = preset {
+        editor.name = editor.provider_label.clone();
+        if let Some(preset) = preset.or_else(|| model_view::default_preset(&editor, english(ui))) {
+            if !preset.label.is_empty() {
+                editor.name = preset.label;
+            }
             editor.endpoint = preset.endpoint;
             editor.remote = preset.remote;
         }

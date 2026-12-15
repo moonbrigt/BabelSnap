@@ -1,6 +1,9 @@
 import { LineEdit, ScrollView } from "std-widgets.slint";
 
+import { EditorState, PresetItem } from "types.slint";
+
 export global I18n {
+    pure callback model-preview(EditorState, string, string, bool) -> PresetItem;
     in property <bool> english;
     public pure function t(zh: string, en: string) -> string {
         return self.english ? en : zh;

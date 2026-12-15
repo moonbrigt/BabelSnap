@@ -1665,3 +1665,465 @@ async fn translation_delivery_timing() {
         }
     }
 }
+
+#[test]
+fn cloud_editor_and_local_catalog_render_in_the_model_pool() {
+    use crate::{
+        PoolKind,
+        commands::Event,
+        ui_bridge::{Bridge, UiState},
+        ui_events::on_event,
+    };
+    use slint::Model;
+    use std::sync::{Arc, Mutex};
+
+    let clock = TestClock::install();
+    let fixture = super::Fixture::new(false);
+    let ui = MainWindow::new().unwrap();
+    ui.set_cjk_font_family("Microsoft YaHei UI".into());
+    let state = Arc::new(Mutex::new(UiState::default()));
+    let (bus, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let bridge = Bridge::new(&ui, bus, state.clone());
+    bridge.bind(&ui);
+    bridge.bind_pool(&ui);
+    on_event(
+        &ui,
+        &mut state.lock().unwrap(),
+        Event::Snapshot(Box::new(fixture.service.snapshot().unwrap())),
+    );
+    ui.invoke_open_pool(PoolKind::Translation, false);
+    show(&ui);
+    let window = ui.window();
+    let render = |name: &str| {
+        clock.advance(300);
+        let frame = window.take_snapshot().unwrap();
+        if let Some(dir) = std::env::var_os("BS_MODEL_PREVIEW_DIR") {
+            let png = bs_docs::InPlaceImageRenderer::encode_rgba(
+                frame.width(),
+                frame.height(),
+                frame.as_bytes().to_vec(),
+            )
+            .unwrap();
+            std::fs::write(std::path::PathBuf::from(dir).join(name), png).unwrap();
+        }
+    };
+    let local = ui.get_pool_groups().row_data(1).unwrap();
+    assert_eq!(local.rows.iter().filter(|r| r.downloadable).count(), 7);
+    let english = crate::view_model::pool_groups(
+        &fixture.service.snapshot().unwrap(),
+        bs_core::ModelKind::Translation,
+        None,
+        true,
+    );
+    let large: Vec<_> = english
+        .row_data(1)
+        .unwrap()
+        .rows
+        .iter()
+        .filter(|r| r.description.contains("GB RAM"))
+        .collect();
+    assert_eq!(large.len(), 4);
+    assert!(
+        large
+            .iter()
+            .all(|row| row.name.is_ascii() && row.badge.is_ascii())
+    );
+    window.set_size(LogicalSize::new(1040., 1040.));
+    window.take_snapshot().unwrap();
+    window.dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(550., 540.),
+        delta_x: 0.,
+        delta_y: -773.,
+    });
+    render("model-pool-local-zh.png");
+    click(window, 950., 625.);
+    assert!(
+        matches!(commands.try_recv(), Ok(crate::commands::Command::Download(id, false)) if id == "local-hymt-7b")
+    );
+    ui.invoke_create_model();
+    window.set_size(LogicalSize::new(1040., 700.));
+    clock.advance(200);
+    window.take_snapshot().unwrap();
+    click(window, 360., 184.); // DeepSeek
+    clock.advance(100);
+    assert_eq!(ui.get_editor_state().name, "DeepSeek");
+    assert_eq!(ui.get_editor_state().remote, "deepseek-flash");
+    assert!(ui.get_editor_state().id.is_empty());
+    render("model-editor-cloud-zh.png");
+    click(window, 330., 554.); // Testing an unsaved card must not dispatch.
+    assert!(commands.try_recv().is_err());
+    click(window, 370., 364.);
+    window.dispatch_event(WindowEvent::KeyPressed {
+        text: super::KEY.into(),
+    });
+    window.dispatch_event(WindowEvent::KeyReleased {
+        text: super::KEY.into(),
+    });
+    let masked = window.take_snapshot().unwrap();
+    click(window, 952., 364.);
+    let visible = window.take_snapshot().unwrap();
+    // Compare only text pixels, excluding the focus ring and toggle caption.
+    let field = |frame: &SharedPixelBuffer<Rgba8Pixel>| {
+        frame
+            .as_slice()
+            .chunks_exact(frame.width() as usize)
+            .skip(352)
+            .take(23)
+            .flat_map(|row| row[260..530].iter().copied())
+            .collect::<Vec<_>>()
+    };
+    assert!(field(&masked) != field(&visible));
+    click(window, 952., 364.);
+    click(window, 410., 466.); // deepseek-v4-pro
+    click(window, 940., 430.); // Fetch models
+    let crate::commands::Command::Fetch(ticket, draft) = commands.try_recv().unwrap() else {
+        panic!("expected model discovery");
+    };
+    assert_eq!(draft.model_or_region, "deepseek-v4-pro");
+    assert_eq!(draft.endpoint, "https://api.deepseek.com/v1");
+    on_event(
+        &ui,
+        &mut state.lock().unwrap(),
+        Event::Models(
+            ticket,
+            Ok(bs_providers::RemoteModelsResult {
+                ok: true,
+                models: vec!["fetched-model".into()],
+                endpoint: None,
+                error: None,
+            }),
+        ),
+    );
+    clock.advance(200);
+    window.take_snapshot().unwrap();
+    assert_eq!(ui.get_found_models().row_count(), 1);
+    // In-page feedback and the fetched picker shift the controls down.
+    click(window, 400., 540.);
+    key(window, Key::Home);
+    key(window, Key::Return);
+    clock.advance(100);
+    window.take_snapshot().unwrap();
+    click(window, 270., 640.);
+    let crate::commands::Command::SaveModel(chosen) = commands.try_recv().unwrap() else {
+        panic!("expected save");
+    };
+    assert_eq!(chosen.model_or_region, "fetched-model");
+    assert!(chosen.id.is_empty());
+    assert!(chosen.first.as_str() == super::KEY);
+    fixture.service.save_model(chosen).unwrap();
+    on_event(&ui, &mut state.lock().unwrap(), Event::ModelSaved);
+    assert_eq!(ui.get_editor_mode(), crate::EditorMode::List);
+    clock.advance(100);
+    window.take_snapshot().unwrap();
+
+    // A new vendor must not inherit another instance's typed key or replace a custom name.
+    ui.invoke_create_model();
+    clock.advance(100);
+    window.take_snapshot().unwrap();
+    click(window, 690., 122.);
+    control_keys(window, &["a"]);
+    window.dispatch_event(WindowEvent::KeyPressed {
+        text: "Personal".into(),
+    });
+    window.dispatch_event(WindowEvent::KeyReleased {
+        text: "Personal".into(),
+    });
+    click(window, 370., 364.);
+    window.dispatch_event(WindowEvent::KeyPressed {
+        text: super::KEY.into(),
+    });
+    window.dispatch_event(WindowEvent::KeyReleased {
+        text: super::KEY.into(),
+    });
+    click(window, 950., 364.);
+    click(window, 510., 216.); // Claude switches protocols.
+    clock.advance(100);
+    window.take_snapshot().unwrap();
+    click(window, 940., 430.);
+    let crate::commands::Command::Fetch(_, switched) = commands.try_recv().unwrap() else {
+        panic!("expected Claude model discovery");
+    };
+    assert_eq!(switched.provider, "anthropic");
+    assert_eq!(switched.name, "Personal");
+    assert!(switched.first.is_empty() && switched.second.is_empty());
+    ui.global::<crate::I18n>().set_english(true);
+    ui.invoke_change_provider("openai-compatible".into());
+    let silicon = ui
+        .get_preset_groups()
+        .row_data(0)
+        .unwrap()
+        .items
+        .row_data(4)
+        .unwrap();
+    assert_eq!(silicon.label, "SiliconFlow");
+    ui.invoke_apply_preset(silicon);
+    window.set_size(LogicalSize::new(820., 560.));
+    clock.advance(200);
+    let narrow = window.take_snapshot().unwrap();
+    assert_eq!((narrow.width(), narrow.height()), (820, 560));
+
+    window.set_size(LogicalSize::new(1040., 700.));
+    ui.invoke_pool_tab(PoolKind::Ocr);
+    ui.invoke_create_model();
+    ui.invoke_change_provider("cloud-vision-ocr".into());
+    clock.advance(200);
+    window.take_snapshot().unwrap();
+    for (x, y, label, remote) in [
+        (270., 184., "Qwen VL", "qwen-vl-plus"),
+        (475., 184., "GPT-4o Vision", "gpt-4o"),
+        (310., 216., "GPT-4o-mini Vision", "gpt-4o-mini"),
+    ] {
+        click(window, x, y);
+        clock.advance(150);
+        window.take_snapshot().unwrap();
+        let editor = ui.get_editor_state();
+        assert_eq!(editor.name, label);
+        assert_eq!(editor.remote, remote);
+        assert_eq!(
+            crate::model_view::preview(&editor, &editor.endpoint, &editor.remote, true).label,
+            label
+        );
+    }
+}
+
+#[test]
+fn cloud_instances_keep_separate_credentials_and_normalize_before_binding() {
+    use super::{Fixture, draft, open};
+    let fixture = Fixture::new(false);
+    let service = &fixture.service;
+    let entries = [
+        ("openai-compatible", "https://api.openai.com/v1", "OpenAI"),
+        (
+            "openai-compatible",
+            "https://api.deepseek.com/v1/chat/completions/",
+            "DeepSeek",
+        ),
+        (
+            "openai-compatible",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "Gemini",
+        ),
+        (
+            "anthropic",
+            "https://api.anthropic.com/v1/messages",
+            "Claude",
+        ),
+        ("deepl", "https://api-free.deepl.com", "DeepL API"),
+        (
+            "anthropic",
+            "https://relay.example/messages",
+            "Versionless Claude",
+        ),
+        (
+            "openai-compatible",
+            "https://relay.example/chat/completions",
+            "Versionless Chat",
+        ),
+    ];
+    for (index, (provider, raw, name)) in entries.iter().enumerate() {
+        let mut new = draft("", provider, raw, &format!("fixture-{index}"));
+        new.name = if *provider == "deepl" {
+            String::new()
+        } else {
+            (*name).into()
+        };
+        service.save_model(new).unwrap();
+    }
+    let restored = open(&fixture.paths);
+    let snapshot = restored.snapshot().unwrap();
+    let custom: Vec<_> = snapshot
+        .pool
+        .assets()
+        .iter()
+        .filter(|a| !a.is_built_in)
+        .collect();
+    assert_eq!(custom.len(), entries.len());
+    for (index, asset) in custom.iter().enumerate() {
+        assert_eq!(asset.name, entries[index].2);
+        assert!(
+            restored.secrets.resolve_for(asset).unwrap()["apiKey"] == format!("fixture-{index}")
+        );
+        assert!(!snapshot.configured.contains(&asset.provider_key));
+    }
+    assert_eq!(
+        custom[1].endpoint.as_deref(),
+        Some("https://api.deepseek.com/v1")
+    );
+    assert_eq!(
+        custom[3].endpoint.as_deref(),
+        Some("https://api.anthropic.com/v1")
+    );
+    for index in [5, 6] {
+        let asset = custom[index];
+        let editor = crate::model_view::editor(&asset.provider_key, Some(asset), true, false);
+        let url = entries[index].1;
+        assert_eq!(editor.endpoint, url);
+        let preview = crate::model_view::preview(&editor, url, &editor.remote, false);
+        assert_eq!(preview.request_url, url);
+        assert!(preview.retain_secret);
+        restored
+            .save_model(draft(&asset.id, &asset.provider_key, url, ""))
+            .unwrap();
+        assert!(
+            restored
+                .save_model(draft(
+                    &asset.id,
+                    &asset.provider_key,
+                    "https://relay.example",
+                    ""
+                ))
+                .is_err()
+        );
+    }
+    let mut edit = draft(
+        &custom[1].id,
+        "openai-compatible",
+        "https://api.deepseek.com/",
+        "",
+    );
+    edit.name = "Renamed".into();
+    restored.save_model(edit).unwrap();
+    assert!(
+        restored
+            .save_model(draft(
+                &custom[1].id,
+                "openai-compatible",
+                "https://api.openai.com/v1",
+                ""
+            ))
+            .is_err()
+    );
+    let after = restored.snapshot().unwrap();
+    let renamed = after.pool.asset(&custom[1].id).unwrap();
+    assert_eq!(renamed.name, "Renamed");
+    assert!(restored.secrets.resolve_for(renamed).unwrap()["apiKey"] == "fixture-1");
+    assert!(
+        !std::fs::read_to_string(fixture.paths.settings_dir.join("model-pool.json"))
+            .unwrap()
+            .contains("fixture-")
+    );
+}
+
+#[test]
+fn selecting_another_model_clears_the_test_banner_but_keeps_the_fetched_picker() {
+    use super::{Fixture, KEY, draft};
+    use crate::{
+        PoolKind,
+        commands::{Command, Event},
+        ui_bridge::{Bridge, UiState},
+        ui_events::on_event,
+    };
+    use slint::Model;
+    use std::sync::{Arc, Mutex};
+
+    let clock = TestClock::install();
+    let fixture = Fixture::new(false);
+    let mut saved = draft(
+        "openai-compatible",
+        "openai-compatible",
+        "https://api.deepseek.com/v1",
+        KEY,
+    );
+    saved.model_or_region = "deepseek-flash".into();
+    fixture.service.save_model(saved).unwrap();
+    let ui = MainWindow::new().unwrap();
+    let state = Arc::new(Mutex::new(UiState::default()));
+    let (bus, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let bridge = Bridge::new(&ui, bus, state.clone());
+    bridge.bind(&ui);
+    bridge.bind_pool(&ui);
+    let reflect = |event| on_event(&ui, &mut state.lock().unwrap(), event);
+    reflect(Event::Snapshot(Box::new(
+        fixture.service.snapshot().unwrap(),
+    )));
+    ui.invoke_open_pool(PoolKind::Translation, false);
+    show(&ui);
+    let window = ui.window();
+    let frame = || {
+        clock.advance(200);
+        window.take_snapshot().unwrap()
+    };
+    for use_picker in [true, false] {
+        ui.invoke_configure_model("openai-compatible".into());
+        frame();
+        ui.invoke_fetch_models(crate::EditValues {
+            id: "openai-compatible".into(),
+            provider: "openai-compatible".into(),
+            endpoint: "https://api.deepseek.com/v1".into(),
+            ..Default::default()
+        });
+        let Command::Fetch(ticket, _) = commands.try_recv().unwrap() else {
+            panic!("expected fetch")
+        };
+        reflect(Event::Models(
+            ticket,
+            Ok(bs_providers::RemoteModelsResult {
+                ok: true,
+                models: vec!["another-model".into()],
+                endpoint: None,
+                error: None,
+            }),
+        ));
+        frame();
+        ui.invoke_test_model("openai-compatible".into());
+        let Command::Test(ticket, _) = commands.try_recv().unwrap() else {
+            panic!("expected test")
+        };
+        reflect(Event::Test(
+            ticket,
+            Ok(bs_providers::ModelTestResult {
+                ok: true,
+                latency_ms: 23,
+                sample_output: None,
+                error_message: None,
+            }),
+        ));
+        assert!(ui.get_pool_feedback().contains("23 ms"));
+        let tested = frame();
+        let tint = [235, 238, 230];
+        assert!(pixels(&tested, tint, 450..900, 68..105) > 5000);
+        let chip_y = (200..510)
+            .find(|y| pixels(&tested, tint, 253..333, *y..*y + 1) > 55)
+            .unwrap() as f32
+            + 10.;
+        if use_picker {
+            click(window, 400., chip_y + 36.);
+            key(window, Key::Home);
+            key(window, Key::Return);
+        } else {
+            click(window, 400., chip_y);
+        }
+        let changed = frame();
+        assert_eq!(pixels(&changed, tint, 450..900, 68..105), 0);
+        assert_eq!(ui.get_found_models().row_count(), 1);
+        ui.invoke_pool_back();
+        frame();
+    }
+}
+
+#[test]
+fn deepl_default_and_trailing_slash_retain_only_the_free_binding() {
+    use super::{Fixture, KEY, draft};
+    let f = Fixture::new(false);
+    for (url, key) in [
+        ("https://api-free.deepl.com", KEY),
+        ("", ""),
+        ("https://api-free.deepl.com/", ""),
+    ] {
+        f.service
+            .save_model(draft("deepl", "deepl", url, key))
+            .unwrap();
+    }
+    assert!(
+        f.service
+            .save_model(draft("deepl", "deepl", "https://api.deepl.com", ""))
+            .is_err()
+    );
+    let pool = f.service.settings.pool().unwrap();
+    let asset = pool.asset("deepl").unwrap();
+    assert_eq!(
+        asset.endpoint.as_deref(),
+        Some("https://api-free.deepl.com")
+    );
+    assert!(f.service.secrets.resolve_for(asset).unwrap()["apiKey"] == KEY);
+}

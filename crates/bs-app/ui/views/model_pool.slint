@@ -8,6 +8,9 @@ component ModelRow inherits Rectangle {
     in property <bool> testing;
     in property <bool> binding;
     in property <bool> waiting;
+    in property <bool> offer-download;
+    in property <bool> download-busy;
+    callback download(string);
     in property <bool> removable-confirm;
     callback select(string);
     callback explain(string);
@@ -71,7 +74,13 @@ component ModelRow inherits Rectangle {
                 accessible-description: root.item.name + " " + root.item.reason + " " + root.item.status;
                 activated => { root.explain(root.item.name + " · " + root.item.reason); }
             }
-            if root.item.testable: ChoiceButton {
+            if root.offer-download: ActionButton {
+                label: I18n.t("下载", "Download");
+                enabled: !root.waiting && !root.download-busy;
+                accessible-description: root.item.name + " " + root.item.summary;
+                activated => { root.download(root.item.id); }
+            }
+            if root.item.testable && !root.offer-download: ChoiceButton {
                 muted-label: true;
                 label: root.testing ? I18n.t("取消测试", "Cancel test")
                     : root.item.image-test ? I18n.t("验证样图", "Test image") : I18n.t("测试", "Test");
@@ -115,6 +124,8 @@ export component ModelPoolView inherits FocusScope {
     in property <string> testing;
     in property <string> downloading;
     in property <int> download-percent;
+    private property <bool> stale-feedback;
+    changed feedback => { root.stale-feedback = false; }
     private property <string> reason;
     private property <string> confirm-id;
     private property <string> confirm-modules;
@@ -144,7 +155,10 @@ export component ModelPoolView inherits FocusScope {
     callback remove-file(string);
 
     private property <bool> confirm-file;
-    changed mode => { root.confirm-id = ""; root.confirm-file = false; }
+    changed mode => {
+        root.confirm-id = ""; root.confirm-file = false;
+        pool-scroll.content-y = 0px;
+    }
     focus-on-tab-navigation: false;
     focus-on-click: false;
     key-pressed(e) => {
@@ -220,8 +234,8 @@ export component ModelPoolView inherits FocusScope {
             }
             ChoiceButton { label: I18n.t("取消", "Cancel"); activated => { root.confirm-id = ""; } }
         }
-        if root.feedback != "": Rectangle {
-            background: root.feedback-warning ? Palette.warning-fill : Palette.canvas;
+        if root.feedback != "" && !root.stale-feedback: Rectangle {
+            background: root.feedback-warning ? Palette.warning-fill : Palette.tint;
             border-radius: 8px;
             VerticalLayout {
                 padding: 8px;
@@ -266,6 +280,9 @@ export component ModelPoolView inherits FocusScope {
                                     ModelRow {
                                         item: row;
                                         binding: root.binding;
+                                        offer-download: root.kind == PoolKind.translation && row.downloadable && !row.ready;
+                                        download-busy: root.downloading != "";
+                                        download(id) => { root.confirm-id = ""; root.download(id, false); }
                                         testing: root.testing == row.id;
                                         waiting: root.saving || root.testing != "";
                                         removable-confirm: root.confirm-id == row.id;
@@ -292,6 +309,7 @@ export component ModelPoolView inherits FocusScope {
                 }
                 if root.mode == EditorMode.configure || root.mode == EditorMode.create: ModelEditor {
                     editor: root.editor;
+                    modified => { root.stale-feedback = true; }
                     presets: root.presets;
                     providers: root.providers;
                     provider-names: root.provider-names;

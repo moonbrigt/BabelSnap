@@ -281,8 +281,13 @@ impl AppService {
             return Err(CoreError::UnknownProvider.into());
         }
         let local = saved.is_some_and(|asset| asset.source == ModelSource::LocalExternal);
-        let endpoint = normalize_endpoint(&draft.endpoint, descriptor, local)?
-            .ok_or(CoreError::InvalidEndpoint)?;
+        let endpoint = normalize_endpoint(
+            &draft.endpoint,
+            descriptor,
+            local,
+            saved.and_then(|a| a.endpoint.as_deref()),
+        )?
+        .ok_or(CoreError::InvalidEndpoint)?;
         let bound = saved
             .filter(|asset| canonical_endpoint(asset).as_deref() == Some(&endpoint))
             .map(|asset| self.secrets.resolve_for(asset))
@@ -302,7 +307,7 @@ impl AppService {
                 &endpoint,
                 key,
                 draft.kind == ModelKind::Ocr,
-                descriptor.key == "anthropic",
+                descriptor.chat_protocol == Some(bs_core::ChatProtocol::AnthropicMessages),
             )
             .await)
     }
@@ -318,7 +323,12 @@ pub(crate) fn local_provider(kind: ModelKind) -> &'static str {
 fn prepare(mut asset: ModelAsset, draft: &ModelDraft) -> AppResult<ModelAsset> {
     let descriptor = ProviderRegistry::get(&asset.provider_key)?;
     let local = asset.source == ModelSource::LocalExternal;
-    asset.endpoint = normalize_endpoint(&draft.endpoint, descriptor, local)?;
+    asset.endpoint = normalize_endpoint(
+        &draft.endpoint,
+        descriptor,
+        local,
+        asset.endpoint.as_deref(),
+    )?;
     let value = draft.model_or_region.trim();
     if descriptor.uses_remote_model_name && value.is_empty() {
         return Err(AppError::Message("model-name-required"));
@@ -342,40 +352,67 @@ fn prepare(mut asset: ModelAsset, draft: &ModelDraft) -> AppResult<ModelAsset> {
         if name.chars().any(char::is_control) {
             return Err(AppError::Message("invalid-model-value"));
         }
-        asset.name = if name.is_empty() {
+        asset.name = if !name.is_empty() {
+            name.into()
+        } else if descriptor.uses_remote_model_name {
             value.into()
         } else {
-            name.into()
+            bs_core::ModelPoolCatalog::default_assets()
+                .into_iter()
+                .find(|a| a.provider_key == descriptor.key)
+                .ok_or(CoreError::UnknownProvider)?
+                .name
         };
     }
     Ok(asset)
 }
 
-fn normalize_endpoint(
+pub(crate) fn normalize_endpoint(
     raw: &str,
     descriptor: &ProviderDescriptor,
     local: bool,
+    previous: Option<&str>,
 ) -> AppResult<Option<String>> {
-    let raw = raw.trim();
-    let endpoint = if raw.is_empty() {
-        descriptor.default_endpoint
-    } else {
-        Some(raw)
+    let value = match raw.trim() {
+        "" => descriptor.default_endpoint,
+        value => Some(value),
     };
-    match endpoint {
-        Some(value) => Ok(Some(
-            validate_endpoint_url(value, local)?
-                .trim_end_matches('/')
-                .into(),
-        )),
-        None if descriptor.requires_endpoint => Err(CoreError::InvalidEndpoint.into()),
-        None => Ok(None),
+    let Some(value) = value else {
+        return if descriptor.requires_endpoint {
+            Err(CoreError::InvalidEndpoint.into())
+        } else {
+            Ok(None)
+        };
+    };
+    let canonical = endpoint_identity(value, local)?;
+    // Existing endpoints are bases, even when a tenant path resembles an operation.
+    // Re-saving an unchanged address must preserve both the path and its binding.
+    if let Some(protocol) = descriptor.chat_protocol
+        && previous
+            .and_then(|old| endpoint_identity(old, local).ok())
+            .as_ref()
+            != Some(&canonical)
+    {
+        return Ok(Some(bs_providers::http::chat_endpoint(
+            value, local, protocol,
+        )?));
     }
+    Ok(Some(canonical))
+}
+
+pub(crate) fn endpoint_identity(raw: &str, local: bool) -> Result<String, CoreError> {
+    let mut validated = validate_endpoint_url(raw, local)?;
+    // Keep empty trailing path segments distinct in the credential binding.
+    if !validated.ends_with("//") {
+        validated.pop();
+    }
+    Ok(validated)
 }
 
 fn canonical_endpoint(asset: &ModelAsset) -> Option<String> {
-    let endpoint = asset.endpoint.as_deref()?;
-    validate_endpoint_url(endpoint, asset.source == ModelSource::LocalExternal)
-        .ok()
-        .map(|value| value.trim_end_matches('/').into())
+    endpoint_identity(
+        asset.endpoint.as_deref()?,
+        asset.source == ModelSource::LocalExternal,
+    )
+    .ok()
 }
