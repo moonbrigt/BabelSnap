@@ -507,12 +507,16 @@ fn model_row(
         ));
     }
     if let Some(bytes) = asset.size_bytes.filter(|bytes| *bytes > 0) {
-        let divisor = if asset.has_rapid_package() {
-            1_048_576.0
+        if asset.provider_key == "local-gguf" && bytes >= 1_000_000_000 {
+            summary.push_str(&format!(" · {:.2} GB", bytes as f64 / 1_000_000_000.0));
         } else {
-            1_000_000.0
-        };
-        summary.push_str(&format!(" · {:.0} MB", bytes as f64 / divisor));
+            let divisor = if asset.has_rapid_package() {
+                1_048_576.0
+            } else {
+                1_000_000.0
+            };
+            summary.push_str(&format!(" · {:.0} MB", bytes as f64 / divisor));
+        }
     }
     ModelRowItem {
         id: asset.id.as_str().into(),

@@ -41,6 +41,22 @@ pub fn english_builtin(id: &str) -> Option<(&'static str, &'static str)> {
             "Qwen2.5-3B",
             "A larger multilingual model for local translation.",
         ),
+        "local-hymt-7b" => (
+            "HY-MT 1.5 7B",
+            "Tencent translation model for 33 languages. We recommend 8 GB VRAM or 16 GB RAM.",
+        ),
+        "local-qwen3-8b" => (
+            "Qwen3-8B",
+            "Multilingual model for Asian and European languages. We recommend 8 GB VRAM or 16 GB RAM.",
+        ),
+        "local-gemma2-9b" => (
+            "Gemma 2 9B",
+            "For long texts and fluent translation between European languages. We recommend 16 GB RAM.",
+        ),
+        "local-translategemma-12b" => (
+            "TranslateGemma 12B",
+            "Google translation model for 55 languages. We recommend 16–32 GB RAM.",
+        ),
         "openai-compatible" => (
             "OpenAI-compatible API",
             "Use a model that supports Chat Completions.",
@@ -158,6 +174,10 @@ pub fn badge(label: &str, english: bool) -> &str {
         "最快" => "Fastest",
         "多语种" => "Multilingual",
         "轻量" => "Lightweight",
+        "专用高质" => "Specialist",
+        "8B 均衡" => "8B Balanced",
+        "9B 流畅" => "9B Fluent",
+        "12B 旗舰" => "12B Flagship",
         "默认必选" => "Required",
         "默认" => "Default",
         "云端" => "Cloud",

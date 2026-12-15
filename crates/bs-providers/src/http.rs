@@ -169,9 +169,72 @@ pub(crate) fn fixed_url(url: &str) -> Url {
     Url::parse(url).expect("valid static service URL")
 }
 
+// An empty version segment distinguishes an explicit unversioned API root
+// from a bare origin (implicit /v1) and from legacy bases named /messages or
+// /chat/completions. Older editors trimmed all trailing slashes. Keep this
+// distinction in the validated credential binding, never in a request path.
+const UNVERSIONED_ROOT: &str = "//";
+
+/// Normalize new editor input only. Saved paths are already credential boundaries.
+pub fn chat_endpoint(
+    endpoint: &str,
+    local_only: bool,
+    protocol: bs_core::ChatProtocol,
+) -> Result<String, bs_core::CoreError> {
+    let validated = validate_endpoint_url(endpoint, local_only)?;
+    let mut url = Url::parse(&validated).map_err(|_| bs_core::CoreError::InvalidEndpoint)?;
+    let suffix = format!("/{}", protocol.operation());
+    let mut path = url.path().trim_end_matches('/');
+    if path.is_empty() {
+        path = "/v1";
+    } else {
+        while let Some(base) = path.strip_suffix(&suffix) {
+            path = base.trim_end_matches('/');
+        }
+        // A root-level explicit operation is distinct from a bare host (which implies v1).
+        if path.is_empty() {
+            path = UNVERSIONED_ROOT;
+        }
+        while let Some(prefix) = path.strip_suffix("/v1")
+            && prefix.ends_with("/v1")
+        {
+            path = prefix;
+        }
+    }
+    let path = path.to_owned();
+    url.set_path(&path);
+    Ok(url.into())
+}
+
+pub fn chat_request_url(
+    saved: &str,
+    local_only: bool,
+    protocol: bs_core::ChatProtocol,
+) -> Result<Url, ProviderError> {
+    let base = crate::discovery::remote_base(saved, local_only)?;
+    join_url(&base, protocol.operation())
+}
+
 pub(crate) fn join_url(root: &Url, path: &str) -> Result<Url, ProviderError> {
+    if root.path() == UNVERSIONED_ROOT && matches!(path, "models" | "messages" | "chat/completions")
+    {
+        let mut url = root.clone();
+        url.set_path(path);
+        return Ok(url);
+    }
     root.join(path)
         .map_err(|_| bs_core::CoreError::InvalidEndpoint.into())
+}
+
+/// Present the full operation again when reopening an explicit unversioned API.
+pub fn chat_editor_url(saved: &str, protocol: bs_core::ChatProtocol) -> String {
+    if let Ok(mut url) = Url::parse(saved)
+        && url.path() == UNVERSIONED_ROOT
+    {
+        url.set_path(protocol.operation());
+        return url.into();
+    }
+    saved.to_owned()
 }
 
 fn is_loopback(url: &Url) -> bool {
@@ -219,4 +282,148 @@ pub(crate) async fn body_text(response: Response) -> Result<String, ProviderErro
     request_trace().step(Stage::NetworkBody);
     let bytes = bytes?;
     Ok(encoding.decode(&bytes).0.into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_requests_and_model_discovery_share_a_validated_base() {
+        for (raw, expected, operation) in [
+            (
+                "https://api.deepseek.com",
+                "https://api.deepseek.com/v1",
+                "chat/completions",
+            ),
+            (
+                "https://api.deepseek.com/",
+                "https://api.deepseek.com/v1",
+                "chat/completions",
+            ),
+            (
+                "https://api.deepseek.com/v1",
+                "https://api.deepseek.com/v1",
+                "chat/completions",
+            ),
+            (
+                "https://api.deepseek.com/v1/",
+                "https://api.deepseek.com/v1",
+                "chat/completions",
+            ),
+            (
+                "https://api.deepseek.com/v1/chat/completions",
+                "https://api.deepseek.com/v1",
+                "chat/completions",
+            ),
+            (
+                "https://relay.example/v1/v1/chat/completions/chat/completions/",
+                "https://relay.example/v1",
+                "chat/completions",
+            ),
+            (
+                "https://open.bigmodel.cn/api/paas/v4",
+                "https://open.bigmodel.cn/api/paas/v4",
+                "chat/completions",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "chat/completions",
+            ),
+            (
+                "https://api.anthropic.com",
+                "https://api.anthropic.com/v1",
+                "messages",
+            ),
+            (
+                "https://api.anthropic.com/v1/messages",
+                "https://api.anthropic.com/v1",
+                "messages",
+            ),
+            ("https://messages", "https://messages/v1", "messages"),
+            (
+                "http://127.0.0.1:8080/gateway/messages/",
+                "http://127.0.0.1:8080/gateway",
+                "messages",
+            ),
+            (
+                "https://relay.example/tenant/messages",
+                "https://relay.example/tenant/messages",
+                "chat/completions",
+            ),
+            (
+                "https://relay.example/tenant/chat/completions",
+                "https://relay.example/tenant/chat/completions",
+                "messages",
+            ),
+        ] {
+            let protocol = if operation == "messages" {
+                bs_core::ChatProtocol::AnthropicMessages
+            } else {
+                bs_core::ChatProtocol::OpenAiChat
+            };
+            let saved = chat_endpoint(raw, false, protocol).unwrap();
+            assert_eq!(saved, expected);
+            let base = crate::discovery::remote_base(&saved, false).unwrap();
+            assert_eq!(
+                join_url(&base, "models").unwrap().as_str(),
+                format!("{expected}/models")
+            );
+            assert_eq!(
+                chat_request_url(&saved, false, protocol).unwrap().as_str(),
+                format!("{expected}/{operation}")
+            );
+        }
+        for protocol in [
+            bs_core::ChatProtocol::OpenAiChat,
+            bs_core::ChatProtocol::AnthropicMessages,
+        ] {
+            let full = format!("https://relay.example/{}", protocol.operation());
+            let saved = chat_endpoint(&full, false, protocol).unwrap();
+            assert_eq!(super::chat_editor_url(&saved, protocol), full);
+            assert_ne!(
+                bs_core::validate_endpoint_url(&saved, false).unwrap(),
+                bs_core::validate_endpoint_url(&full, false).unwrap()
+            );
+            assert_eq!(
+                chat_request_url(&saved, false, protocol).unwrap().as_str(),
+                full
+            );
+            let base = crate::discovery::remote_base(&saved, false).unwrap();
+            assert_eq!(
+                join_url(&base, "models").unwrap().as_str(),
+                "https://relay.example/models"
+            );
+            let legacy = format!("https://relay.example/tenant/{}", protocol.operation());
+            assert_eq!(
+                chat_request_url(&legacy, false, protocol).unwrap().as_str(),
+                format!("{legacy}/{}", protocol.operation())
+            );
+            let base = crate::discovery::remote_base(&legacy, false).unwrap();
+            assert_eq!(
+                join_url(&base, "models").unwrap().as_str(),
+                format!("{legacy}/models")
+            );
+        }
+        for invalid in [
+            "",
+            "http://remote.example",
+            "file:///tmp",
+            "https://user@example.com",
+            "https://host/?q=1",
+            "http://127.1/v1",
+            "https://host/v1#messages",
+        ] {
+            assert!(chat_endpoint(invalid, false, bs_core::ChatProtocol::OpenAiChat).is_err());
+        }
+        assert!(
+            chat_endpoint(
+                "https://api.deepseek.com",
+                true,
+                bs_core::ChatProtocol::OpenAiChat
+            )
+            .is_err()
+        );
+    }
 }

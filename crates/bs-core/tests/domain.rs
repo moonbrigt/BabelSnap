@@ -38,6 +38,10 @@ fn registry_and_archived_catalog_agree() {
         "local-qwen25-1.5b",
         "local-hymt-1.8b",
         "local-qwen25-3b",
+        "local-hymt-7b",
+        "local-qwen3-8b",
+        "local-gemma2-9b",
+        "local-translategemma-12b",
         "openai-compatible",
         "deepl",
         "aliyun",
@@ -134,6 +138,52 @@ fn registry_and_archived_catalog_agree() {
             .description
             .contains("免费")
     );
+}
+
+#[test]
+fn large_gguf_downloads_pin_revision_size_and_digest() {
+    let pool = ModelPoolState::default();
+    for (id, size, badge, url, digest) in [
+        (
+            "local-hymt-7b",
+            4624649312,
+            "专用高质",
+            "https://huggingface.co/tencent/HY-MT1.5-7B-GGUF/resolve/126325496bc8e3575f1d8615b8ca951d8483f206/HY-MT1.5-7B-Q4_K_M.gguf",
+            "fc87637e4dd29547811a28170770c2ac17725fb7690b7c4aafa4f463c3e77568",
+        ),
+        (
+            "local-qwen3-8b",
+            5027783488,
+            "8B 均衡",
+            "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/7c41481f57cb95916b40956ab2f0b139b296d974/Qwen3-8B-Q4_K_M.gguf",
+            "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
+        ),
+        (
+            "local-gemma2-9b",
+            5761057728,
+            "9B 流畅",
+            "https://huggingface.co/bartowski/gemma-2-9b-it-GGUF/resolve/d731033f3dc4018261fd39896e50984d398b4ac5/gemma-2-9b-it-Q4_K_M.gguf",
+            "13b2a7b4115bbd0900162edcebe476da1ba1fc24e718e8b40d32f6e300f56dfe",
+        ),
+        (
+            "local-translategemma-12b",
+            7300794112,
+            "12B 旗舰",
+            "https://huggingface.co/mradermacher/translategemma-12b-it-GGUF/resolve/41d7c8aa650b26791225ad9d0597e674e680da96/translategemma-12b-it.Q4_K_M.gguf",
+            "b7aac4b4be7ab0c49b6556c29c4467e74313df7f1e95d9f9676bb2adf0afa528",
+        ),
+    ] {
+        let asset = pool.asset(id).unwrap();
+        assert_eq!(asset.source, ModelSource::LocalManaged);
+        assert_eq!(asset.provider_key, "local-gguf");
+        assert_eq!(asset.size_bytes, Some(size));
+        assert_eq!(asset.badge.as_deref(), Some(badge));
+        assert!(asset.description.contains("GB 内存"));
+        let download = asset.download.as_ref().unwrap();
+        assert_eq!(download.primary_url, url);
+        assert_eq!(download.file_name, url.rsplit('/').next().unwrap());
+        assert_eq!(download.sha256, digest);
+    }
 }
 
 #[test]
@@ -381,4 +431,22 @@ fn provider_budgets_cover_utf8_and_percent_encoding() {
     let ascii = "a".repeat(1501);
     let chunks = split_for_translation(&ascii, google.chunk_limit, google.chunk_budget).unwrap();
     assert_eq!(chunks[0].text.len(), 1500);
+}
+
+#[test]
+fn only_chat_providers_declare_chat_operations() {
+    for descriptor in ProviderRegistry::all() {
+        let expected = match descriptor.key {
+            "anthropic" => Some("messages"),
+            "openai-compatible" | "cloud-vision-ocr" => Some("chat/completions"),
+            _ => None,
+        };
+        assert_eq!(
+            descriptor.chat_protocol.map(ChatProtocol::operation),
+            expected,
+            "{}",
+            descriptor.key
+        );
+        assert_eq!(descriptor.supports_remote_model_fetch, expected.is_some());
+    }
 }

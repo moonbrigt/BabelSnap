@@ -102,7 +102,12 @@ impl TranslationAdapter for OpenAi {
     async fn translate(&self, c: &Context<'_>) -> Result<Segment, ProviderError> {
         openai_chat(
             c,
-            c.url("chat/completions")?,
+            c.url(
+                c.descriptor
+                    .chat_protocol
+                    .ok_or(bs_core::CoreError::UnknownProvider)?
+                    .operation(),
+            )?,
             c.model.remote_model_name.as_deref().unwrap_or_default(),
             c.optional_key("apiKey"),
             None,
@@ -139,13 +144,176 @@ async fn openai_chat(
     key: Option<&str>,
     timeout: Option<Duration>,
 ) -> Result<Segment, ProviderError> {
-    let body = hymt_body(c.model, &c.request.target_language, c.text).unwrap_or_else(|| {
-        json!({"model": model, "stream": false, "messages": [
-            {"role": "system", "content": prompt(c)},
-            {"role": "user", "content": c.text}
-        ]})
-    });
-    send_chat(c, url, key, timeout, body).await
+    let body = chat_body(
+        c.model,
+        model,
+        &c.request.source_language,
+        &c.request.target_language,
+        c.text,
+    )?;
+    let mut segment = send_chat(c, url, key, timeout, body).await?;
+    if is_managed_qwen3(c.model) {
+        segment.text = qwen3_translation(&segment.text)?.to_owned();
+    }
+    Ok(segment)
+}
+
+fn chat_body(
+    asset: &bs_core::ModelAsset,
+    model: &str,
+    source: &str,
+    target: &str,
+    text: &str,
+) -> Result<serde_json::Value, ProviderError> {
+    if let Some(body) = hymt_body(asset, target, text) {
+        return Ok(body);
+    }
+    if asset.source == bs_core::ModelSource::LocalManaged {
+        match asset.id.as_str() {
+            bs_core::catalog::TRANSLATEGEMMA_12B => {
+                let target = gemma_language(target)?;
+                let source = match source.trim() {
+                    "" | "auto" => infer_gemma_source(text, target),
+                    specified => gemma_language(specified)?,
+                };
+                // llama.cpp rebuilds the typed content from these template kwargs.
+                return Ok(json!({
+                    "model":model, "stream":false,
+                    "chat_template_kwargs":{"source_lang_code":source,"target_lang_code":target},
+                    "messages":[{"role":"user","content":[{
+                        "type":"text","source_lang_code":source,"target_lang_code":target,"text":text
+                    }]}]
+                }));
+            }
+            bs_core::catalog::GEMMA2_9B => {
+                let input = format!("{}\n\n{text}", translation_prompt(source, target));
+                return Ok(
+                    json!({"model":model, "stream":false, "messages":[{"role":"user","content":input}]}),
+                );
+            }
+            _ => {}
+        }
+    }
+    let mut body = json!({"model": model, "stream": false, "messages": [
+        {"role": "system", "content": translation_prompt(source,target)},
+        {"role": "user", "content": text}
+    ]});
+    configure_qwen3(asset, &mut body);
+    Ok(body)
+}
+
+fn gemma_language(tag: &str) -> Result<&str, ProviderError> {
+    match tag {
+        "zh" | "zh-CN" | "zh-Hans" => Ok("zh-Hans"),
+        "zh-TW" | "zh-Hant" => Ok("zh-Hant"),
+        "en" | "ja" | "ko" | "fr" | "de" | "es" | "ru" => Ok(tag),
+        _ => Err(ProviderError::Validation(
+            "TranslateGemma 不支持此语言，请重新选择".into(),
+        )),
+    }
+}
+
+fn infer_gemma_source(text: &str, target: &str) -> &'static str {
+    let mut han = false;
+    let mut latin = false;
+    for ch in text.chars() {
+        match ch {
+            'ぁ'..='ヿ' | 'ｦ'..='ﾟ' => return "ja",
+            '가'..='힣' | 'ㄱ'..='ㆎ' | 'ᄀ'..='ᇿ' => return "ko",
+            'А'..='я' | 'ё' | 'Ё' => return "ru",
+            '㐀'..='鿿' => han = true,
+            _ if ch.is_ascii_alphabetic() => latin = true,
+            _ => {}
+        }
+    }
+    if han || (!latin && target == "en") {
+        return "zh-Hans";
+    }
+    // Script alone cannot distinguish Latin languages. Prefer explicit language
+    // choices and use common function words only for automatic selection.
+    let mut scores = [0u32; 4];
+    for word in text
+        .split(|ch: char| !ch.is_alphabetic())
+        .filter(|word| !word.is_empty())
+    {
+        match word.to_lowercase().as_str() {
+            "the" | "this" | "is" | "are" | "and" | "you" | "hello" => scores[0] += 1,
+            "le" | "les" | "une" | "des" | "est" | "et" | "vous" | "bonjour" | "merci" => {
+                scores[1] += 1
+            }
+            "der" | "die" | "das" | "ein" | "ist" | "und" | "nicht" | "hallo" | "danke" => {
+                scores[2] += 1
+            }
+            "el" | "los" | "las" | "una" | "es" | "por" | "para" | "hola" | "gracias" => {
+                scores[3] += 1
+            }
+            _ => {}
+        }
+    }
+    let [en, fr, de, es] = scores;
+    if fr > en.max(de).max(es) {
+        "fr"
+    } else if de > en.max(fr).max(es) {
+        "de"
+    } else if es > en.max(fr).max(de) {
+        "es"
+    } else {
+        "en"
+    }
+}
+
+fn is_managed_qwen3(model: &bs_core::ModelAsset) -> bool {
+    model.source == bs_core::ModelSource::LocalManaged && model.id == bs_core::catalog::QWEN3_8B
+}
+
+fn configure_qwen3(model: &bs_core::ModelAsset, body: &mut serde_json::Value) -> bool {
+    let managed = is_managed_qwen3(model);
+    if managed {
+        body["chat_template_kwargs"] = json!({"enable_thinking": false});
+    }
+    managed
+}
+
+fn qwen3_translation(text: &str) -> Result<&str, ProviderError> {
+    let mut thinking = false;
+    let mut output = 0;
+    for (index, _) in text.match_indices('<') {
+        let rest = &text[index + 1..];
+        let trimmed = rest.trim_start();
+        let closing = trimmed.starts_with('/');
+        let name = trimmed.strip_prefix('/').unwrap_or(trimmed).trim_start();
+        // A partial tag at the end is unsafe, even if the stream ended in whitespace.
+        let partial = name.trim_end();
+        if (2..5).contains(&partial.len()) && "think"[..partial.len()].eq_ignore_ascii_case(partial)
+        {
+            return Err(ProviderError::invalid_output());
+        }
+        let Some(tag) = name
+            .get(..5)
+            .filter(|tag| tag.eq_ignore_ascii_case("think"))
+        else {
+            continue;
+        };
+        let tail = &name[tag.len()..];
+        if tail.starts_with(char::is_alphanumeric) {
+            continue;
+        }
+        let Some(after) = tail.trim_start().strip_prefix('>') else {
+            return Err(ProviderError::invalid_output());
+        };
+        if closing != thinking || (!closing && !text[output..index].trim().is_empty()) {
+            return Err(ProviderError::invalid_output());
+        }
+        thinking = !closing;
+        if closing {
+            output = text.len() - after.trim_start().len();
+        }
+    }
+    let text = &text[output..];
+    if thinking || text.trim().is_empty() {
+        return Err(ProviderError::invalid_output());
+    }
+    Ok(text)
 }
 
 pub(crate) async fn image_chat(
@@ -154,7 +322,12 @@ pub(crate) async fn image_chat(
     instruction: &str,
 ) -> Result<Segment, ProviderError> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let url = c.url("chat/completions")?;
+    let url = c.url(
+        c.descriptor
+            .chat_protocol
+            .ok_or(bs_core::CoreError::UnknownProvider)?
+            .operation(),
+    )?;
     // Never send a direct screenshot to a text-only or non-local destination.
     bs_core::validate_endpoint_url(url.as_str(), true)?;
     let body = json!({
@@ -235,7 +408,10 @@ pub(super) struct Anthropic;
 impl TranslationAdapter for Anthropic {
     async fn translate(&self, c: &Context<'_>) -> Result<Segment, ProviderError> {
         let request = c.post(
-            "messages",
+            c.descriptor
+                .chat_protocol
+                .ok_or(bs_core::CoreError::UnknownProvider)?
+                .operation(),
             json!({
                 "model": c.model.remote_model_name, "max_tokens": 4096,
                 "system": prompt(c), "messages": [{"role": "user", "content": c.text}]
@@ -297,7 +473,11 @@ impl TranslationAdapter for Anthropic {
 // HY-MT takes one user turn. Spell out the target instead of passing
 // a language tag in a system message, especially for Chinese scripts.
 fn hymt_body(model: &bs_core::ModelAsset, target: &str, text: &str) -> Option<serde_json::Value> {
-    if model.id != bs_core::catalog::HY_MT || model.source != bs_core::ModelSource::LocalManaged {
+    if !matches!(
+        model.id.as_str(),
+        bs_core::catalog::HY_MT | bs_core::catalog::HY_MT_7B
+    ) || model.source != bs_core::ModelSource::LocalManaged
+    {
         return None;
     }
     let language = match target {
@@ -326,13 +506,16 @@ fn hymt_body(model: &bs_core::ModelAsset, target: &str, text: &str) -> Option<se
 }
 
 fn prompt(c: &Context<'_>) -> String {
-    let source = match c.request.source_language.as_str() {
-        "auto" => "the detected language",
+    translation_prompt(&c.request.source_language, &c.request.target_language)
+}
+
+fn translation_prompt(source: &str, target: &str) -> String {
+    let source = match source {
+        "auto" | "" => "the detected language",
         language => language,
     };
     format!(
-        "Translate the user's text from {source} to {}. Return only the translation and preserve formatting.",
-        c.request.target_language
+        "Translate the user's text from {source} to {target}. Return only the translation and preserve formatting."
     )
 }
 
@@ -440,59 +623,179 @@ impl TranslationAdapter for Azure {
 
 #[cfg(test)]
 mod tests {
-    use super::hymt_body;
-    use bs_core::{ModelPoolCatalog, catalog::HY_MT, registry::TRANSLATION_LANGUAGES};
+    use super::{configure_qwen3, hymt_body, qwen3_translation};
+    use bs_core::{
+        ModelPoolCatalog,
+        catalog::{HY_MT, HY_MT_7B, QWEN3_8B},
+        registry::TRANSLATION_LANGUAGES,
+    };
+
+    #[test]
+    fn managed_models_send_exact_template_payloads() {
+        use bs_core::catalog::{GEMMA2_9B, TRANSLATEGEMMA_12B};
+        use serde_json::json;
+        let pool = bs_core::ModelPoolState::default();
+        let body = |id: &str, source: &str, target: &str, text: &str| {
+            super::chat_body(pool.asset(id).unwrap(), id, source, target, text).unwrap()
+        };
+        assert_eq!(
+            body(HY_MT_7B, "auto", "en", "你好"),
+            json!({
+                "model":HY_MT_7B,"stream":false,"temperature":0,
+                "messages":[{"role":"user","content":"Translate the following segment into English, without additional explanation.\n\n你好"}]
+            })
+        );
+        assert_eq!(
+            body(QWEN3_8B, "auto", "en", "你好"),
+            json!({
+                "model":QWEN3_8B,"stream":false,"chat_template_kwargs":{"enable_thinking":false},
+                "messages":[{"role":"system","content":"Translate the user's text from the detected language to en. Return only the translation and preserve formatting."},
+                {"role":"user","content":"你好"}]
+            })
+        );
+        assert_eq!(
+            body(GEMMA2_9B, "en", "de", "Hello"),
+            json!({
+                "model":GEMMA2_9B,"stream":false,
+                "messages":[{"role":"user","content":"Translate the user's text from en to de. Return only the translation and preserve formatting.\n\nHello"}]
+            })
+        );
+        for (source, target, text, src, tgt) in [
+            ("auto", "en", "你好", "zh-Hans", "en"),
+            ("", "zh-TW", "Hello", "en", "zh-Hant"),
+            ("auto", "zh-CN", "日本語です", "ja", "zh-Hans"),
+            ("auto", "de", "한국어", "ko", "de"),
+            ("auto", "es", "Привет", "ru", "es"),
+            ("zh-Hant", "fr", "繁體", "zh-Hant", "fr"),
+            ("auto", "en", "Bonjour le monde", "fr", "en"),
+            ("auto", "en", "Das ist ein Test", "de", "en"),
+            ("auto", "en", "Hola mundo", "es", "en"),
+            ("auto", "en", "123", "zh-Hans", "en"),
+            ("auto", "ru", "123", "en", "ru"),
+        ] {
+            assert_eq!(
+                body(TRANSLATEGEMMA_12B, source, target, text),
+                json!({
+                    "model":TRANSLATEGEMMA_12B,"stream":false,
+                    "chat_template_kwargs":{"source_lang_code":src,"target_lang_code":tgt},
+                    "messages":[{"role":"user","content":[{"type":"text","source_lang_code":src,"target_lang_code":tgt,"text":text}]}]
+                })
+            );
+        }
+        for tag in &TRANSLATION_LANGUAGES[1..] {
+            assert_eq!(super::gemma_language(tag).unwrap(), *tag);
+        }
+        assert!(super::gemma_language("auto").is_err());
+        let mut other = pool.asset(TRANSLATEGEMMA_12B).unwrap().clone();
+        other.source = bs_core::ModelSource::Cloud;
+        let generic = super::chat_body(&other, "remote", "auto", "en", "你好").unwrap();
+        assert_eq!(generic["messages"][0]["role"], "system");
+        assert!(generic.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn only_managed_qwen3_disables_thinking_and_rejects_incomplete_output() {
+        let mut model = ModelPoolCatalog::default_assets()
+            .into_iter()
+            .find(|m| m.id == QWEN3_8B)
+            .unwrap();
+        let mut body = serde_json::json!({});
+        assert!(configure_qwen3(&model, &mut body));
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        model.source = bs_core::ModelSource::Cloud;
+        let mut other = serde_json::json!({});
+        assert!(!configure_qwen3(&model, &mut other));
+        assert!(other.get("chat_template_kwargs").is_none());
+        assert_eq!(
+            qwen3_translation("  <think>one\ntwo</think>\n<think></think>  译文").unwrap(),
+            "译文"
+        );
+        assert_eq!(
+            qwen3_translation("  plain <b>text</b>").unwrap(),
+            "  plain <b>text</b>"
+        );
+        for good in [
+            "<THINK>x</tHiNk>hello",
+            "<think >x</think > hello",
+            " < think >x< / THINK >hello",
+        ] {
+            assert_eq!(qwen3_translation(good).unwrap(), "hello");
+        }
+        assert_eq!(qwen3_translation("<b>hello</b>").unwrap(), "<b>hello</b>");
+        for bad in [
+            "<think>unfinished",
+            "<think>empty</think> ",
+            "leak</think>text",
+            "<think><think>x</think>y",
+            "partial<think>",
+            "<thin",
+            "</thi",
+            "text<THI",
+            "<think >",
+            "<THINK>broken</think",
+            "<think>nested<Think >oops</think></think>",
+            "x</Think >",
+            "<think attr>y",
+            "<think>one</think><thin",
+            "answer</THI   ",
+            "<thin  ",
+        ] {
+            assert!(qwen3_translation(bad).is_err());
+        }
+    }
 
     #[test]
     fn only_managed_hymt_uses_one_greedy_user_turn_per_target() {
-        let mut model = ModelPoolCatalog::default_assets()
-            .into_iter()
-            .find(|m| m.id == HY_MT)
-            .unwrap();
-        let targets = [
-            ("zh-Hans", "简体中文"),
-            ("zh-Hant", "繁体中文"),
-            ("en", "English"),
-            ("ja", "Japanese"),
-            ("ko", "Korean"),
-            ("fr", "French"),
-            ("de", "German"),
-            ("es", "Spanish"),
-            ("ru", "Russian"),
-        ];
-        assert_eq!(targets.map(|(tag, _)| tag), &TRANSLATION_LANGUAGES[1..]);
-        for (target, name) in targets {
-            let mut instruction = None;
-            for text in [
-                "Save as",
-                "请保留原文格式。仅允许一次。",
-                "Mixed\n한글と日本語",
-            ] {
-                let body = hymt_body(&model, target, text).unwrap();
-                assert_eq!(body["model"], HY_MT);
-                assert_eq!(body["temperature"], 0);
-                assert_eq!(body["stream"], false);
-                let messages = body["messages"].as_array().unwrap();
-                assert_eq!(messages.len(), 1);
-                assert_eq!(messages[0]["role"], "user");
-                let input = messages[0]["content"].as_str().unwrap();
-                let (prefix, segment) = input.split_once("\n\n").unwrap();
-                assert!(prefix.contains(name));
-                assert_eq!(
-                    prefix,
-                    instruction
-                        .get_or_insert_with(|| prefix.to_owned())
-                        .as_str()
-                );
-                assert_eq!(segment, text);
-                assert_eq!(input.matches(text).count(), 1);
+        for id in [HY_MT, HY_MT_7B] {
+            let mut model = ModelPoolCatalog::default_assets()
+                .into_iter()
+                .find(|m| m.id == id)
+                .unwrap();
+            let targets = [
+                ("zh-Hans", "简体中文"),
+                ("zh-Hant", "繁体中文"),
+                ("en", "English"),
+                ("ja", "Japanese"),
+                ("ko", "Korean"),
+                ("fr", "French"),
+                ("de", "German"),
+                ("es", "Spanish"),
+                ("ru", "Russian"),
+            ];
+            assert_eq!(targets.map(|(tag, _)| tag), &TRANSLATION_LANGUAGES[1..]);
+            for (target, name) in targets {
+                let mut instruction = None;
+                for text in [
+                    "Save as",
+                    "请保留原文格式。仅允许一次。",
+                    "Mixed\n한글と日本語",
+                ] {
+                    let body = hymt_body(&model, target, text).unwrap();
+                    assert_eq!(body["model"], id);
+                    assert_eq!(body["temperature"], 0);
+                    assert_eq!(body["stream"], false);
+                    let messages = body["messages"].as_array().unwrap();
+                    assert_eq!(messages.len(), 1);
+                    assert_eq!(messages[0]["role"], "user");
+                    let input = messages[0]["content"].as_str().unwrap();
+                    let (prefix, segment) = input.split_once("\n\n").unwrap();
+                    assert!(prefix.contains(name));
+                    assert_eq!(
+                        prefix,
+                        instruction
+                            .get_or_insert_with(|| prefix.to_owned())
+                            .as_str()
+                    );
+                    assert_eq!(segment, text);
+                    assert_eq!(input.matches(text).count(), 1);
+                }
             }
+            assert!(hymt_body(&model, "auto", "sample").is_none());
+            model.source = bs_core::ModelSource::Cloud;
+            assert!(hymt_body(&model, "en", "sample").is_none());
+            model.source = bs_core::ModelSource::LocalManaged;
+            model.id = "another-model".into();
+            assert!(hymt_body(&model, "en", "sample").is_none());
         }
-        assert!(hymt_body(&model, "auto", "sample").is_none());
-        model.source = bs_core::ModelSource::Cloud;
-        assert!(hymt_body(&model, "en", "sample").is_none());
-        model.source = bs_core::ModelSource::LocalManaged;
-        model.id = "another-model".into();
-        assert!(hymt_body(&model, "en", "sample").is_none());
     }
 }

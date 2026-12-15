@@ -9,6 +9,10 @@ use ModelSource::{Cloud, Free, LocalExternal, LocalManaged};
 pub struct ModelPoolCatalog;
 
 pub const HY_MT: &str = "local-hymt-1.8b";
+pub const HY_MT_7B: &str = "local-hymt-7b";
+pub const QWEN3_8B: &str = "local-qwen3-8b";
+pub const GEMMA2_9B: &str = "local-gemma2-9b";
+pub const TRANSLATEGEMMA_12B: &str = "local-translategemma-12b";
 pub const RAPID_DEFAULT: &str = "rapidocr-default";
 pub const RAPID_V6_MEDIUM: &str = "rapidocr-v6-medium";
 pub const RAPID_V5_SERVER: &str = "rapidocr-v5-server";
@@ -144,8 +148,20 @@ impl ModelPoolCatalog {
             managed("local-qwen25-3b", "Qwen2.5-3B 高质翻译", "更大的通用多语言模型。", 2104932768,
                 hub("Qwen/Qwen2.5-3B-Instruct-GGUF", "7dabda4d13d513e3e842b20f0d435c732f172cbe", "qwen2.5-3b-instruct-q4_k_m.gguf",
                     "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d"), None),
+            managed(HY_MT_7B, "HY-MT 1.5 7B 专用高质翻译", "腾讯混元 7B 专用机器翻译模型（33 语种），精度大幅优于 1.8B；建议 8 GB 显存或 16 GB 内存。", 4624649312,
+                hub("tencent/HY-MT1.5-7B-GGUF", "126325496bc8e3575f1d8615b8ca951d8483f206", "HY-MT1.5-7B-Q4_K_M.gguf",
+                    "fc87637e4dd29547811a28170770c2ac17725fb7690b7c4aafa4f463c3e77568"), Some("专用高质")),
+            managed(QWEN3_8B, "Qwen3-8B 多语种高质翻译", "阿里通义千问 8B 离线模型，中英日韩欧语境理解强；建议 8 GB 显存或 16 GB 内存。", 5027783488,
+                hub("Qwen/Qwen3-8B-GGUF", "7c41481f57cb95916b40956ab2f0b139b296d974", "Qwen3-8B-Q4_K_M.gguf",
+                    "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785"), Some("8B 均衡")),
+            managed(GEMMA2_9B, "Gemma 2 9B 流畅多语翻译", "Google 9B 多语言模型，译文自然流畅，适合长文与欧语互译；建议 16 GB 内存。", 5761057728,
+                hub("bartowski/gemma-2-9b-it-GGUF", "d731033f3dc4018261fd39896e50984d398b4ac5", "gemma-2-9b-it-Q4_K_M.gguf",
+                    "13b2a7b4115bbd0900162edcebe476da1ba1fc24e718e8b40d32f6e300f56dfe"), Some("9B 流畅")),
+            managed(TRANSLATEGEMMA_12B, "TranslateGemma 12B 旗舰专译", "Google 12B 专用翻译大模型（55 语种），本地最高精度档；建议 16–32 GB 内存。", 7300794112,
+                hub("mradermacher/translategemma-12b-it-GGUF", "41d7c8aa650b26791225ad9d0597e674e680da96", "translategemma-12b-it.Q4_K_M.gguf",
+                    "b7aac4b4be7ab0c49b6556c29c4467e74313df7f1e95d9f9676bb2adf0afa528"), Some("12B 旗舰")),
             cloud("openai-compatible", "OpenAI 兼容接口", None, "使用兼容 Chat Completions 的模型，需填个人密钥。"),
-            cloud("deepl", "DeepL API", Some("https://api-free.deepl.com"), "使用 DeepL Free 或 Pro 凭据，需填个人密钥。"),
+            cloud("deepl", "DeepL API", None, "使用 DeepL Free 或 Pro 凭据，需填个人密钥。"),
             cloud("aliyun", "阿里云机器翻译", Some("https://mt.cn-hangzhou.aliyuncs.com"), "阿里云通用版机器翻译，需填个人密钥（官方含每月免费额度）。"),
             cloud("baidu", "百度翻译", Some("https://fanyi-api.baidu.com"), "百度通用文本翻译，需填个人密钥（官方含每月免费额度）。"),
             cloud("volcengine", "火山翻译", Some("https://translate.volcengineapi.com"), "火山引擎机器翻译，需填个人密钥（官方含每月免费额度）。"),
@@ -154,7 +170,7 @@ impl ModelPoolCatalog {
             cloud("niutrans", "小牛翻译 (NiuTrans)", Some("https://api.niutrans.com"), "小牛通用文本翻译，需填个人密钥（官方含每日 20 万字符免费额度）。"),
             cloud("azure-translator", "Azure 翻译", Some("https://api.cognitive.microsofttranslator.com"), "Azure Translator 文本翻译，需填个人密钥。"),
             ModelAsset {
-                remote_model_name: Some("claude-sonnet-4-5".into()),
+                remote_model_name: Some("claude-sonnet-5-5".into()),
                 ..cloud("anthropic", "Anthropic Claude", Some("https://api.anthropic.com"), "通过 Anthropic Messages API 翻译，需填个人密钥。")
             },
             ModelAsset {

@@ -60,7 +60,10 @@ export struct ModelRowItem {
     downloadable: bool,
 }
 export struct ModelGroup { title: string, rows: [ModelRowItem] }
-export struct PresetItem { label: string, provider: string, endpoint: string, remote: string }
+export struct PresetItem {
+    label: string, provider: string, endpoint: string, remote: string,
+    request-url: string, retain-secret: bool, recommendations: [string],
+}
 export struct PresetGroup { items: [PresetItem] }
 export struct ProviderChoice { key: string, label: string }
 export struct EditValues {
@@ -69,6 +72,7 @@ export struct EditValues {
     image-input: bool, image-known: bool,
 }
 export struct EditorState {
+    local-only: bool, provider-label: string,
     offer-image: bool, image-input: bool, image-known: bool,
     id: string,
     provider: string,
@@ -79,9 +83,9 @@ export struct EditorState {
     field1-label: string,
     field2-label: string,
     region-placeholder: string,
-    saved-secret: bool,
+    saved-secret: bool, bound-endpoint: string,
     show-endpoint: bool,
-    uses-remote: bool,
+    chat: bool, uses-remote: bool,
     can-fetch: bool,
     supports-region: bool,
     can-test: bool,

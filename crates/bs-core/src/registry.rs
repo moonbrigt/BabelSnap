@@ -22,7 +22,23 @@ pub struct ProviderCredentialField {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatProtocol {
+    OpenAiChat,
+    AnthropicMessages,
+}
+
+impl ChatProtocol {
+    pub const fn operation(self) -> &'static str {
+        match self {
+            Self::OpenAiChat => "chat/completions",
+            Self::AnthropicMessages => "messages",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderDescriptor {
+    pub chat_protocol: Option<ChatProtocol>,
     pub key: &'static str,
     pub kind: ModelKind,
     pub configurable: bool,
@@ -77,6 +93,7 @@ const fn fixed(key: &'static str, kind: ModelKind, chunk_limit: usize) -> Provid
         chunk_limit,
         configurable: false,
         requires_endpoint: false,
+        chat_protocol: None,
         uses_remote_model_name: false,
         supports_remote_model_fetch: false,
         supports_region: false,
@@ -157,8 +174,10 @@ const fn remote_model(
     key: &'static str,
     kind: ModelKind,
     endpoint: &'static str,
+    protocol: ChatProtocol,
 ) -> ProviderDescriptor {
     ProviderDescriptor {
+        chat_protocol: Some(protocol),
         uses_remote_model_name: true,
         supports_remote_model_fetch: true,
         supports_custom_instance: true,
@@ -191,9 +210,23 @@ const PROVIDERS: &[ProviderDescriptor] = &[
         ..configurable("mtranserver", Translation, &[OPTIONAL_KEY])
     },
     fixed("local-gguf", Translation, 1800),
-    remote_model("openai-compatible", Translation, OPENAI_ENDPOINT),
-    remote_model("anthropic", Translation, "https://api.anthropic.com/v1"),
-    configurable("deepl", Translation, &[API_KEY]),
+    remote_model(
+        "openai-compatible",
+        Translation,
+        OPENAI_ENDPOINT,
+        ChatProtocol::OpenAiChat,
+    ),
+    remote_model(
+        "anthropic",
+        Translation,
+        "https://api.anthropic.com/v1",
+        ChatProtocol::AnthropicMessages,
+    ),
+    ProviderDescriptor {
+        supports_custom_instance: true,
+        default_endpoint: Some("https://api-free.deepl.com"),
+        ..configurable("deepl", Translation, &[API_KEY])
+    },
     configurable("aliyun", Translation, ACCESS_PAIR),
     ProviderDescriptor {
         chunk_limit: 6000,
@@ -228,7 +261,12 @@ const PROVIDERS: &[ProviderDescriptor] = &[
     fixed(crate::catalog::RAPID_V5_SERVER, Ocr, 4500),
     fixed("rapidocr-multilang", Ocr, 4500),
     fixed("windows-native-ocr", Ocr, 4500),
-    remote_model("cloud-vision-ocr", Ocr, OPENAI_ENDPOINT),
+    remote_model(
+        "cloud-vision-ocr",
+        Ocr,
+        OPENAI_ENDPOINT,
+        ChatProtocol::OpenAiChat,
+    ),
     configurable(
         "baidu-ocr",
         Ocr,
