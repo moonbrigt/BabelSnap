@@ -2,7 +2,7 @@ use crate::{PlatformBundle, PlatformError, ScrollInjector};
 use bs_core::{IntPoint, IntRect};
 use std::{cell::Cell, ptr::null_mut};
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT},
+    Foundation::{HWND, POINT, RECT},
     System::LibraryLoader::GetModuleHandleW,
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
@@ -13,11 +13,49 @@ const AUTOMATIC_WHEEL: usize = 0x4253_5748;
 thread_local! {
     static LISTENING: Cell<Option<IntRect>> = const { Cell::new(None) };
     static TAKEN_OVER: Cell<bool> = const { Cell::new(false) };
+    static RELEASE_CURSOR: Cell<bool> = const { Cell::new(false) };
+    static FOREGROUND: Cell<HWND> = const { Cell::new(null_mut()) };
+    static PENDING_WHEEL: Cell<Option<(ScrollTarget, IntPoint)>> = const { Cell::new(None) };
+}
+
+fn automatic_wheel(event: &MSLLHOOKSTRUCT) -> bool {
+    event.flags & LLMHF_INJECTED != 0 && event.dwExtraInfo == AUTOMATIC_WHEEL
 }
 
 fn manual_wheel(region: IntRect, event: &MSLLHOOKSTRUCT) -> bool {
-    region.contains(IntPoint::new(event.pt.x, event.pt.y))
-        && (event.flags & LLMHF_INJECTED == 0 || event.dwExtraInfo != AUTOMATIC_WHEEL)
+    region.contains(IntPoint::new(event.pt.x, event.pt.y)) && !automatic_wheel(event)
+}
+
+// Accept a tagged wheel only at the exact point already approved by the
+// pane and obstruction checks. The hook consumes that permission once.
+fn swallow_wheel(
+    region: IntRect,
+    event: &MSLLHOOKSTRUCT,
+    hit: impl FnOnce(IntPoint) -> HWND,
+    foreground: impl FnOnce() -> HWND,
+    follows_pointer: impl FnOnce() -> bool,
+) -> bool {
+    let automatic = automatic_wheel(event);
+    if automatic {
+        let point = IntPoint::new(event.pt.x, event.pt.y);
+        if let Some((target, approved)) = PENDING_WHEEL.take()
+            && !TAKEN_OVER.get()
+            && point == approved
+            && region.contains(point)
+            && FOREGROUND.with(|history| {
+                let root = hit(point);
+                let focus = target.required_focus(history, foreground(), follows_pointer);
+                target.check_target(root, focus).is_ok()
+            })
+        {
+            return false;
+        }
+    } else if !manual_wheel(region, event) {
+        return false;
+    }
+    TAKEN_OVER.set(true);
+    RELEASE_CURSOR.set(true);
+    automatic
 }
 
 unsafe extern "system" fn wheel_hook(code: i32, message: usize, data: isize) -> isize {
@@ -25,9 +63,10 @@ unsafe extern "system" fn wheel_hook(code: i32, message: usize, data: isize) -> 
         && matches!(message as u32, WM_MOUSEWHEEL | WM_MOUSEHWHEEL)
         && let Some(region) = LISTENING.get()
         // SAFETY: HC_ACTION in WH_MOUSE_LL supplies an MSLLHOOKSTRUCT until return.
-        && manual_wheel(region, unsafe { &*(data as *const MSLLHOOKSTRUCT) })
+        && swallow_wheel(region, unsafe { &*(data as *const MSLLHOOKSTRUCT) },
+            |point| root(hit_window(point)), foreground_root, wheel_follows_pointer)
     {
-        TAKEN_OVER.set(true);
+        return 1;
     }
     unsafe { CallNextHookEx(null_mut(), code, message, data) }
 }
@@ -36,13 +75,14 @@ unsafe extern "system" fn wheel_hook(code: i32, message: usize, data: isize) -> 
 /// Dropped before opening a dialog, returning to manual mode or closing the host.
 pub struct WheelTakeover {
     hook: HHOOK,
-    foreground: Cell<HWND>,
+    cursor: CursorPark,
 }
 impl WheelTakeover {
     pub fn watch(region: IntRect) -> Option<Self> {
         if region.is_empty() || LISTENING.get().is_some() {
             return None;
         }
+        let cursor = CursorPark::new(cursor_position()?);
         let hook = unsafe {
             SetWindowsHookExW(
                 WH_MOUSE_LL,
@@ -55,20 +95,57 @@ impl WheelTakeover {
             return None;
         }
         TAKEN_OVER.set(false);
+        RELEASE_CURSOR.set(false);
+        FOREGROUND.set(foreground_root());
         LISTENING.set(Some(region));
-        Some(Self {
-            hook,
-            foreground: Cell::new(foreground_root()),
-        })
+        Some(Self { hook, cursor })
     }
     pub fn requested(&self) -> bool {
-        TAKEN_OVER.get() || foreground_root() != self.foreground.get()
+        TAKEN_OVER.get() || foreground_root() != FOREGROUND.get()
     }
 
     /// Focus may settle back on the selected pane after the overlay closes.
     /// Once it does, switching away (even to the original app) interrupts.
     pub fn requested_for(&self, target: ScrollTarget) -> bool {
-        TAKEN_OVER.get() || target.switched_away(&self.foreground, foreground_root())
+        if FOREGROUND.with(|history| target.switched_away(history, foreground_root())) {
+            TAKEN_OVER.set(true);
+        }
+        TAKEN_OVER.get()
+    }
+
+    pub fn moved_from(anchor: IntPoint, point: IntPoint) -> bool {
+        let dx = anchor.x.abs_diff(point.x);
+        let dy = anchor.y.abs_diff(point.y);
+        dx > 8 || dy > 8 || dx * dx + dy * dy > 64
+    }
+
+    pub fn pointer_moved(&self) -> bool {
+        self.cursor.check(cursor_position()).is_err()
+    }
+
+    pub fn post_wheel(
+        &self,
+        target: ScrollTarget,
+        point: IntPoint,
+        delta: i32,
+    ) -> Result<(), ScrollWheelError> {
+        target.post_checked(point, delta, || {
+            self.pointer_moved() || self.requested_for(target)
+        })
+    }
+
+    /// A real move needs a separate message-loop turn before the impulse.
+    pub fn park_for_wheel(
+        &self,
+        target: ScrollTarget,
+        point: IntPoint,
+    ) -> Result<bool, ScrollWheelError> {
+        let focus = FOREGROUND.with(|history| {
+            target.required_focus(history, foreground_root(), wheel_follows_pointer)
+        });
+        target.check_target(root(hit_window(point)), focus)?;
+        self.cursor
+            .park(cursor_position(), point, move_and_read_cursor)
     }
 
     /// Use the same foreground history for polling and the final SendInput gate.
@@ -78,16 +155,150 @@ impl WheelTakeover {
         point: IntPoint,
         delta: i32,
     ) -> Result<(), ScrollWheelError> {
-        if TAKEN_OVER.get() {
-            return Err(ScrollWheelError::TargetChanged);
-        }
-        target.inject_with_focus(point, delta, &self.foreground)
+        self.park_for_wheel(target, point)?;
+        self.inject_parked(target, delta, |_| true)
+    }
+
+    pub fn inject_parked(
+        &self,
+        target: ScrollTarget,
+        delta: i32,
+        allowed: impl FnOnce(IntPoint) -> bool,
+    ) -> Result<(), ScrollWheelError> {
+        let actual = self.cursor.checked_target(cursor_position(), allowed)?;
+        target.send_at_cursor(actual, delta)
     }
 }
 impl Drop for WheelTakeover {
     fn drop(&mut self) {
         LISTENING.set(None);
         unsafe { UnhookWindowsHookEx(self.hook) };
+        PENDING_WHEEL.set(None);
+        self.cursor.finish(cursor_position(), set_cursor);
+        TAKEN_OVER.set(false);
+        RELEASE_CURSOR.set(false);
+        FOREGROUND.set(null_mut());
+    }
+}
+
+fn set_cursor(point: IntPoint) -> bool {
+    unsafe { SetCursorPos(point.x, point.y) != 0 }
+}
+
+fn move_and_read_cursor(point: IntPoint) -> Result<IntPoint, ScrollWheelError> {
+    if !set_cursor(point) {
+        return Err(ScrollWheelError::Unavailable);
+    }
+    let actual = cursor_position().ok_or(ScrollWheelError::TargetChanged)?;
+    if WheelTakeover::moved_from(point, actual) {
+        let mut clip = RECT::default();
+        if unsafe { GetClipCursor(&mut clip) } == 0 || !clipped_landing(point, actual, clip) {
+            // Do not reclaim a pointer the user moved during SetCursorPos.
+            return Err(ScrollWheelError::TargetChanged);
+        }
+    }
+    Ok(actual)
+}
+
+fn clipped_landing(point: IntPoint, actual: IntPoint, clip: RECT) -> bool {
+    clip.left < clip.right
+        && clip.top < clip.bottom
+        && actual.x == point.x.clamp(clip.left, clip.right - 1)
+        && actual.y == point.y.clamp(clip.top, clip.bottom - 1)
+}
+
+// The anchor follows successful moves only. Once the user takes the pointer,
+// even a return to the same position must not re-arm restoration.
+struct CursorPark {
+    anchor: Cell<IntPoint>,
+    original: Cell<Option<IntPoint>>,
+    released: Cell<bool>,
+}
+
+impl CursorPark {
+    fn new(start: IntPoint) -> Self {
+        Self {
+            anchor: Cell::new(start),
+            original: Cell::new(None),
+            released: Cell::new(false),
+        }
+    }
+
+    fn check(&self, current: Option<IntPoint>) -> Result<IntPoint, ScrollWheelError> {
+        if !self.released.get()
+            && let Some(point) = current
+            && !WheelTakeover::moved_from(self.anchor.get(), point)
+        {
+            return Ok(point);
+        }
+        self.released.set(true);
+        Err(ScrollWheelError::TargetChanged)
+    }
+
+    fn checked_target(
+        &self,
+        current: Option<IntPoint>,
+        allowed: impl FnOnce(IntPoint) -> bool,
+    ) -> Result<IntPoint, ScrollWheelError> {
+        let actual = self.check(current)?;
+        if self.original.get().is_some()
+            && LISTENING
+                .get()
+                .is_some_and(|region| region.contains(actual))
+            && allowed(actual)
+        {
+            Ok(actual)
+        } else {
+            Err(ScrollWheelError::TargetChanged)
+        }
+    }
+
+    fn park(
+        &self,
+        current: Option<IntPoint>,
+        point: IntPoint,
+        move_to: impl FnOnce(IntPoint) -> Result<IntPoint, ScrollWheelError>,
+    ) -> Result<bool, ScrollWheelError> {
+        let current = self.check(current)?;
+        if self.original.get().is_some() && self.anchor.get() == point {
+            return Ok(false);
+        }
+        let landed = if current == point {
+            current
+        } else {
+            move_to(point).inspect_err(|error| {
+                if *error == ScrollWheelError::TargetChanged {
+                    self.released.set(true);
+                }
+            })?
+        };
+        if self.original.get().is_none() {
+            self.original.set(Some(current));
+        }
+        if WheelTakeover::moved_from(point, landed) {
+            // ClipCursor owns the limit. Keep the actual landing for cleanup,
+            // but never dispatch the requested wheel at this different point.
+            self.anchor.set(landed);
+            return Err(ScrollWheelError::Unavailable);
+        }
+        self.anchor.set(point);
+        Ok(current != landed)
+    }
+
+    fn finish(&self, current: Option<IntPoint>, move_to: impl FnOnce(IntPoint) -> bool) {
+        if RELEASE_CURSOR.get() {
+            self.released.set(true);
+        }
+        self.restore(current, move_to);
+    }
+
+    fn restore(&self, current: Option<IntPoint>, move_to: impl FnOnce(IntPoint) -> bool) {
+        if let Some(original) = self.original.take()
+            && self.check(current).is_ok()
+            && current != Some(original)
+        {
+            move_to(original);
+        }
     }
 }
 
@@ -163,7 +374,21 @@ fn root(window: HWND) -> HWND {
     unsafe { GetAncestor(window, GA_ROOT) }
 }
 
+fn system_wheel_class(name: &str) -> bool {
+    const CHROME: &str = "Chrome_WidgetWin_";
+    name.get(..CHROME.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(CHROME))
+        || name.eq_ignore_ascii_case("MozillaWindowClass")
+        || name.eq_ignore_ascii_case("ApplicationFrameWindow")
+}
+
 impl ScrollTarget {
+    pub fn prefers_system_wheel(self) -> bool {
+        let mut name = [0u16; 256];
+        let len = unsafe { GetClassNameW(self.window, name.as_mut_ptr(), name.len() as i32) };
+        len > 0 && system_wheel_class(&String::from_utf16_lossy(&name[..len as usize]))
+    }
+
     pub fn at(point: IntPoint) -> Option<Self> {
         let root = root(hit_window(point));
         (!root.is_null()).then(|| Self {
@@ -198,15 +423,27 @@ impl ScrollTarget {
         }
     }
 
+    fn check_target(
+        self,
+        hit_root: HWND,
+        foreground_root: Option<HWND>,
+    ) -> Result<(), ScrollWheelError> {
+        if (LISTENING.get().is_some() && TAKEN_OVER.get())
+            || hit_root != self.window
+            || foreground_root.is_some_and(|window| window != self.window)
+        {
+            return Err(ScrollWheelError::TargetChanged);
+        }
+        Ok(())
+    }
+
     fn send(
         self,
         hit_root: HWND,
         foreground_root: Option<HWND>,
         wheel: impl FnOnce() -> bool,
     ) -> Result<(), ScrollWheelError> {
-        if hit_root != self.window || foreground_root.is_some_and(|window| window != self.window) {
-            return Err(ScrollWheelError::TargetChanged);
-        }
+        self.check_target(hit_root, foreground_root)?;
         if wheel() {
             Ok(())
         } else {
@@ -216,9 +453,22 @@ impl ScrollTarget {
 
     /// Post to the child under the capture point without moving the pointer.
     pub fn post_wheel(self, target: IntPoint, delta: i32) -> Result<(), ScrollWheelError> {
+        self.post_checked(target, delta, || false)
+    }
+
+    fn post_checked(
+        self,
+        target: IntPoint,
+        delta: i32,
+        interrupted: impl FnOnce() -> bool,
+    ) -> Result<(), ScrollWheelError> {
         let coordinates = (u32::from(target.y as u16) << 16) | u32::from(target.x as u16);
         let hwnd = hit_window(target);
-        self.send(root(hwnd), None, || unsafe {
+        let hit = root(hwnd);
+        if interrupted() {
+            return Err(ScrollWheelError::TargetChanged);
+        }
+        self.send(hit, None, || unsafe {
             PostMessageW(
                 hwnd,
                 WM_MOUSEWHEEL,
@@ -228,59 +478,37 @@ impl ScrollTarget {
         })
     }
 
-    /// Batch move, wheel and restore so user input cannot interleave.
-    pub fn inject_wheel(self, target: IntPoint, delta: i32) -> Result<(), ScrollWheelError> {
-        self.inject_with_focus(target, delta, &Cell::new(self.initial_foreground))
+    /// A standalone injection owns the cursor for one call only.
+    pub fn inject_wheel(self, point: IntPoint, delta: i32) -> Result<(), ScrollWheelError> {
+        let watch = WheelTakeover::watch(IntRect::new(point.x, point.y, 1, 1))
+            .ok_or(ScrollWheelError::Unavailable)?;
+        watch.inject_wheel(self, point, delta)
     }
 
-    fn inject_with_focus(
-        self,
-        target: IntPoint,
-        delta: i32,
-        foreground: &Cell<HWND>,
-    ) -> Result<(), ScrollWheelError> {
-        let start = cursor_position().ok_or(ScrollWheelError::Unavailable)?;
-        let send = |inputs: &[INPUT]| {
-            // Windows can route wheel input to either the hovered or focused window.
-            self.send(
-                root(hit_window(target)),
-                self.required_focus(foreground, foreground_root(), wheel_follows_pointer),
-                || send_mouse(inputs),
-            )
-        };
+    fn send_at_cursor(self, actual: IntPoint, delta: i32) -> Result<(), ScrollWheelError> {
+        // Recheck the actual hit and focus after parking. Hover popups,
+        // cursor clipping and focus changes can all invalidate a safe probe.
         let mut wheel = mouse(MOUSEEVENTF_WHEEL, 0, 0, delta as u32);
         wheel.Anonymous.mi.dwExtraInfo = AUTOMATIC_WHEEL;
-        if start == target {
-            return send(&[wheel]);
+        let hit = root(hit_window(actual));
+        let focus = FOREGROUND
+            .with(|history| self.required_focus(history, foreground_root(), wheel_follows_pointer));
+        self.check_target(hit, focus)?;
+        if PENDING_WHEEL.get().is_some() {
+            return Err(ScrollWheelError::TargetChanged);
         }
-        let (x, y, w, h) = unsafe {
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                GetSystemMetrics(SM_YVIRTUALSCREEN),
-                GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                GetSystemMetrics(SM_CYVIRTUALSCREEN),
-            )
-        };
-        if w <= 0 || h <= 0 {
-            return Err(ScrollWheelError::Unavailable);
+        PENDING_WHEEL.set(Some((self, actual)));
+        let sent = send_mouse(&[wheel]);
+        if !sent {
+            PENDING_WHEEL.set(None);
         }
-        let position = |p: IntPoint| {
-            let normalize = |offset: i32, size: i32| {
-                let size = i64::from(size);
-                ((i64::from(offset.max(0)) * 65_536 + size - 1) / size).min(65_535) as i32
-            };
-            mouse(
-                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                normalize(p.x - x, w),
-                normalize(p.y - y, h),
-                0,
-            )
-        };
-        let result = send(&[position(target), wheel, position(start)]);
-        if result == Err(ScrollWheelError::Unavailable) && cursor_position() == Some(target) {
-            unsafe { SetCursorPos(start.x, start.y) };
+        if TAKEN_OVER.get() {
+            Err(ScrollWheelError::TargetChanged)
+        } else if !sent {
+            Err(ScrollWheelError::Unavailable)
+        } else {
+            Ok(())
         }
-        result
     }
 }
 
@@ -288,6 +516,288 @@ impl ScrollTarget {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn delivery_hook_rechecks_root_point_foreground_and_takeover_before_passing_one_wheel() {
+        let window = std::ptr::without_provenance_mut(1);
+        let other = std::ptr::without_provenance_mut(2);
+        let target = ScrollTarget {
+            window,
+            initial_foreground: window,
+        };
+        let region = IntRect::new(0, 0, 400, 400);
+        let approved = IntPoint::new(25, 40);
+        LISTENING.set(Some(region));
+        FOREGROUND.set(window);
+        let deliver = |point: IntPoint, hit, focus| {
+            let event = MSLLHOOKSTRUCT {
+                pt: POINT {
+                    x: point.x,
+                    y: point.y,
+                },
+                flags: LLMHF_INJECTED,
+                dwExtraInfo: AUTOMATIC_WHEEL,
+                ..Default::default()
+            };
+            swallow_wheel(
+                region,
+                &event,
+                |p| {
+                    assert_eq!(p, point);
+                    hit
+                },
+                || focus,
+                || true,
+            )
+        };
+        PENDING_WHEEL.set(Some((target, approved)));
+        assert!(!deliver(approved, window, window));
+        assert!(!TAKEN_OVER.get());
+        assert!(!RELEASE_CURSOR.get());
+        assert!(deliver(approved, window, window), "replayed event");
+        for (point, hit, focus, interrupted) in [
+            (approved, other, window, false),
+            (approved, window, other, false),
+            (IntPoint::new(26, 40), window, window, false),
+            (IntPoint::new(-1, 40), other, other, false),
+            (approved, window, window, true),
+        ] {
+            PENDING_WHEEL.set(Some((target, approved)));
+            TAKEN_OVER.set(interrupted);
+            RELEASE_CURSOR.set(false);
+            assert!(deliver(point, hit, focus));
+            assert!(TAKEN_OVER.get());
+            assert!(RELEASE_CURSOR.get());
+            assert!(PENDING_WHEEL.get().is_none());
+        }
+        LISTENING.set(None);
+        FOREGROUND.set(null_mut());
+        TAKEN_OVER.set(false);
+        RELEASE_CURSOR.set(false);
+    }
+
+    #[test]
+    fn manual_hook_passes_user_input_and_keeps_pointer_in_pane_only_on_takeover() {
+        let start = IntPoint::new(700, 10);
+        let point = IntPoint::new(120, 140);
+        let region = IntRect::new(0, 0, 400, 400);
+        for manual in [false, true] {
+            let cursor = CursorPark::new(start);
+            cursor.park(Some(start), point, Ok).unwrap();
+            if manual {
+                let event = MSLLHOOKSTRUCT {
+                    pt: POINT {
+                        x: point.x,
+                        y: point.y,
+                    },
+                    ..Default::default()
+                };
+                assert!(!swallow_wheel(
+                    region,
+                    &event,
+                    |_| panic!("manual hit test"),
+                    || panic!("manual focus test"),
+                    || panic!("manual routing test")
+                ));
+            }
+            assert_eq!(TAKEN_OVER.get(), manual);
+            let mut restored = None;
+            cursor.finish(Some(point), |p| {
+                restored = Some(p);
+                true
+            });
+            assert_eq!(restored, (!manual).then_some(start));
+            assert_eq!(cursor.released.get(), manual);
+            TAKEN_OVER.set(false);
+            RELEASE_CURSOR.set(false);
+        }
+    }
+
+    #[test]
+    fn clipped_success_uses_the_real_landing_only_for_cleanup() {
+        let start = IntPoint::new(25, 30);
+        let requested = IntPoint::new(500, 400);
+        let landed = IntPoint::new(299, 199);
+        let clip = RECT {
+            left: 0,
+            top: 0,
+            right: 300,
+            bottom: 200,
+        };
+        assert!(clipped_landing(requested, landed, clip));
+        assert!(!clipped_landing(requested, IntPoint::new(50, 50), clip));
+        let cursor = CursorPark::new(start);
+        assert_eq!(
+            cursor.park(Some(start), requested, |_| Ok(landed)),
+            Err(ScrollWheelError::Unavailable)
+        );
+        assert_eq!(cursor.check(Some(landed)), Ok(landed));
+        assert_eq!(cursor.anchor.get(), landed);
+        let mut restored = None;
+        cursor.finish(Some(landed), |p| {
+            restored = Some(p);
+            true
+        });
+        assert_eq!(restored, Some(start));
+        let cursor = CursorPark::new(start);
+        cursor.park(Some(start), landed, Ok).unwrap();
+        assert_eq!(
+            cursor.park(Some(landed), requested, |_| Err(
+                ScrollWheelError::TargetChanged
+            )),
+            Err(ScrollWheelError::TargetChanged)
+        );
+        cursor.finish(Some(landed), |_| panic!("restored over user movement"));
+    }
+
+    #[test]
+    fn only_composited_root_classes_prefer_system_wheels() {
+        for name in [
+            "Chrome_WidgetWin_1",
+            "chrome_widgetwin_0",
+            "CHROME_WIDGETWIN_42",
+            "MozillaWindowClass",
+            "mozillawindowclass",
+            "APPLICATIONFRAMEWINDOW",
+        ] {
+            assert!(system_wheel_class(name), "{name}");
+        }
+        for name in [
+            "",
+            "Chrome_WidgetWin",
+            "Chrome_RenderWidgetHostHWND",
+            "Notepad",
+            "OtherMozillaWindowClass",
+            "MozillaWindowClass2",
+            "ApplicationFrameWindowChild",
+        ] {
+            assert!(!system_wheel_class(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn parked_ticks_and_retargeting_restore_the_first_position_once() {
+        let start = IntPoint::new(-380, 20);
+        let first = IntPoint::new(80, 70);
+        let second = IntPoint::new(120, 150);
+        let cursor = CursorPark::new(start);
+        let mut moves = Vec::new();
+        cursor
+            .park(Some(start), first, |p| {
+                moves.push(p);
+                Ok(p)
+            })
+            .unwrap();
+        for _ in 0..12 {
+            assert_eq!(cursor.check(Some(first)), Ok(first));
+            cursor
+                .park(Some(first), first, |_| panic!("moved during a parked tick"))
+                .unwrap();
+        }
+        cursor
+            .park(Some(first), second, |p| {
+                moves.push(p);
+                Ok(p)
+            })
+            .unwrap();
+        let near = IntPoint::new(second.x + 8, second.y);
+        cursor
+            .park(Some(near), second, |_| panic!("fought small jitter"))
+            .unwrap();
+        cursor.restore(Some(near), |p| {
+            moves.push(p);
+            true
+        });
+        cursor.restore(Some(second), |_| panic!("restored twice"));
+        assert_eq!(moves, [first, second, start]);
+    }
+
+    #[test]
+    fn leaving_the_park_cancels_retries_and_never_yanks_the_pointer_back() {
+        let start = IntPoint::new(120, 10);
+        let parked = IntPoint::new(300, 400);
+        for moved in [
+            Some(IntPoint::new(309, 400)),
+            Some(IntPoint::new(306, 406)),
+            Some(start),
+            None,
+        ] {
+            let cursor = CursorPark::new(start);
+            cursor.park(Some(start), parked, Ok).unwrap();
+            assert_eq!(
+                cursor.park(moved, start, |_| panic!("reparked after takeover")),
+                Err(ScrollWheelError::TargetChanged)
+            );
+            cursor.restore(Some(parked), |_| panic!("restored after manual takeover"));
+            let cursor = CursorPark::new(start);
+            cursor.park(Some(start), parked, Ok).unwrap();
+            cursor.restore(moved, |_| panic!("moved between polling and drop"));
+        }
+    }
+
+    #[test]
+    fn jitter_cannot_route_input_outside_the_region_or_active_pane() {
+        let region = IntRect::new(40, 20, 400, 300);
+        let pane = IntRect::new(42, 20, 300, 300);
+        let point = IntPoint::new(43, 40);
+        let cursor = CursorPark::new(point);
+        LISTENING.set(Some(region));
+        assert!(
+            !cursor
+                .park(Some(point), point, |_| panic!("already there"))
+                .unwrap()
+        );
+        for x in [39, 41] {
+            let actual = IntPoint::new(x, 40);
+            assert_eq!(cursor.check(Some(actual)), Ok(actual));
+            assert_eq!(
+                cursor.checked_target(Some(actual), |p| pane.contains(p)),
+                Err(ScrollWheelError::TargetChanged)
+            );
+        }
+        assert_eq!(
+            cursor.checked_target(Some(point), |p| pane.contains(p)),
+            Ok(point)
+        );
+        LISTENING.set(None);
+    }
+
+    #[test]
+    fn failed_park_does_not_claim_the_target_or_move_on_exit() {
+        let start = IntPoint::new(120, 10);
+        let cursor = CursorPark::new(start);
+        let target = IntPoint::new(0, 80);
+        assert_eq!(
+            cursor.park(Some(start), target, |_| Err(ScrollWheelError::Unavailable)),
+            Err(ScrollWheelError::Unavailable)
+        );
+        assert_eq!(cursor.check(Some(start)), Ok(start));
+        cursor.restore(Some(start), |_| panic!("restored without ownership"));
+    }
+
+    #[test]
+    fn manual_wheel_between_poll_and_dispatch_vetoes_both_methods() {
+        let window = std::ptr::without_provenance_mut(1);
+        let target = ScrollTarget {
+            window,
+            initial_foreground: window,
+        };
+        let region = IntRect::new(0, 0, 400, 400);
+        LISTENING.set(Some(region));
+        let event = MSLLHOOKSTRUCT {
+            pt: POINT { x: 20, y: 20 },
+            ..Default::default()
+        };
+        TAKEN_OVER.set(manual_wheel(region, &event));
+        for focus in [None, Some(window)] {
+            assert_eq!(
+                target.send(window, focus, || panic!("sent after takeover")),
+                Err(ScrollWheelError::TargetChanged)
+            );
+        }
+        LISTENING.set(None);
+        TAKEN_OVER.set(false);
+    }
 
     #[test]
     fn takeover_observes_only_wheels_in_the_region_except_our_injected_wheel() {

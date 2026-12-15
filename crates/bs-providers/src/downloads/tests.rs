@@ -42,6 +42,347 @@ fn large_download_and_resume_lengths_remain_bounded() {
 }
 
 #[tokio::test]
+async fn rapid_files_reuse_only_matching_bytes_and_fetch_missing_or_corrupt_files() {
+    let fixture = Fixture::new().await;
+    let directory = fixture.service.rapid_directory();
+    fs::create_dir_all(&directory).unwrap();
+    let source = fixture.asset().download.unwrap();
+    let client = download_client().unwrap();
+    let cancel = CancellationToken::new();
+    let files = bs_core::catalog::RAPID_V6_MEDIUM_FILES;
+    for (i, entry) in files.iter().enumerate() {
+        let path = directory.join(entry.file_name);
+        if i == 1 || i == 2 {
+            fs::write(&path, CONTENT).unwrap();
+        } else if i == 3 {
+            fs::write(&path, vec![0; CONTENT.len()]).unwrap();
+        }
+        let transfer = rapid_package::download_file(
+            &client,
+            &source,
+            CONTENT.len() as u64,
+            &path,
+            &[],
+            &cancel,
+            |_| {},
+        );
+        if i == 1 || i == 2 {
+            // No server reply: any network transfer would time out.
+            timeout(Duration::from_secs(3), transfer)
+                .await
+                .unwrap()
+                .unwrap();
+        } else {
+            let serve = async {
+                let (mut socket, _) = fixture.request("/primary").await;
+                reply(&mut socket, "200 OK", "", CONTENT).await;
+            };
+            let (result, ()) = tokio::join!(transfer, serve);
+            result.unwrap();
+        }
+        assert_eq!(fs::read(path).unwrap(), CONTENT);
+    }
+}
+
+#[tokio::test]
+async fn rapid_download_protects_a_different_import_at_its_managed_destination() {
+    let fixture = Fixture::new().await;
+    let dir = fixture.service.rapid_directory();
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(bs_core::catalog::RAPID_V6_MEDIUM_FILES[2].file_name);
+    let original = vec![42; CONTENT.len()];
+    fs::write(&path, &original).unwrap();
+    let second = ModelDownloadService::new(
+        &fixture.paths,
+        Arc::new(JsonSettingsStore::open(&fixture.paths).unwrap()),
+    );
+    let other = second.import_local_ocr(&path).unwrap();
+    assert_ne!(other.id, RAPID_MULTILANG);
+    let pool = rapid_package::package_pool(&fixture.settings).unwrap();
+    let mut source = fixture.asset().download.unwrap();
+    source.file_name = path.file_name().unwrap().to_str().unwrap().into();
+    let result = rapid_package::download_file(
+        &download_client().unwrap(),
+        &source,
+        CONTENT.len() as u64,
+        &path,
+        pool.assets(),
+        &CancellationToken::new(),
+        |_| {},
+    )
+    .await;
+    assert!(matches!(result, Err(ModelDownloadError::Existing)));
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert_eq!(
+        fixture.settings.pool().unwrap().asset(&other.id).unwrap(),
+        &other
+    );
+}
+
+#[tokio::test]
+async fn deleted_import_can_be_repaired_but_a_reappearing_file_is_protected() {
+    let fixture = Fixture::new().await;
+    let dir = fixture.service.rapid_directory();
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(bs_core::catalog::RAPID_V6_MEDIUM_FILES[2].file_name);
+    let asset = register_extension(&fixture, &path);
+    let source = fixture.asset().download.unwrap();
+    let client = download_client().unwrap();
+    let cancel = CancellationToken::new();
+    for restore in [true, false] {
+        let transfer = rapid_package::download_file(
+            &client,
+            &source,
+            CONTENT.len() as u64,
+            &path,
+            std::slice::from_ref(&asset),
+            &cancel,
+            |_| {},
+        );
+        let serve = async {
+            let (mut socket, _) = fixture.request("/primary").await;
+            if restore {
+                fs::write(&path, b"original").unwrap();
+            }
+            reply(&mut socket, "200 OK", "", CONTENT).await;
+        };
+        let (result, ()) = tokio::join!(transfer, serve);
+        if restore {
+            assert!(matches!(result, Err(ModelDownloadError::Existing)));
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+            fs::remove_file(&path).unwrap();
+        } else {
+            result.unwrap();
+            assert_eq!(fs::read(&path).unwrap(), CONTENT);
+        }
+    }
+}
+
+fn register_extension(fixture: &Fixture, path: &Path) -> ModelAsset {
+    let mut asset = fixture
+        .settings
+        .pool()
+        .unwrap()
+        .asset(RAPID_MULTILANG)
+        .unwrap()
+        .clone();
+    asset.local_file_path = Some(path.into());
+    asset.install_state = ModelInstallState::Imported;
+    fixture
+        .settings
+        .update_pool(|pool| pool.upsert_asset(asset.clone()))
+        .unwrap();
+    asset
+}
+
+#[tokio::test]
+async fn failed_import_verification_persists_error_and_allows_in_place_recovery() {
+    let fixture = Fixture::new().await;
+    let path = fixture.paths.data_root.join("import.onnx");
+    fs::write(&path, b"damaged").unwrap();
+    let asset = register_extension(&fixture, &path);
+    let source = fixture.asset().download.unwrap();
+    let cancel = CancellationToken::new();
+    assert!(matches!(
+        fixture
+            .service
+            .verify_imported(&asset, &source, &cancel)
+            .await,
+        Err(ModelDownloadError::Checksum)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), b"damaged");
+    let pool = JsonSettingsStore::open(&fixture.paths)
+        .unwrap()
+        .pool()
+        .unwrap();
+    let failed = pool.asset(RAPID_MULTILANG).unwrap();
+    assert_eq!(failed.install_state, ModelInstallState::Error);
+    assert_eq!(failed.local_file_path.as_ref(), Some(&path));
+    fs::write(&path, CONTENT).unwrap();
+    assert_eq!(
+        fixture
+            .service
+            .verify_imported(failed, &source, &cancel)
+            .await
+            .unwrap(),
+        Some(path)
+    );
+    assert_eq!(
+        fixture
+            .settings
+            .pool()
+            .unwrap()
+            .asset(RAPID_MULTILANG)
+            .unwrap(),
+        &asset
+    );
+}
+
+#[tokio::test]
+async fn cancelling_import_hash_keeps_registration_and_never_reports_success() {
+    let fixture = Fixture::new().await;
+    let path = fixture.paths.data_root.join("import.onnx");
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+    let asset = register_extension(&fixture, &path);
+    let source = asset.download.as_ref().unwrap();
+    let cancel = CancellationToken::new();
+    let check = fixture.service.verify_imported(&asset, source, &cancel);
+    tokio::pin!(check);
+    tokio::select! {
+        biased;
+        result = &mut check => panic!("unexpected completion: {result:?}"),
+        _ = tokio::task::yield_now() => cancel.cancel(),
+    }
+    assert!(matches!(
+        timeout(Duration::from_secs(1), check).await.unwrap(),
+        Err(ModelDownloadError::Cancelled)
+    ));
+    assert_eq!(
+        fixture
+            .settings
+            .pool()
+            .unwrap()
+            .asset(RAPID_MULTILANG)
+            .unwrap(),
+        &asset
+    );
+    assert_eq!(fs::metadata(path).unwrap().len(), 16 * 1024 * 1024);
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn imported_recognizer_link_is_rejected_even_with_matching_content() {
+    let fixture = Fixture::new().await;
+    let target = fixture.paths.data_root.join("target.onnx");
+    let link = fixture.paths.data_root.join("registered.onnx");
+    fs::write(&target, CONTENT).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&target, &link).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let asset = register_extension(&fixture, &link);
+    assert!(!rapid_recognizer_present(&asset));
+    let source = fixture.asset().download.unwrap();
+    assert!(matches!(
+        fixture
+            .service
+            .verify_imported(&asset, &source, &CancellationToken::new())
+            .await,
+        Err(ModelDownloadError::Existing)
+    ));
+    assert_eq!(fs::read(target).unwrap(), CONTENT);
+    assert!(link.symlink_metadata().unwrap().is_symlink());
+}
+
+#[tokio::test]
+#[ignore = "requires the local RapidOCR base and medium packages"]
+async fn rapid_extension_completes_base_and_preserves_import() {
+    use bs_core::catalog::{
+        RAPID_DEFAULT, RAPID_DIRECTORY, RAPID_V6_MEDIUM, RAPID_V6_MEDIUM_FILES,
+    };
+    let fixture = Fixture::new().await;
+    let source = PathBuf::from(std::env::var_os("BS_TEST_RAPIDOCR_MODELS_DIR").unwrap())
+        .join(RAPID_DIRECTORY);
+    let directory = fixture.service.rapid_directory();
+    fs::create_dir_all(&directory).unwrap();
+    for id in [RAPID_DEFAULT, RAPID_V6_MEDIUM] {
+        for entry in package_files(id).unwrap() {
+            fs::copy(
+                source.join(entry.file_name),
+                directory.join(entry.file_name),
+            )
+            .unwrap();
+        }
+    }
+    let recognizer = directory.join(RAPID_V6_MEDIUM_FILES[2].file_name);
+    for id in [RAPID_MULTILANG, RAPID_V6_MEDIUM] {
+        fixture
+            .service
+            .start_download(id, false)
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let pool = fixture.settings.pool().unwrap();
+    for id in [RAPID_DEFAULT, RAPID_MULTILANG, RAPID_V6_MEDIUM] {
+        assert_eq!(
+            pool.asset(id).unwrap().install_state,
+            ModelInstallState::Ready
+        );
+    }
+    assert_eq!(
+        pool.asset(RAPID_MULTILANG)
+            .unwrap()
+            .local_file_path
+            .as_ref(),
+        Some(&recognizer)
+    );
+    let imported = fixture.paths.data_root.join("imported.onnx");
+    fs::copy(&recognizer, &imported).unwrap();
+    fixture
+        .service
+        .attach_local_file(RAPID_MULTILANG, &imported)
+        .await
+        .unwrap();
+    let before = fixture
+        .settings
+        .pool()
+        .unwrap()
+        .asset(RAPID_MULTILANG)
+        .unwrap()
+        .clone();
+    fixture
+        .service
+        .start_download(RAPID_MULTILANG, false)
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fixture
+            .settings
+            .pool()
+            .unwrap()
+            .asset(RAPID_MULTILANG)
+            .unwrap(),
+        &before
+    );
+    fs::write(&imported, b"changed after import").unwrap();
+    let repair = fixture
+        .service
+        .start_download(RAPID_MULTILANG, false)
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(matches!(repair, Err(ModelDownloadError::Checksum)));
+    let pool = fixture.settings.pool().unwrap();
+    assert_eq!(
+        pool.asset(RAPID_DEFAULT).unwrap().install_state,
+        ModelInstallState::Ready
+    );
+    assert_eq!(
+        pool.asset(RAPID_MULTILANG).unwrap().install_state,
+        ModelInstallState::Error
+    );
+    fixture.service.delete_model(RAPID_MULTILANG).await.unwrap();
+    assert_eq!(fs::read(imported).unwrap(), b"changed after import");
+    assert!(
+        fixture
+            .settings
+            .pool()
+            .unwrap()
+            .asset(RAPID_MULTILANG)
+            .unwrap()
+            .local_file_path
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn rapid_base_manifest_and_idempotent_removal() {
     use bs_core::catalog::{RAPID_BASE_FILES, RAPID_DEFAULT, RAPID_DICTIONARY};
 

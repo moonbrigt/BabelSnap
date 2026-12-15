@@ -1,6 +1,115 @@
 use super::*;
 use bs_core::{ModelPoolCatalog, catalog::RAPID_DEFAULT};
 
+// Generate BS_OCR_FIXTURES with quality/fixtures.py. Use the same pixels for
+// individual labels and a desktop of 12 px labels, without scaling them.
+#[test]
+#[ignore = "requires quality fixtures, local RapidOCR models and ONNX Runtime"]
+fn real_rapidocr_desktop_labels() {
+    let root = PathBuf::from(std::env::var_os("BS_OCR_FIXTURES").unwrap());
+    let models = PathBuf::from(std::env::var_os("BS_TEST_RAPIDOCR_MODELS_DIR").unwrap());
+    let read = |id: &str| {
+        image::open(root.join(format!("{id}.png")))
+            .unwrap()
+            .into_rgba8()
+    };
+    let small = read("I26");
+    let tight = image::imageops::crop_imm(&small, 23, 29, 124, 14).to_image();
+    let mixed = read("I41");
+    let tiles = [small.clone(), read("I27"), read("I28")];
+    let mut desktop = image::RgbaImage::from_pixel(1920, 1080, image::Rgba([250, 250, 250, 255]));
+    let mut expected = Vec::new();
+    for row in 0..8 {
+        for col in 0..3 {
+            let index = (row + col) % 3;
+            let (x, y) = (col * 620 + 20, row * 130 + 12);
+            image::imageops::replace(&mut desktop, &tiles[index], x as i64, y as i64);
+            let labels = [
+                ["Updated 5 minutes ago", "Details available offline"],
+                ["Memory usage: 42 MB", "CPU usage: 12%"],
+                ["选区过小，请重新框选", "按 Esc 退出"],
+            ][index];
+            for (line, label) in labels.into_iter().enumerate() {
+                expected.push(((x + 44) as f64, (y + 35 + 48 * line) as f64, label));
+            }
+        }
+    }
+    for id in [RAPID_DEFAULT, bs_core::catalog::RAPID_V5_SERVER] {
+        let asset = ModelPoolCatalog::default_assets()
+            .into_iter()
+            .find(|a| a.id == id)
+            .unwrap();
+        let files = RapidOcrFiles::for_asset(&models.join("rapidocr"), &asset).unwrap();
+        if id != RAPID_DEFAULT && !files.all_present() {
+            continue;
+        }
+        let mut session = load_session(&files, open_model).unwrap();
+        for (name, pixels, truth) in [
+            (
+                "small",
+                &small,
+                &[
+                    (44., 35., "Updated 5 minutes ago"),
+                    (44., 83., "Details available offline"),
+                ][..],
+            ),
+            ("tight", &tight, &[(20., 7., "Updated 5 minutes ago")][..]),
+            (
+                "mixed",
+                &mixed,
+                &[(50., 40., "设置 ID 为 A-204"), (50., 88., "然后点击 Save")][..],
+            ),
+            ("desktop", &desktop, expected.as_slice()),
+        ] {
+            let frame = CapturedFrame {
+                width: pixels.width(),
+                height: pixels.height(),
+                rgba: pixels.as_raw().clone(),
+            };
+            let start = std::time::Instant::now();
+            let lines = session.recognize_frame(&frame).unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(
+                lines,
+                session
+                    .recognize(&crate::encode_frame(&frame).unwrap())
+                    .unwrap()
+            );
+            for point in lines.iter().flat_map(|line| line.bounds.points) {
+                assert!((0.0..=f64::from(frame.width)).contains(&point.x));
+                assert!((0.0..=f64::from(frame.height)).contains(&point.y));
+            }
+            let mut located = 0;
+            let mut correct = 0;
+            for &(x, y, label) in truth {
+                if let Some(line) = lines.iter().find(|line| {
+                    let (left, top, w, h) = line.bounds.bounding_rect();
+                    (left..=left + w).contains(&x) && (top..=top + h).contains(&y)
+                }) {
+                    located += 1;
+                    correct += usize::from(line.text.replace(' ', "") == label.replace(' ', ""));
+                }
+            }
+            eprintln!(
+                "{id} {name} {elapsed:?} located={located} correct={correct}/{} lines={} {:?}",
+                truth.len(),
+                lines.len(),
+                lines
+                    .iter()
+                    .map(|l| &l.text)
+                    .collect::<std::collections::BTreeSet<_>>()
+            );
+            assert_eq!(
+                lines.len(),
+                truth.len(),
+                "{id} {name}: split or missing lines"
+            );
+            assert_eq!(located, truth.len(), "{id} {name}: misplaced bounds");
+            assert_eq!(correct, truth.len(), "{id} {name}: label text");
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires downloaded RapidOCR models and ONNX Runtime on Windows"]
 fn real_rapidocr_frame_png_and_fixed_batch_match() {

@@ -59,6 +59,7 @@ pub struct AppSnapshot {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ModelFiles {
     pub rapid_missing: BTreeMap<String, Vec<&'static str>>,
+    pub rapid_recognizers: BTreeSet<String>,
     unavailable: BTreeSet<String>,
 }
 
@@ -305,6 +306,15 @@ impl AppService {
             .collect();
         ModelFiles {
             rapid_missing,
+            rapid_recognizers: pool
+                .assets()
+                .iter()
+                .filter(|asset| {
+                    asset.provider_key == RAPID_MULTILANG
+                        && bs_providers::downloads::rapid_recognizer_present(asset)
+                })
+                .map(|asset| asset.id.clone())
+                .collect(),
             unavailable,
         }
     }

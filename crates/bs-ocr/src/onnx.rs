@@ -67,6 +67,12 @@ fn load_session(
         return Err(model_error());
     }
     let (_, detector_dimensions) = dimensions(&detector)?;
+    if [detector_dimensions.0, detector_dimensions.1]
+        .iter()
+        .any(|&side| side > 0 && side % 32 != 0)
+    {
+        return Err(model_error());
+    }
     let (recognizer_dynamic, recognizer_dimensions) = dimensions(&recognizer)?;
     Ok(OnnxSession {
         detector,
@@ -196,19 +202,22 @@ impl OnnxSession {
     }
 
     fn detect(&mut self, image: &RgbImage) -> Result<Vec<OcrQuad>, ProviderError> {
-        let (w, h) = (f64::from(image.width()), f64::from(image.height()));
-        // Changing the sampling grid moves the detected quads in source coordinates.
-        let scale = (736.0 / w.min(h)).min(1536.0 / w.max(h));
-        let multiple = |n: f64| ((n * scale / 32.0).round().max(1.0) * 32.0) as u32;
-        let (fixed_h, fixed_w) = self.detector_dimensions;
-        let det_w = u32::try_from(fixed_w)
-            .ok()
-            .filter(|w| *w != 0)
-            .unwrap_or_else(|| multiple(w));
-        let det_h = u32::try_from(fixed_h)
-            .ok()
-            .filter(|h| *h != 0)
-            .unwrap_or_else(|| multiple(h));
+        let (w, h) = image.dimensions();
+        let (px, py) = detector_padding(w, h);
+        let source = image;
+        let padded;
+        let image = if px == 0 && py == 0 {
+            image
+        } else {
+            padded = RgbImage::from_fn(w + 2 * px, h + 2 * py, |x, y| {
+                *image.get_pixel(
+                    x.saturating_sub(px).min(w - 1),
+                    y.saturating_sub(py).min(h - 1),
+                )
+            });
+            &padded
+        };
+        let (det_w, det_h) = detector_size(image.width(), image.height(), self.detector_dimensions);
         let resized;
         let pixels = if (det_w, det_h) == image.dimensions() {
             image
@@ -233,23 +242,145 @@ impl OnnxSession {
         {
             return Err(inference_error());
         }
-        let mut boxes = detection_boxes(data, width as usize, height as usize, w, h);
-        boxes.sort_by(|a, b| a.points[0].y.total_cmp(&b.points[0].y));
+        let mut boxes = detection_boxes(
+            data,
+            width as usize,
+            height as usize,
+            f64::from(image.width()),
+            f64::from(image.height()),
+        );
+        if px != 0 || py != 0 {
+            boxes.retain_mut(|det| {
+                for p in det.bounds.points.iter_mut().chain(&mut det.raw.points) {
+                    p.x = (p.x - f64::from(px)).clamp(0., f64::from(w));
+                    p.y = (p.y - f64::from(py)).clamp(0., f64::from(h));
+                }
+                let (_, _, width, height) = det.bounds.bounding_rect();
+                width >= 1. && height >= 1.
+            });
+        }
+        boxes.sort_by(|a, b| a.bounds.points[0].y.total_cmp(&b.bounds.points[0].y));
         // Reorder adjacent detections on approximately the same baseline from left to right.
         let mut from = 0;
         while from < boxes.len() {
-            let (_, top, _, height) = boxes[from].bounding_rect();
+            let (_, top, _, height) = boxes[from].bounds.bounding_rect();
             let count = boxes[from + 1..]
                 .iter()
                 .take_while(|quad| {
-                    let (_, y, _, other_height) = quad.bounding_rect();
+                    let (_, y, _, other_height) = quad.bounds.bounding_rect();
                     (y - top).abs() <= height.min(other_height) * 0.35
                 })
                 .count();
-            boxes[from..=from + count].sort_by(|a, b| a.points[0].x.total_cmp(&b.points[0].x));
+            boxes[from..=from + count]
+                .sort_by(|a, b| a.bounds.points[0].x.total_cmp(&b.bounds.points[0].x));
             from += count + 1;
         }
-        Ok(boxes)
+        Ok(join_word_fragments(boxes, source))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Detection {
+    raw: OcrQuad,
+    bounds: OcrQuad,
+}
+
+// DBNet shrinks each word before expansion. Compare consecutive raw components,
+// never the accumulating line, so padding cannot bridge a column gutter.
+fn join_word_fragments(boxes: Vec<Detection>, image: &RgbImage) -> Vec<OcrQuad> {
+    let mut lines: Vec<OcrQuad> = Vec::with_capacity(boxes.len());
+    let mut previous = None;
+    for det in boxes {
+        if let Some(last) = lines.last_mut()
+            && previous.is_some_and(|prev| same_line(prev, det, image))
+        {
+            let (x, y, w, h) = last.bounding_rect();
+            let (u, v, a, b) = det.bounds.bounding_rect();
+            let top = y.min(v);
+            *last = OcrQuad::from_rect(x, top, (x + w).max(u + a) - x, (y + h).max(v + b) - top);
+        } else {
+            lines.push(det.bounds);
+        }
+        previous = Some(det);
+    }
+    lines
+}
+
+fn same_line(left: Detection, right: Detection, image: &RgbImage) -> bool {
+    let (x, y, w, h) = left.raw.bounding_rect();
+    let (u, v, a, b) = right.raw.bounding_rect();
+    let unit = h.min(b);
+    let gap = u - x - w;
+    let horizontal = |det: Detection| {
+        let (_, _, width, height) = det.bounds.bounding_rect();
+        height <= width * 1.5 && (det.raw.points[0].y - det.raw.points[1].y).abs() <= unit * 0.15
+    };
+    if unit <= 0.0
+        || !horizontal(left)
+        || !horizontal(right)
+        || u <= x
+        || u + a <= x + w
+        || gap < -0.6 * unit
+        || gap > 1.6 * unit
+        || (y - v).abs() > 0.3 * unit
+        || (y + h - v - b).abs() > 0.3 * unit
+        || h.max(b) > 1.3 * unit
+    {
+        return false;
+    }
+    if gap <= unit * 0.35 {
+        return true;
+    }
+    // DBNet's raw height is smaller than the glyph height. Allow a word
+    // space up to about one raw height only if ink extends into the gap.
+    // A flat column (including a solid table rule) is not glyph evidence.
+    let top = y.min(v).floor() as u32;
+    let bottom = ((y + h).max(v + b).ceil() as u32).min(image.height());
+    let mut blank = 0;
+    let mut has_ink = false;
+    for col in (x + w).floor() as u32..(u.ceil() as u32).min(image.width()) {
+        let ink = (top..bottom).any(|row| {
+            let pixel = image.get_pixel(col, row);
+            pixel
+                .0
+                .iter()
+                .zip(image.get_pixel(col, top).0)
+                .any(|(&a, b)| a.abs_diff(b) > 48)
+        });
+        has_ink |= ink;
+        blank = if ink { 0 } else { blank + 1 };
+        if f64::from(blank) > 1.1 * unit {
+            return false;
+        }
+    }
+    has_ink
+}
+
+fn detector_size(w: u32, h: u32, (fixed_h, fixed_w): (i64, i64)) -> (u32, u32) {
+    // RapidOCR's min limit only enlarges small inputs. The long side wins
+    // when the two limits conflict, including on very wide desktops.
+    let scale = (736.0 / f64::from(w.min(h)))
+        .max(1.0)
+        .min(2000.0 / f64::from(w.max(h)));
+    let side = |n: u32, fixed: i64| {
+        if fixed > 0 {
+            fixed as u32
+        } else {
+            (f64::from(n) * scale / 32.).round().clamp(1., 64.) as u32 * 32
+        }
+    };
+    (side(w, fixed_w), side(h, fixed_h))
+}
+
+fn detector_padding(w: u32, h: u32) -> (u32, u32) {
+    if h < 30 || w > 8 * h {
+        // Leave enough context that a 12 px label does not fill the detector.
+        let target = w.min(2000).div_ceil(8).max(128);
+        (12, 12.max(target.saturating_sub(h).div_ceil(2)))
+    } else if w < 30 {
+        (12, 12)
+    } else {
+        (0, 0)
     }
 }
 
@@ -361,8 +492,19 @@ fn detection_boxes(
     height: usize,
     image_w: f64,
     image_h: f64,
-) -> Vec<OcrQuad> {
-    let mut mask: Vec<_> = map.iter().map(|&p| p > 0.3).collect();
+) -> Vec<Detection> {
+    // A 2x2 kernel anchored at (1, 1) expands right and down. Keep the
+    // probability map intact for scoring, including the newly covered pixels.
+    let mut mask = vec![false; map.len()];
+    for (i, &p) in map.iter().enumerate() {
+        if p > 0.3 {
+            let right = (i % width + 1 < width) as usize;
+            mask[i..=i + right].fill(true);
+            if i + width < map.len() {
+                mask[i + width..=i + width + right].fill(true);
+            }
+        }
+    }
     let mut component = Vec::new();
     let mut boxes = Vec::new();
     for start in 0..mask.len() {
@@ -405,7 +547,7 @@ fn component_box(
     height: usize,
     image_w: f64,
     image_h: f64,
-) -> Option<OcrQuad> {
+) -> Option<Detection> {
     let xy = |i: usize| ((i % width) as f64, (i / width) as f64);
     let (x, y) = component
         .iter()
@@ -445,18 +587,24 @@ fn component_box(
         return None;
     }
     let margin = 0.5 + (1.6 * w * h) / (2.0 * (w + h));
-    let rect = OcrQuad::from_rect(
-        l - margin,
-        t - margin,
-        r - l + 2.0 * margin,
-        b - t + 2.0 * margin,
-    );
-    Some(OcrQuad {
-        estimated: false,
-        points: rect.points.map(|p| OcrPoint {
-            x: ((p.x * u - p.y * v) * image_w / width as f64).clamp(0.0, image_w),
-            y: ((p.x * v + p.y * u) * image_h / height as f64).clamp(0.0, image_h),
-        }),
+    let project = |margin| {
+        let rect = OcrQuad::from_rect(
+            l - margin,
+            t - margin,
+            r - l + 2.0 * margin,
+            b - t + 2.0 * margin,
+        );
+        OcrQuad {
+            estimated: false,
+            points: rect.points.map(|p| OcrPoint {
+                x: ((p.x * u - p.y * v) * image_w / width as f64).clamp(0.0, image_w),
+                y: ((p.x * v + p.y * u) * image_h / height as f64).clamp(0.0, image_h),
+            }),
+        }
+    };
+    Some(Detection {
+        raw: project(0.5),
+        bounds: project(margin),
     })
 }
 
@@ -465,6 +613,97 @@ mod tests {
     use super::*;
 
     const LIB_NAME: &str = "onnxruntime.dll";
+
+    #[test]
+    fn detector_preserves_desktops_and_bounds_both_axes() {
+        for (w, h, expected) in [
+            (1920, 1080, (1920, 1088)),
+            (736, 736, (736, 736)),
+            (320, 240, (992, 736)),
+            (3840, 2160, (2016, 1120)),
+            (1, 16384, (32, 2016)),
+            (16384, 1, (2016, 32)),
+        ] {
+            assert_eq!(detector_size(w, h, (-1, -1)), expected);
+        }
+        assert_eq!(detector_size(1920, 1080, (640, 960)), (960, 640));
+        assert_eq!(detector_padding(1920, 1080), (0, 0));
+        assert!(detector_padding(1600, 40).1 >= 80);
+    }
+
+    #[test]
+    fn joins_close_words_but_preserves_columns_and_other_rows() {
+        let image = RgbImage::new(180, 120);
+        let join = |quads: Vec<OcrQuad>| {
+            join_word_fragments(
+                quads
+                    .into_iter()
+                    .map(|q| Detection { raw: q, bounds: q })
+                    .collect(),
+                &image,
+            )
+        };
+        let word = OcrQuad::from_rect(0., 0., 30., 12.);
+        let next = OcrQuad::from_rect(33., 0., 20., 12.);
+        let overlap = OcrQuad::from_rect(25., 0., 20., 12.);
+        assert_eq!(
+            join(vec![word, overlap]),
+            [OcrQuad::from_rect(0., 0., 45., 12.)]
+        );
+        let column = OcrQuad::from_rect(65., 0., 20., 12.);
+        let lower = OcrQuad::from_rect(86., 7., 20., 12.);
+        assert_eq!(
+            join(vec![word, next, column, lower]),
+            [OcrQuad::from_rect(0., 0., 53., 12.), column, lower]
+        );
+    }
+
+    #[test]
+    fn adjacent_vertical_columns_and_compact_cells_remain_separate() {
+        let image = RgbImage::new(200, 120);
+        for gap in [20., 30., 40.] {
+            let left = OcrQuad::from_rect(0., 0., 20., 100.);
+            let right = OcrQuad::from_rect(20. + gap, 0., 20., 100.);
+            assert_eq!(
+                join_word_fragments(
+                    [left, right]
+                        .map(|q| Detection { raw: q, bounds: q })
+                        .to_vec(),
+                    &image
+                ),
+                [left, right]
+            );
+        }
+        let cell = |x| Detection {
+            raw: OcrQuad::from_rect(x, 10., 40., 9.),
+            bounds: OcrQuad::from_rect(x - 6., 4., 52., 21.),
+        };
+        for gap in [5., 10., 20.] {
+            let cells = [cell(10.), cell(50. + gap)];
+            assert_eq!(
+                join_word_fragments(cells.to_vec(), &image),
+                cells.map(|cell| cell.bounds)
+            );
+        }
+        assert_eq!(
+            join_word_fragments(vec![cell(10.), cell(52.)], &image).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn dilation_bridges_thin_strokes_and_scores_original_pixels() {
+        let mut map = vec![0.; 8 * 4];
+        for y in 0..3 {
+            map[y * 8..y * 8 + 2].fill(1.);
+            map[y * 8 + 3..y * 8 + 5].fill(1.);
+        }
+        assert_eq!(detection_boxes(&map, 8, 4, 8., 4.).len(), 1);
+        for p in &mut map {
+            *p *= 0.9;
+        }
+        assert!(detection_boxes(&map, 8, 4, 8., 4.).is_empty());
+    }
 
     #[test]
     fn ctc_maximum_preserves_finite_total_order_and_last_tie() {

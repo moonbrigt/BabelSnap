@@ -267,7 +267,7 @@ fn repeated_rows_and_horizontal_page_motion_never_extend_the_document() {
 fn rolling_back_past_the_origin_then_returning_appends_only_unseen_rows() {
     let first = frame(70, 0);
     let mut session = ScrollSession::new(FrameView::rgba(W, H, &first), 1000, false).unwrap();
-    for (offset, height) in [(106, 196), (58, 196), (85, 196), (126, 216)] {
+    for (offset, height) in [(106, 196), (58, 208), (85, 208), (126, 228)] {
         let f = frame(offset, 0);
         assert!(matches!(
             session.append_frame(FrameView::rgba(W, H, &f)),
@@ -280,8 +280,8 @@ fn rolling_back_past_the_origin_then_returning_appends_only_unseen_rows() {
         .iter()
         .flat_map(|s| s.pixels_rgba.iter().copied())
         .collect();
-    for y in 15..216 - 12 {
-        assert_eq!(bytes[((y * W + 51) * 4) as usize], gray(51, y + 70));
+    for y in 15..228 - 12 {
+        assert_eq!(bytes[((y * W + 51) * 4) as usize], gray(51, y + 58));
     }
 }
 

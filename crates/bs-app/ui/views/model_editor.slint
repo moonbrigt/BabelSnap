@@ -448,12 +448,18 @@ export component ModelFileEditor inherits Card {
     callback import-file(string, string);
     callback remove-file(string);
     in-out property <bool> confirm-remove;
+    private property <bool> failed-import: root.editor.id == "rapidocr-multilang"
+        && !root.editor.installed && root.editor.local-file != "";
 
     VerticalLayout {
         padding: Metrics.card-inset;
         spacing: 12px;
         SectionTitle { text: root.editor.name; }
-        if root.editor.installed && root.editor.local-file != "": Hint { text: root.editor.local-file; }
+        if (root.editor.installed || root.failed-import) && root.editor.local-file != "": Hint {
+            text: root.editor.local-file;
+            min-width: 0px;
+            wrap: char-wrap;
+        }
         if root.editor.package && !root.downloading: VerticalLayout {
             spacing: 4px;
             Hint {
@@ -470,13 +476,13 @@ export component ModelFileEditor inherits Card {
         HorizontalLayout {
             spacing: 7px;
             alignment: start;
-            if root.editor.id != "" && (!root.editor.installed || root.editor.package) && !root.downloading && !root.confirm-remove: ActionButton {
-                label: root.editor.installed ? I18n.t("校验并补齐", "Verify and repair") : I18n.t("下载", "Download");
+            if root.editor.id != "" && (!root.editor.installed || root.editor.package || root.editor.id == "rapidocr-multilang") && !root.downloading && !root.confirm-remove: ActionButton {
+                label: root.editor.installed || root.failed-import ? I18n.t("校验并补齐", "Verify and repair") : I18n.t("下载", "Download");
                 primary: true;
                 enabled: !root.saving;
                 activated => { root.download(root.editor.id, false); }
             }
-            if root.editor.mirror && !root.editor.installed && !root.downloading: ActionButton {
+            if root.editor.mirror && !root.editor.installed && !root.failed-import && !root.downloading: ActionButton {
                 label: I18n.t("使用镜像", "Use mirror");
                 activated => { root.download(root.editor.id, true); }
             }
@@ -484,8 +490,9 @@ export component ModelFileEditor inherits Card {
                 label: I18n.t("取消下载", "Cancel download");
                 activated => { root.cancel(); }
             }
-            if (root.editor.installed || root.editor.package) && !root.downloading: ActionButton {
-                label: root.confirm-remove ? I18n.t("确认移除", "Confirm removal") : I18n.t("移除模型文件", "Remove model file");
+            if (root.editor.installed || root.editor.package || root.failed-import) && !root.downloading: ActionButton {
+                label: root.confirm-remove ? I18n.t("确认移除", "Confirm removal")
+                    : root.failed-import ? I18n.t("解除关联", "Unlink file") : I18n.t("移除模型文件", "Remove model file");
                 danger: true;
                 enabled: !root.saving;
                 activated => {

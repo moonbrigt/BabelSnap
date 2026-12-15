@@ -175,35 +175,13 @@ struct SourceInk {
     height: f32,
     emphasized: bool,
     line_count: usize,
+    backdrop: Backdrop,
 }
 
-impl SourceInk {
-    fn body_height(self, neighbors: &[Option<Self>]) -> f32 {
-        // Descenders can make two lines of the same font appear several
-        // pixels apart in size. Only borrow from a nearby aligned peer.
-        let own = self.rect;
-        let h = own.bottom - own.top;
-        let mut preferred = self.height;
-        for neighbor in neighbors.iter().flatten() {
-            let other = neighbor.rect;
-            let other_h = other.bottom - other.top;
-            let shorter = h.min(other_h);
-            let gap = own
-                .top
-                .max(other.top)
-                .checked_sub(own.bottom.min(other.bottom));
-            if self.background == neighbor.background
-                && self.emphasized == neighbor.emphasized
-                && self.line_count == neighbor.line_count
-                && h.abs_diff(other_h) <= shorter / 4
-                && own.left.abs_diff(other.left) <= shorter / 4
-                && gap.is_some_and(|gap| gap <= h.max(other_h))
-            {
-                preferred = preferred.max(neighbor.height.min(h as f32));
-            }
-        }
-        preferred
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backdrop {
+    FlatFill,
+    RoundedCard,
 }
 
 impl Rect {
@@ -241,7 +219,7 @@ impl Rect {
             rows.clone().find(|&y| ink_row(y)),
             rows.rev().find(|&y| ink_row(y)),
         ) {
-            (Some(first), Some(last)) => ((last - first + 1) as f32).max(height * 0.65),
+            (Some(first), Some(last)) => ((last - first + 1) as f32).max(height * 0.70),
             _ => height,
         }
     }
@@ -277,7 +255,7 @@ impl Rect {
             .find(|&x| {
                 (self.top..self.bottom).any(|y| {
                     let p = image.get_pixel(x, y);
-                    (0..4).any(|c| p[c].abs_diff(bg[c]) > 8)
+                    p[3] != 255 || (0..3).any(|c| p[c].abs_diff(bg[c]) > 8)
                 })
             })
             .unwrap_or(limit);
@@ -314,7 +292,7 @@ impl Rect {
             .find(|&y| {
                 (self.left..self.right).any(|x| {
                     let p = image.get_pixel(x, y);
-                    (0..4).any(|c| p[c].abs_diff(bg[c]) > 8)
+                    p[3] != 255 || (0..3).any(|c| p[c].abs_diff(bg[c]) > 8)
                 })
             })
             .unwrap_or(limit);
@@ -589,6 +567,7 @@ impl Layout {
             Self::ink_ratio(text),
             (rect.bottom - rect.top) as f32,
             0.,
+            1,
         )
         .unwrap()
     }
@@ -599,6 +578,7 @@ impl Layout {
         ink_ratio: f32,
         source_height: f32,
         min_ink: f32,
+        source_rows: usize,
     ) -> Option<Self> {
         let width = (rect.right - rect.left) as f32;
         let height = (rect.bottom - rect.top) as f32;
@@ -609,21 +589,37 @@ impl Layout {
         if minimum * ink_ratio < min_ink {
             minimum = minimum.next_up();
         }
-        if minimum > target {
+        if minimum > target.next_up() {
             return None;
         }
         for step in 0..=(target - minimum).ceil() as u32 {
             let size = (target - step as f32).max(minimum);
             let ink_height = size * ink_ratio;
-            let line_step = (ink_height * 1.20).ceil();
-            let capacity = 1 + ((height - ink_height).max(0.) / line_step) as usize;
-            let (rows, complete) = Self::wrap(text, width, size, capacity);
-            if complete && ink_height <= height {
-                return Some(Self {
-                    size,
-                    rows,
-                    line_step,
-                });
+            if ink_height > height {
+                continue;
+            }
+            // Tighten leading before shrinking text. Small pixel sizes
+            // often round to the same capacity, so avoid rewrapping them.
+            let mut tried = 0;
+            for leading in [1.20, 1.12, 1.08] {
+                let line_step = (ink_height * leading).ceil();
+                let mut capacity = 1 + ((height - ink_height) / line_step) as usize;
+                // Extra rows beyond the source need normal leading.
+                if tried > 0 {
+                    capacity = capacity.min(source_rows);
+                }
+                if capacity <= tried {
+                    continue;
+                }
+                tried = capacity;
+                let (rows, complete) = Self::wrap(text, width, size, capacity);
+                if complete {
+                    return Some(Self {
+                        size,
+                        rows,
+                        line_step,
+                    });
+                }
             }
         }
         None
@@ -711,48 +707,33 @@ impl Layout {
         }
     }
 
-    fn draw(
-        self,
-        text: &[Character],
-        image: &mut RgbaImage,
-        rect: Rect,
-        background: Rgba<u8>,
-        masks: &[Rect],
-    ) -> bool {
-        enum GlyphInk {
-            Outline(ab_glyph::OutlinedGlyph),
-            Bitmap { ch: char, x: i32, y: i32, side: i32 },
-        }
+    fn rasterize(&self, text: &[Character], rect: Rect) -> Option<Raster> {
         let size = self.size;
         let mut placed = Vec::new();
         let (mut top, mut bottom) = (i32::MAX, i32::MIN);
         // Align the *ink* to the pixel grid. Rounding the baseline instead
         // adds a spurious row when ascent and descent are both fractional.
         let ascent = text.iter().map(|g| -g.ink.min.y * size).fold(0., f32::max);
-        for (row, range) in self.rows.into_iter().enumerate() {
+        for (row, range) in self.rows.iter().cloned().enumerate() {
             let baseline = ascent.fract() + row as f32 * self.line_step;
             let row_text = &text[range];
             let mut x = rect.left as f32 - RowWidth::measure(row_text, size).left.floor();
             for g in row_text {
                 if !g.ch.is_whitespace() {
                     if let Some((font, id)) = &g.outline {
-                        if let Some(glyph) =
-                            font.outline_glyph(id.with_scale_and_position(size, point(x, baseline)))
-                        {
-                            let bounds = glyph.px_bounds();
-                            if bounds.min.x < rect.left as f32 || bounds.max.x > rect.right as f32 {
-                                return false;
-                            }
-                            top = top.min(bounds.min.y as i32);
-                            bottom = bottom.max(bounds.max.y as i32);
-                            placed.push(GlyphInk::Outline(glyph));
-                        } else {
-                            return false;
+                        let glyph = font
+                            .outline_glyph(id.with_scale_and_position(size, point(x, baseline)))?;
+                        let bounds = glyph.px_bounds();
+                        if bounds.min.x < rect.left as f32 || bounds.max.x > rect.right as f32 {
+                            return None;
                         }
+                        top = top.min(bounds.min.y as i32);
+                        bottom = bottom.max(bounds.max.y as i32);
+                        placed.push(GlyphInk::Outline(glyph));
                     } else {
                         let side = (size * 0.75).max(1.) as i32;
                         if BASIC_FONTS.get(g.ch).is_none() || x as i32 + side > rect.right as i32 {
-                            return false;
+                            return None;
                         }
                         let y = baseline.round() as i32 - side;
                         top = top.min(y);
@@ -772,26 +753,64 @@ impl Layout {
         // fit before touching even one original pixel, including on failure
         // to find the glyph for the final character.
         if placed.is_empty() || bottom - top > (rect.bottom - rect.top) as i32 {
-            return false;
+            return None;
         }
         let shift = (rect.top as i32 + rect.bottom as i32 - top - bottom) / 2;
-        // Erase only the source boxes. A paragraph's gaps and margins are
-        // reserved for new ink and never receive a solid mask.
-        for mask in masks {
-            for y in mask.top..mask.bottom {
-                for x in mask.left..mask.right {
-                    image.put_pixel(x, y, background);
-                }
-            }
+        Some(Raster { placed, shift })
+    }
+}
+
+enum GlyphInk {
+    Outline(ab_glyph::OutlinedGlyph),
+    Bitmap { ch: char, x: i32, y: i32, side: i32 },
+}
+
+struct Raster {
+    placed: Vec<GlyphInk>,
+    shift: i32,
+}
+
+// On a sub-8px strike, a destination pixel spans 8 units on each axis
+// and each source bit spans 'side' units. Integrate every covered bit so
+// that even the last row of a bitmap contributes to the result.
+fn bitmap_coverage(bitmap: &[u8; 8], dx: i32, dy: i32, side: i32) -> f32 {
+    let set = |x: i32, y: i32| bitmap[(y / side) as usize] & (1_u8 << (x / side)) != 0;
+    if side >= 8 {
+        return f32::from(set(dx * 8, dy * 8));
+    }
+    let mut hits = 0;
+    for y in dy * 8..dy * 8 + 8 {
+        for x in dx * 8..dx * 8 + 8 {
+            hits += u8::from(set(x, y));
         }
+    }
+    f32::from(hits) / 64.
+}
+
+impl Raster {
+    fn draw(self, image: &mut RgbaImage, rect: Rect, background: Rgba<u8>) {
+        let Self { placed, shift } = self;
         let dark = Rgba([17, 24, 39, 255]);
         let light = Rgba([249, 250, 251, 255]);
-        let ink = if (luminance(background) + 0.05).powi(2)
-            >= (luminance(dark) + 0.05) * (luminance(light) + 0.05)
-        {
+        let level = luminance(background) + 0.05;
+        let ink = if level / (luminance(dark) + 0.05) >= 4.5 {
             dark
-        } else {
+        } else if (luminance(light) + 0.05) / level >= 4.5 {
             light
+        } else if level / 0.05 >= 4.5 {
+            Rgba([0, 0, 0, 255])
+        } else {
+            Rgba([255; 4])
+        };
+        let mut blend = |px, py, coverage: f32| {
+            if coverage > 0. && rect.contains(px, py) {
+                let pixel = image.get_pixel_mut(px as u32, py as u32);
+                for ch in 0..3 {
+                    pixel[ch] = (f32::from(pixel[ch]) * (1. - coverage)
+                        + f32::from(ink[ch]) * coverage)
+                        .round() as u8;
+                }
+            }
         };
         for glyph in placed {
             match glyph {
@@ -800,14 +819,7 @@ impl Layout {
                     glyph.draw(|dx, dy, coverage| {
                         let px = bounds.min.x as i32 + dx as i32;
                         let py = bounds.min.y as i32 + dy as i32 + shift;
-                        if rect.contains(px, py) {
-                            let pixel = image.get_pixel_mut(px as u32, py as u32);
-                            for ch in 0..3 {
-                                pixel[ch] = (f32::from(pixel[ch]) * (1. - coverage)
-                                    + f32::from(ink[ch]) * coverage)
-                                    .round() as u8;
-                            }
-                        }
+                        blend(px, py, coverage);
                     });
                 }
                 GlyphInk::Bitmap { ch, x, y, side } => {
@@ -817,17 +829,12 @@ impl Layout {
                     for dy in 0..side {
                         for dx in 0..side {
                             let (px, py) = (x + dx, y + dy + shift);
-                            if rect.contains(px, py)
-                                && bitmap[(dy * 8 / side) as usize] & (1 << (dx * 8 / side)) != 0
-                            {
-                                image.put_pixel(px as u32, py as u32, ink);
-                            }
+                            blend(px, py, bitmap_coverage(&bitmap, dx, dy, side));
                         }
                     }
                 }
             }
         }
-        true
     }
 }
 

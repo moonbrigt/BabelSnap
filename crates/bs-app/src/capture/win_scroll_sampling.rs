@@ -274,14 +274,22 @@ fn append(session: &mut ScrollSession, frame: &Frame) -> Result<Sample> {
         return Ok(Sample::Unchanged);
     };
     let before = session.total_height();
+    let position = session.position();
     match session.append_frame(view(frame)) {
         Ok(_) if session.at_limit() => Ok(Sample::Limit),
-        Ok(ScrollMatchOutcome::Matched {
-            seam_in_prev,
-            seam_in_next,
-            ..
-        }) if seam_in_prev < seam_in_next => Ok(Sample::Reverse),
-        Ok(ScrollMatchOutcome::Matched { .. }) if session.total_height() == before => {
+        // Recovery seams are relative to a historical anchor. Compare with
+        // the last live view, including prepends that rebase both origins to 0.
+        Ok(_)
+            if session.position() < position
+                || (session.total_height() > before && session.last_growth_at_head()) =>
+        {
+            Ok(Sample::Reverse)
+        }
+        Ok(outcome)
+            if session.total_height() == before
+                && (session.position() != position
+                    || matches!(outcome, ScrollMatchOutcome::Matched { .. })) =>
+        {
             Ok(Sample::AlreadyCaptured)
         }
         Ok(outcome) => Ok(Sample::Frame(outcome)),
@@ -438,6 +446,109 @@ impl Drop for Sampling {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn historical_stationary_frames_report_motion_in_both_directions() {
+        let page: Vec<_> = (0..500u32)
+            .flat_map(|y| {
+                (0..80u32).flat_map(move |x| {
+                    let n = y.wrapping_mul(0x9e37_79b9) ^ x.wrapping_mul(0x85eb_ca6b);
+                    if (75..100).contains(&y) {
+                        [255; 4]
+                    } else {
+                        [n as u8, (n >> 8) as u8, (n >> 16) as u8, 255]
+                    }
+                })
+            })
+            .collect();
+        let mut state =
+            ScrollSession::new(bs_core::FrameView::rgba(80, 100, &page), 900, false).unwrap();
+        let mut sample = |y: usize| {
+            append(
+                &mut state,
+                &Frame {
+                    at: Instant::now(),
+                    pixels: Some(Arc::new(CapturedFrame {
+                        width: 80,
+                        height: 100,
+                        rgba: page[y * 320..(y + 100) * 320].to_vec(),
+                    })),
+                    final_frame: false,
+                },
+            )
+            .unwrap()
+        };
+        for y in (50..=400).step_by(50) {
+            assert!(matches!(
+                sample(y),
+                Sample::Frame(ScrollMatchOutcome::Matched { .. })
+            ));
+        }
+        assert!(matches!(sample(0), Sample::Reverse));
+        assert!(matches!(sample(75), Sample::AlreadyCaptured));
+        assert!(matches!(sample(0), Sample::Reverse));
+        assert!(matches!(
+            sample(0),
+            Sample::Frame(ScrollMatchOutcome::Stationary)
+        ));
+        assert_eq!(state.stationary_streak(), 1);
+    }
+
+    #[test]
+    fn upward_growth_reports_progress_but_hands_automatic_wheels_to_manual() {
+        use super::super::{IntPoint, Mode, WheelCycle, wheel::Action};
+        let page: Vec<_> = (0..240u8)
+            .flat_map(|y| {
+                (0..96u8).flat_map(move |x| [y, x.wrapping_mul(47) ^ y, y.wrapping_mul(39), 255])
+            })
+            .collect();
+        let frame = |y: usize| Frame {
+            at: Instant::now(),
+            pixels: Some(Arc::new(CapturedFrame {
+                width: 96,
+                height: 80,
+                rgba: page[y * 384..(y + 80) * 384].to_vec(),
+            })),
+            final_frame: false,
+        };
+        let mut state =
+            ScrollSession::new(view(frame(48).pixels.as_ref().unwrap()), 300, false).unwrap();
+        let mut wheel = WheelCycle::new(vec![IntPoint::new(40, 40)]);
+        assert!(matches!(
+            wheel.advance(Instant::now(), 80, 80, false),
+            Action::Wheel(..)
+        ));
+        let up = frame(0);
+        let sample = append(&mut state, &up).unwrap();
+        assert!(matches!(sample, Sample::Reverse));
+        assert_eq!((state.total_height(), state.content_revision()), (128, 1));
+        for mut mode in [
+            Mode::Manual,
+            Mode::NoOverlap,
+            Mode::Bottom,
+            Mode::Unavailable,
+        ] {
+            mode.accepted(sample, true);
+            assert_eq!(mode, Mode::Manual);
+        }
+        let mut mode = Mode::Automatic { gap: true };
+        mode.accepted(sample, true);
+        assert_eq!(mode, Mode::Automatic { gap: false });
+        wheel.observe(up.at, sample);
+        assert_eq!(
+            wheel.advance(Instant::now(), 128, 80, false),
+            Action::Manual
+        );
+        for y in [48, 96, 144] {
+            append(&mut state, &frame(y)).unwrap();
+        }
+        // The head anchor sees +12, but the user moved up from 144.
+        assert!(matches!(
+            append(&mut state, &frame(12)),
+            Ok(Sample::Reverse)
+        ));
+        assert_eq!(state.position(), 12);
+    }
 
     #[test]
     fn either_spawn_failure_preserves_every_row_and_releases_the_other_worker() {

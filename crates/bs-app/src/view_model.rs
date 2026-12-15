@@ -482,7 +482,20 @@ fn model_row(
 ) -> ModelRowItem {
     let descriptor = ProviderRegistry::find(&asset.provider_key);
     let ready = snapshot.model_ready(asset);
+    let needs_base = asset.provider_key == bs_core::catalog::RAPID_MULTILANG
+        && !ready
+        && matches!(
+            asset.install_state,
+            ModelInstallState::Ready | ModelInstallState::Imported
+        )
+        && snapshot.model_files.rapid_recognizers.contains(&asset.id)
+        && snapshot
+            .model_files
+            .rapid_missing
+            .get(bs_core::catalog::RAPID_DEFAULT)
+            .is_some_and(|files| !files.is_empty());
     let status = match asset.install_state {
+        _ if needs_base => tr(english, "需先安装基础包", "Needs base package"),
         ModelInstallState::Downloading => tr(english, "下载中", "Downloading"),
         ModelInstallState::Error => tr(english, "安装失败", "Install failed"),
         ModelInstallState::Imported if ready => tr(english, "已导入", "Imported"),
@@ -527,12 +540,17 @@ fn model_row(
         status: status.into(),
         ready,
         selectable: ready,
-        reason: SharedString::default(),
+        reason: if needs_base {
+            tr(english, "需先安装 RapidOCR 离线基础包，或改用独立的高精度包。", "Install the RapidOCR base package first, or use the standalone high-accuracy package.").into()
+        } else {
+            SharedString::default()
+        },
         image_test: false,
         current: ready && Some(asset.id.as_str()) == active_id,
         needs_confirmation,
         configurable: descriptor.is_some_and(|_| ProviderRegistry::is_configurable(asset)),
-        testable: descriptor.is_some(),
+        testable: descriptor.is_some()
+            && (asset.provider_key != bs_core::catalog::RAPID_MULTILANG || ready),
         removable: !asset.is_built_in && !asset.is_mandatory,
         removal_modules: snapshot
             .pool

@@ -26,6 +26,26 @@ use bs_core::catalog::{RAPID_MULTILANG, rapid_package as package_files};
 
 mod rapid_package;
 
+// A registered path can be replaced outside the app after import.
+fn regular_file(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    metadata.is_file() && !metadata.is_symlink()
+}
+
+pub fn rapid_recognizer_present(asset: &ModelAsset) -> bool {
+    asset.local_file_path.as_ref().is_some_and(|path| {
+        path.symlink_metadata()
+            .is_ok_and(|meta| regular_file(&meta) && meta.len() > 0)
+    })
+}
+
 const MAX_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 
 #[cfg(test)]
@@ -162,12 +182,21 @@ impl ModelDownloadService {
         Ok(tokio::spawn(async move {
             let mut job = job;
             let (result, terminal) = match single {
+                Some((source, path)) if model.id == RAPID_MULTILANG => {
+                    service
+                        .download_rapid_package(
+                            &model,
+                            Some((&source, &path, prefer_mirror)),
+                            cancel,
+                        )
+                        .await
+                }
                 Some((source, path)) => {
                     service
                         .run(&model, &source, &path, prefer_mirror, cancel)
                         .await
                 }
-                None => service.download_rapid_package(&model, cancel).await,
+                None => service.download_rapid_package(&model, None, cancel).await,
             };
             job.terminal = Some(terminal);
             result
@@ -259,6 +288,8 @@ impl ModelDownloadService {
     }
 
     pub fn import_local_ocr(&self, path: &Path) -> Result<ModelAsset> {
+        // Serialize new path claims with the package writer's ownership check.
+        let _lock = lock_file(&self.rapid_directory().join("package"))?;
         self.import(path, "", "rapidocr-multilang", ModelKind::Ocr)
     }
 
@@ -273,7 +304,8 @@ impl ModelDownloadService {
             let package_lock = lock_file(&directory.join("package"))?;
             return tokio::task::spawn_blocking(move || {
                 let _lock = package_lock;
-                if rapid_package::import(&directory, &path, files)? {
+                let pool = rapid_package::package_pool(&settings)?;
+                if rapid_package::import(&directory, &path, files, pool.assets())? {
                     set_download_state(&settings, &model, ModelInstallState::Ready, None)?;
                 }
                 Ok(())
@@ -287,6 +319,9 @@ impl ModelDownloadService {
         } else {
             lock_file(&destination)?
         };
+        if model.kind == ModelKind::Ocr && !regular_file(&path.symlink_metadata()?) {
+            return Err(ModelDownloadError::InvalidOnnx);
+        }
         let (path, _) = validate_import(path, model.kind)?;
         if model.kind == ModelKind::Ocr {
             let mut file = tokio::fs::File::open(&path).await?;

@@ -10,6 +10,7 @@ use super::{
 };
 
 const MAX_BATCH: usize = 4;
+const MAX_RETRIES: usize = 8;
 const MAX_WIDTH: u32 = 2048;
 const BATCH_BUDGET: usize = 12 * 1024 * 1024;
 const CLASSIFIER_WIDTH: u32 = 160;
@@ -71,6 +72,20 @@ impl LineModels {
         image: &RgbImage,
         boxes: Vec<OcrQuad>,
     ) -> Result<Vec<OcrLine>, ProviderError> {
+        let mut lines: Vec<_> = self
+            .recognize_once(image, boxes)?
+            .into_iter()
+            .flatten()
+            .collect();
+        retry_uncertain(&mut lines, |bounds| self.recognize_once(image, bounds));
+        Ok(lines)
+    }
+
+    fn recognize_once(
+        &mut self,
+        image: &RgbImage,
+        boxes: Vec<OcrQuad>,
+    ) -> Result<Vec<Option<OcrLine>>, ProviderError> {
         let mut ordered = vec![None; boxes.len()];
         let mut crops: Vec<_> = boxes
             .into_iter()
@@ -83,7 +98,7 @@ impl LineModels {
         for bucket in crops.chunk_by(|a, b| a.tensor_width == b.tensor_width) {
             self.recognize_bucket(image, bucket, &mut ordered)?;
         }
-        Ok(ordered.into_iter().flatten().collect())
+        Ok(ordered)
     }
 
     fn orient(&mut self, crops: &mut [RgbImage]) -> Result<(), ProviderError> {
@@ -224,6 +239,54 @@ impl LineModels {
     }
 }
 
+// Reuse the first pass's width buckets and batch budget. Keep the original
+// coordinates and all first-pass results if the optional pass fails.
+fn retry_uncertain(
+    lines: &mut [OcrLine],
+    recognize: impl FnOnce(Vec<OcrQuad>) -> Result<Vec<Option<OcrLine>>, ProviderError>,
+) {
+    let mut candidates: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let bounds = alternate_crop(line)?;
+            line.text.chars().filter(|c| c.is_alphanumeric()).nth(1)?;
+            Some((i, bounds, line.confidence?))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    candidates.sort_by(|a, b| a.2.total_cmp(&b.2));
+    candidates.truncate(MAX_RETRIES);
+    let Ok(results) = recognize(candidates.iter().map(|&(_, bounds, _)| bounds).collect()) else {
+        return;
+    };
+    for ((i, _, _), result) in candidates.into_iter().zip(results) {
+        if let Some(candidate) = result
+            && candidate.confidence > lines[i].confidence
+        {
+            lines[i].text = candidate.text;
+            lines[i].confidence = candidate.confidence;
+        }
+    }
+}
+
+fn alternate_crop(line: &OcrLine) -> Option<OcrQuad> {
+    let (x, y, w, h) = line.bounds.bounding_rect();
+    let tilt = (line.bounds.points[0].y - line.bounds.points[1].y).abs();
+    if line.confidence? >= 0.96 || !(20.0..=48.0).contains(&h) || w < h || tilt > 2.0 {
+        return None;
+    }
+    // Remove slight baseline jitter on level UI text. For an already
+    // horizontal box, trim a pixel of vertical expansion on each side.
+    Some(if tilt > 0.0 {
+        OcrQuad::from_rect(x.round(), y.round(), w.round(), h.round())
+    } else {
+        OcrQuad::from_rect(x, y + 1.0, w, h - 2.0)
+    })
+}
+
 fn output_shape(session: &Session) -> Option<&[i64]> {
     let [output] = session.outputs() else {
         return None;
@@ -341,6 +404,86 @@ mod tests {
         let padded = std::array::from_fn::<_, MAX_BATCH, _>(|i| Crop::new(i, bounds, (1024, 2048)));
         // A single input tensor exceeds the budget. Keep the singleton path usable.
         assert_eq!(batch_len(&padded, 16, 100), 1);
+    }
+
+    #[test]
+    fn optional_retry_is_capped_prioritized_and_keeps_originals_on_failure() {
+        let mut lines: Vec<_> = (0..1000)
+            .map(|i| OcrLine {
+                bounds: OcrQuad::from_rect(0., i as f64, 120., 28.),
+                text: "OK".into(),
+                confidence: Some(0.9 - i as f32 * 0.0003),
+            })
+            .collect();
+        lines[999].text = "✓".into();
+        lines[998].text = "A".into();
+        let original = lines.clone();
+        let mut attempted = false;
+        retry_uncertain(&mut lines, |boxes| {
+            attempted = true;
+            assert_eq!(boxes.len(), MAX_RETRIES);
+            assert_eq!(boxes[0], alternate_crop(&original[997]).unwrap());
+            Err(inference_error())
+        });
+        assert!(attempted);
+        assert_eq!(lines, original);
+        retry_uncertain(&mut lines, |boxes| {
+            let mut results = vec![None; boxes.len()];
+            results[1] = Some(OcrLine {
+                text: "Yes".into(),
+                bounds: boxes[1],
+                confidence: Some(0.99),
+            });
+            Ok(results)
+        });
+        assert_eq!(lines[996].text, "Yes");
+        assert_eq!(lines[996].bounds, original[996].bounds);
+        assert_eq!(lines[997], original[997]);
+    }
+
+    #[test]
+    fn alternate_sampling_is_limited_to_uncertain_near_horizontal_labels() {
+        let mut line = OcrLine {
+            bounds: OcrQuad::from_rect(2.25, 8.25, 130.0, 24.0),
+            text: "Example".into(),
+            confidence: Some(0.8),
+        };
+        assert_eq!(
+            alternate_crop(&line),
+            Some(OcrQuad::from_rect(2.25, 9.25, 130.0, 22.0))
+        );
+        line.confidence = Some(0.99);
+        assert!(alternate_crop(&line).is_none());
+        line.confidence = Some(0.8);
+        line.bounds.points[1].y += 1.0;
+        assert_eq!(
+            alternate_crop(&line),
+            Some(OcrQuad::from_rect(2., 8., 130., 24.))
+        );
+        line.bounds.points[1].y += 2.0;
+        assert!(alternate_crop(&line).is_none());
+        line.bounds = OcrQuad::from_rect(0., 0., 20., 40.);
+        assert!(alternate_crop(&line).is_none());
+    }
+
+    #[test]
+    fn long_lines_sample_the_last_glyph_even_at_the_width_limit() {
+        for width in [1024, 2048, 2200] {
+            let image = RgbImage::from_fn(width, 48, |x, _| {
+                image::Rgb([if x >= width - 4 { 255 } else { 0 }; 3])
+            });
+            let crop = Crop::new(
+                0,
+                OcrQuad::from_rect(0., 0., f64::from(width), 48.),
+                (48, -1),
+            );
+            assert_eq!(crop.width, width.min(MAX_WIDTH));
+            assert_eq!(crop.tensor_width, crop.width);
+            assert_eq!(
+                crop.extract(&image).get_pixel(crop.width - 1, 24).0,
+                [255; 3]
+            );
+        }
     }
 
     #[test]

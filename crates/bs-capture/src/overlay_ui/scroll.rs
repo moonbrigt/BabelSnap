@@ -252,8 +252,19 @@ pub struct ScrollPreviewCache {
 
 struct Thumbnail {
     source_height: usize,
+    head_revision: u64,
     first: usize,
     image: Pixmap,
+}
+
+fn preview_prefix(clipped: bool, head: bool, english: bool) -> &'static str {
+    match (clipped, head, english) {
+        (false, _, _) => "",
+        (true, true, true) => "Top · ",
+        (true, true, false) => "首段 · ",
+        (true, false, true) => "End · ",
+        (true, false, false) => "末段 · ",
+    }
 }
 
 impl ScrollPreviewCache {
@@ -301,15 +312,11 @@ impl ScrollPreviewCache {
             let iw = ((width * zoom).floor() as i32).clamp(min_width, max_w);
             let rows = self.scaled_height(session, iw as usize);
             let ih = rows.min(max_h as usize) as i32;
-            let prefix = if rows > ih as usize {
-                if english { "End · " } else { "末段 · " }
-            } else {
-                ""
-            };
+            let prefix = preview_prefix(rows > ih as usize, session.last_growth_at_head(), english);
             let label = format!("{prefix}{} × {}", session.width(), session.total_height());
             let label_width = painter.width(&label, 11. * scale) + d(8.);
             // Prefer another side over a leftover sliver that would force
-            // the dimensions and the tail indicator below readable size.
+            // the dimensions and the edge indicator below readable size.
             if max_w < label_width.min(w_limit - 2 * pad) {
                 return None;
             }
@@ -456,10 +463,15 @@ impl ScrollPreviewCache {
         let source_width = session.width() as usize;
         let source_height = session.total_height() as usize;
         let (width, height) = (width as usize, height as usize);
-        let first = self.scaled_height(session, width).saturating_sub(height);
+        let first = if session.last_growth_at_head() {
+            0
+        } else {
+            self.scaled_height(session, width).saturating_sub(height)
+        };
         let stride = width * 4;
         let mut reuse = 0;
         if let Some(old) = &self.previous
+            && old.head_revision == session.head_revision()
             && old.image.width() as usize == width
             && source_height >= old.source_height
             && first >= old.first
@@ -482,12 +494,25 @@ impl ScrollPreviewCache {
         let taps = source_width.div_ceil(width).clamp(1, 4);
         let sample = |index: usize| ((2 * index + 1) * source_width) / (2 * width * taps);
         let columns: Vec<_> = (0..width * taps).map(|i| sample(i) * 4).collect();
-        let mut strips = session.strips().iter().rev();
+        // For a clipped head preview, start the reverse walk at the last
+        // visible strip instead of traversing the entire off-screen tail.
+        let mut visible = session.strips();
+        let mut end = source_height;
+        if session.last_growth_at_head() {
+            let last_row = sample(height * taps - 1).min(source_height - 1);
+            end = 0;
+            for (i, strip) in visible.iter().enumerate() {
+                end += strip.height as usize;
+                if end > last_row {
+                    visible = &visible[..=i];
+                    break;
+                }
+            }
+        }
+        let mut strips = visible.iter().rev();
         let mut part = strips.next()?;
-        let mut top = source_height - part.height as usize;
+        let mut top = end - part.height as usize;
         let mut sums = vec![[0u32; 3]; width];
-        // Walk backwards from the newest strip so preview work is independent
-        // of the number of strips already scrolled off the top of the card.
         for (y, dest) in image
             .data_mut()
             .chunks_exact_mut(stride)
@@ -524,6 +549,7 @@ impl ScrollPreviewCache {
         }
         self.previous = Some(Thumbnail {
             source_height,
+            head_revision: session.head_revision(),
             first,
             image,
         });
@@ -553,6 +579,59 @@ mod tests {
         }
         assert!(bar.set_auto_available(true));
         assert_eq!(bar.hit(centers[0]), Some(ScrollButton::Toggle));
+    }
+
+    #[test]
+    fn upward_preview_replaces_cached_rows_and_tracks_the_last_extended_edge() {
+        let region = IntRect::new(300, 180, 96, 80);
+        let screen = IntRect::new(0, 0, 800, 350);
+        let build = || ScrollPreviewCache::new(region, screen, IntRect::default(), 1.);
+        let mut cache = build();
+        let mut painter = OverlayPainter::default();
+        let pixels: Vec<_> = (0..640u32)
+            .flat_map(|y| {
+                (0..96u32).flat_map(move |x| {
+                    let n = y.wrapping_mul(0x9e37_79b9) ^ x.wrapping_mul(0x85eb_ca6b);
+                    [n as u8, (n >> 8) as u8, (n >> 16) as u8, 255]
+                })
+            })
+            .collect();
+        let frame = |y: usize| FrameView::rgba(96, 80, &pixels[y * 384..]);
+        let mut session = ScrollSession::new(frame(300), 640, false).unwrap();
+        let mut earliest = 300;
+        assert_eq!(preview_prefix(false, true, false), "");
+        for y in [
+            250, 200, 150, 100, 50, 0, 50, 100, 150, 200, 250, 300, 350, 400,
+        ] {
+            session.append_frame(frame(y)).unwrap();
+            let head = y <= 300;
+            assert_eq!(session.last_growth_at_head(), head);
+            earliest = earliest.min(y);
+            let start = if head { earliest } else { y - 20 };
+            let image = cache.thumbnail(&session, 96, 100).unwrap();
+            assert!(
+                image.data() == &pixels[start * 384..(start + 100) * 384],
+                "offset {y}"
+            );
+            if session.total_height() >= 300 {
+                for (english, prefix) in [
+                    (false, if head { "首段 · " } else { "末段 · " }),
+                    (true, if head { "Top · " } else { "End · " }),
+                ] {
+                    assert_eq!(
+                        preview_prefix(true, session.last_growth_at_head(), english),
+                        prefix
+                    );
+                    let live = cache.render(&mut painter, &session, None, english).unwrap();
+                    let cold = build()
+                        .render(&mut painter, &session, None, english)
+                        .unwrap();
+                    assert_eq!(live.0, cold.0);
+                    assert!(live.1.data() == cold.1.data());
+                    assert_eq!(cache.previous.as_ref().unwrap().first == 0, head);
+                }
+            }
+        }
     }
 
     #[test]

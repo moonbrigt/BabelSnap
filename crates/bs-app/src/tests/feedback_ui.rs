@@ -1667,6 +1667,156 @@ async fn translation_delivery_timing() {
 }
 
 #[test]
+fn rapid_ocr_pool_and_file_navigation() {
+    use crate::{
+        PoolKind,
+        commands::Event,
+        ui_bridge::{Bridge, UiState},
+        ui_events::on_event,
+    };
+    use bs_core::{ModelInstallState, catalog::RAPID_MULTILANG};
+    use slint::Model;
+    use std::sync::{Arc, Mutex};
+
+    let clock = TestClock::install();
+    let fixture = super::Fixture::new(false);
+    let ui = MainWindow::new().unwrap();
+    ui.set_cjk_font_family("Microsoft YaHei UI".into());
+    let state = Arc::new(Mutex::new(UiState::default()));
+    let (bus, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let bridge = Bridge::new(&ui, bus, state.clone());
+    bridge.bind(&ui);
+    bridge.bind_pool(&ui);
+    let file = fixture.paths.data_root.join("registered.onnx");
+    let register = |installed| {
+        fixture
+            .service
+            .settings
+            .update_pool(|pool| {
+                let mut ext = pool.asset(RAPID_MULTILANG)?.clone();
+                ext.local_file_path = Some(file.clone());
+                ext.install_state = installed;
+                pool.upsert_asset(ext)
+            })
+            .unwrap();
+    };
+    let row = |english| {
+        let snapshot = fixture.service.snapshot().unwrap();
+        let groups =
+            crate::view_model::pool_groups(&snapshot, bs_core::ModelKind::Ocr, None, english);
+        groups
+            .row_data(0)
+            .unwrap()
+            .rows
+            .iter()
+            .find(|r| r.id == RAPID_MULTILANG)
+            .unwrap()
+    };
+    for installed in [ModelInstallState::Imported, ModelInstallState::Ready] {
+        register(installed);
+        std::fs::write(&file, b"recognizer").unwrap();
+        let present = row(true);
+        assert_eq!(present.status, "Needs base package");
+        assert!(
+            present.reason.contains("standalone") && present.downloadable && !present.selectable
+        );
+        assert_eq!(row(false).status, "需先安装基础包");
+        std::fs::write(&file, []).unwrap();
+        assert_eq!(row(true).status, "Not installed");
+        std::fs::remove_file(&file).unwrap();
+        let missing = row(false);
+        assert_eq!(missing.status, "未安装");
+        assert!(missing.reason.is_empty() && missing.downloadable && !missing.selectable);
+    }
+    std::fs::write(&file, b"recognizer").unwrap();
+    let snapshot = fixture.service.snapshot().unwrap();
+    let path = r"C:\Users\21050\AppData\Local\BabelSnap\models\rapidocr\PP-OCRv6_rec_medium.onnx";
+    on_event(
+        &ui,
+        &mut state.lock().unwrap(),
+        Event::Snapshot(Box::new(snapshot)),
+    );
+    ui.invoke_open_pool(PoolKind::Ocr, false);
+    show(&ui);
+    let window = ui.window();
+    let render = |name: &str, width, height| {
+        window.set_size(LogicalSize::new(width, height));
+        clock.advance(300);
+        let frame = window.take_snapshot().unwrap();
+        assert_eq!(
+            (frame.width(), frame.height()),
+            (width as u32, height as u32)
+        );
+        if let Some(dir) = std::env::var_os("BS_OCR_PREVIEW_DIR") {
+            let png = bs_docs::InPlaceImageRenderer::encode_rgba(
+                frame.width(),
+                frame.height(),
+                frame.as_bytes().to_vec(),
+            )
+            .unwrap();
+            std::fs::write(std::path::PathBuf::from(dir).join(name), png).unwrap();
+        }
+    };
+    render("ocr-pool-zh.png", 1040., 700.);
+    for (y, expected) in [
+        (197., bs_core::catalog::RAPID_DEFAULT),
+        (300., bs_core::catalog::RAPID_V6_MEDIUM),
+        (403., bs_core::catalog::RAPID_V5_SERVER),
+        (589., RAPID_MULTILANG),
+    ] {
+        click(window, 950., y);
+        assert!(
+            matches!(commands.try_recv(), Ok(crate::commands::Command::Download(id, false)) if id == expected)
+        );
+    }
+    ui.invoke_close_pool();
+    ui.set_active_page(UiPage::Capture);
+    ui.invoke_open_pool(PoolKind::Ocr, true);
+    assert!(ui.get_pool_can_bind());
+    for (width, name) in [
+        (1040., "ocr-file-editor-zh.png"),
+        (840., "ocr-file-editor-narrow-zh.png"),
+    ] {
+        ui.invoke_model_files(RAPID_MULTILANG.into());
+        let mut editor = ui.get_editor_state();
+        assert_eq!(editor.local_file, file.to_str().unwrap());
+        // Keep the rendered path deterministic without accessing the user profile.
+        editor.local_file = path.into();
+        ui.set_editor_state(editor);
+        render(name, width, 700.);
+        click(window, width - 148., 38.);
+        assert_eq!(ui.get_editor_mode(), crate::EditorMode::List);
+        assert!(ui.get_pool_open());
+        ui.invoke_model_files(RAPID_MULTILANG.into());
+        let mut editor = ui.get_editor_state();
+        editor.local_file = path.repeat(3).into();
+        ui.set_editor_state(editor);
+        clock.advance(300);
+        window.take_snapshot().unwrap();
+        click(window, width - 60., 38.);
+        assert!(!ui.get_pool_open());
+        ui.invoke_open_pool(PoolKind::Ocr, true);
+    }
+    // An invalid registration must stay disabled even if every base file exists.
+    let directory = fixture
+        .paths
+        .models_dir
+        .join(bs_core::catalog::RAPID_DIRECTORY);
+    std::fs::create_dir_all(&directory).unwrap();
+    for entry in bs_core::catalog::RAPID_BASE_FILES {
+        std::fs::File::create(directory.join(entry.file_name))
+            .unwrap()
+            .set_len(entry.size)
+            .unwrap();
+    }
+    assert!(row(false).ready);
+    register(ModelInstallState::Error);
+    let rejected = row(false);
+    assert!(!rejected.ready && !rejected.selectable && !rejected.testable);
+    assert_eq!(rejected.status, "安装失败");
+}
+
+#[test]
 fn cloud_editor_and_local_catalog_render_in_the_model_pool() {
     use crate::{
         PoolKind,

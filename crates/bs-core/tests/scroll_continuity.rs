@@ -834,6 +834,156 @@ fn document(height: usize, pixel: impl Fn(usize, usize) -> [u8; 4]) -> Vec<u8> {
         .collect()
 }
 
+fn assert_page(session: &ScrollSession, expected: &[u8]) {
+    assert_eq!(session.total_height() as usize * STRIDE, expected.len());
+    let mut rows = session
+        .strips()
+        .iter()
+        .flat_map(|s| s.pixels_rgba.as_chunks::<STRIDE>().0);
+    for (y, row) in expected.as_chunks::<STRIDE>().0.iter().enumerate() {
+        assert!(rows.next() == Some(row), "incorrect stitched row {y}");
+    }
+    assert!(rows.next().is_none());
+}
+
+#[test]
+fn upward_plain_sticky_and_nested_pages_keep_every_pixel_once() {
+    const DISTANCE: usize = 6 * 81;
+    for (top, bottom, rail) in [(0, H, 0), (TOP, BOTTOM, 0), (TOP, BOTTOM, LEFT)] {
+        let render = |offset: usize, extra: usize| {
+            document(H + extra, |x, y| {
+                if y < top {
+                    [20, 40, 60, 255]
+                } else if y >= bottom + extra {
+                    [180, 200, 220, 255]
+                } else if x < rail || x >= W - rail {
+                    // A fixed badge belongs only to the original viewport.
+                    if x < 28 && (60 + extra..70 + extra).contains(&y) {
+                        [250, 90, 20, 255]
+                    } else {
+                        [x as u8, 100, 80, 255]
+                    }
+                } else {
+                    photo(x, y + offset)
+                }
+            })
+        };
+        let mut session =
+            ScrollSession::new(view(&render(DISTANCE, 0)), MAX_SCROLL_HEIGHT, false).unwrap();
+        for offset in (0..DISTANCE).step_by(81).rev() {
+            assert!(matches!(
+                session.append_frame(view(&render(offset, 0))),
+                Ok(ScrollMatchOutcome::Matched { shift_px: 81, .. })
+            ));
+            assert_page(&session, &render(offset, DISTANCE - offset));
+        }
+    }
+}
+
+#[test]
+fn bidirectional_growth_and_backtracking_are_exact_in_both_orders() {
+    let doc = document(H + 600, photo);
+    let frame = |y: usize| view(&doc[y * STRIDE..]);
+    for offsets in [
+        [200, 100, 0, 100, 200, 300, 400, 500, 600],
+        [400, 500, 600, 500, 400, 300, 200, 100, 0],
+        [400, 500, 600, 450, 320, 200, 90, 1, 0],
+    ] {
+        let mut session = ScrollSession::new(frame(300), MAX_SCROLL_HEIGHT, false).unwrap();
+        let (mut start, mut end) = (300, 300);
+        for y in offsets {
+            let revision = session.content_revision();
+            assert!(matches!(
+                session.append_frame(frame(y)),
+                Ok(ScrollMatchOutcome::Matched { .. })
+            ));
+            assert_eq!(
+                session.content_revision(),
+                revision + u64::from(y < start || y > end)
+            );
+            start = start.min(y);
+            end = end.max(y);
+            assert_page(&session, &doc[start * STRIDE..(end + H) * STRIDE]);
+        }
+    }
+}
+
+#[test]
+fn upward_jump_rejoins_retained_head_far_from_the_last_view() {
+    let doc = document(H + 1200, photo);
+    let frame = |y: usize| view(&doc[y * STRIDE..]);
+    let mut session = ScrollSession::new(frame(360), MAX_SCROLL_HEIGHT, false).unwrap();
+    for y in (500..=1200).step_by(140) {
+        session.append_frame(frame(y)).unwrap();
+    }
+    let revision = session.content_revision();
+    // Only the second head anchor overlaps this interior view.
+    assert!(matches!(
+        session.append_frame(frame(700)),
+        Ok(ScrollMatchOutcome::Matched { .. })
+    ));
+    assert_eq!(session.position(), 340);
+    assert_eq!(
+        session.append_frame(frame(70)),
+        Ok(ScrollMatchOutcome::NoOverlap)
+    );
+    assert_eq!(session.content_revision(), revision);
+    assert_eq!(session.position(), 340);
+    assert_page(&session, &doc[360 * STRIDE..]);
+    for y in [160, 80, 0] {
+        assert!(matches!(
+            session.append_frame(frame(y)),
+            Ok(ScrollMatchOutcome::Matched { .. })
+        ));
+        assert_page(&session, &doc[y * STRIDE..]);
+    }
+}
+
+#[test]
+fn upward_header_refreshes_on_return_and_at_rest_without_growing() {
+    let mut session = ScrollSession::new(view(&PORTAL.frame(60, 0)), 1000, false).unwrap();
+    for (offset, tick) in [(0, 1), (45, 2), (0, 3), (0, 4)] {
+        let before = session.head_revision();
+        let frame = PORTAL.frame(offset, tick);
+        let result = session.append_frame(view(&frame)).unwrap();
+        assert_ne!(result, ScrollMatchOutcome::NoOverlap);
+        assert_eq!(session.total_height(), H as u32 + 60);
+        assert_eq!(session.head_revision() > before, offset == 0);
+        assert!(session.last_growth_at_head());
+        if offset == 0 {
+            let header = PORTAL.top * STRIDE;
+            assert!(session.strips()[0].pixels_rgba[..header] == frame[..header]);
+        }
+    }
+}
+
+#[test]
+fn upward_limit_is_atomic_and_crop_tracks_the_original_rows() {
+    let doc = document(H + 130, photo);
+    let frame = |y: usize| view(&doc[y * STRIDE..]);
+    let mut session = ScrollSession::new(frame(130), H as u32 + 120, false).unwrap();
+    session.crop_vertical(20, 140).unwrap();
+    session.append_frame(frame(50)).unwrap();
+    assert_eq!(session.output_rows(), 100..220);
+    session.append_frame(frame(80)).unwrap();
+    assert_eq!(session.position(), 30);
+    let revision = session.content_revision();
+    assert_eq!(
+        session.append_frame(frame(0)),
+        Err(bs_core::ScrollError::Limit)
+    );
+    assert_eq!(session.content_revision(), revision);
+    assert_eq!(session.position(), 30);
+    assert_eq!(session.output_rows(), 100..220);
+    assert_page(&session, &doc[50 * STRIDE..]);
+    session.append_frame(frame(10)).unwrap();
+    assert!(session.at_limit());
+    assert_page(&session, &doc[10 * STRIDE..]);
+    assert_eq!(session.output_rows(), 140..260);
+    session.crop_vertical(0, 50).unwrap();
+    assert_eq!(session.output_rows(), 0..50);
+}
+
 #[test]
 fn restored_low_contrast_rows_expose_a_reverse_periodic_match() {
     let doc = document(H + 16, |x, y| {
@@ -854,6 +1004,214 @@ fn restored_low_contrast_rows_expose_a_reverse_periodic_match() {
     );
     assert_eq!(session.content_revision(), 0);
     assert_eq!(session.total_height() as usize, H);
+}
+
+#[test]
+fn recovery_prefers_a_verified_rollback_over_a_repeated_head() {
+    let doc: Vec<_> = (0..500)
+        .flat_map(|y| (0..80).flat_map(move |x| photo(x, if y < 40 { y + 160 } else { y })))
+        .collect();
+    let frame = |y: usize| FrameView::rgba(80, 100, &doc[y * 320..]);
+    let mut session = ScrollSession::new(frame(0), 900, false).unwrap();
+    for y in (50..=400).step_by(50) {
+        session.append_frame(frame(y)).unwrap();
+        assert_eq!(session.position(), y as u32);
+    }
+    let revision = session.content_revision();
+    session.append_frame(frame(100)).unwrap();
+    assert_eq!((session.total_height(), session.position()), (500, 100));
+    assert_eq!(session.content_revision(), revision);
+    assert!(
+        session
+            .strips()
+            .iter()
+            .flat_map(|s| &s.pixels_rgba)
+            .eq(&doc)
+    );
+}
+
+#[test]
+fn recovery_rejects_competing_anchors_without_a_retained_winner() {
+    let doc: Vec<_> = (0..500)
+        .flat_map(|y| (0..80).flat_map(move |x| photo(x, y)))
+        .collect();
+    let frame = |y: usize| FrameView::rgba(80, 100, &doc[y * 320..]);
+    let mut session = ScrollSession::new(frame(0), 900, false).unwrap();
+    for y in (50..=400).step_by(50).chain([350, 300, 250, 200]) {
+        session.append_frame(frame(y)).unwrap();
+    }
+    let mut jump = doc[460 * 320..].to_vec();
+    jump.extend_from_slice(&doc[130 * 320..150 * 320]);
+    jump.extend_from_slice(&doc[..40 * 320]);
+    let revision = session.content_revision();
+    assert_eq!(
+        session.append_frame(FrameView::rgba(80, 100, &jump)),
+        Ok(ScrollMatchOutcome::NoOverlap)
+    );
+    assert_eq!((session.total_height(), session.position()), (500, 200));
+    assert_eq!(session.content_revision(), revision);
+}
+
+#[test]
+fn historical_stationary_matches_are_not_a_stationary_streak() {
+    let doc: Vec<_> = (0..500)
+        .flat_map(|y| {
+            (0..80).flat_map(move |x| {
+                if (75..100).contains(&y) {
+                    [255; 4]
+                } else {
+                    photo(x, y)
+                }
+            })
+        })
+        .collect();
+    let frame = |y: usize| FrameView::rgba(80, 100, &doc[y * 320..]);
+    let mut session = ScrollSession::new(frame(0), 900, false).unwrap();
+    for y in (50..=400).step_by(50).chain([0, 75, 0]) {
+        session.append_frame(frame(y)).unwrap();
+        assert_eq!(session.position(), y as u32);
+        assert_eq!(session.stationary_streak(), 0);
+        assert!(!session.should_auto_stop());
+    }
+    for count in 1..=3 {
+        session.append_frame(frame(0)).unwrap();
+        assert_eq!(session.stationary_streak(), count);
+        assert_eq!(session.should_auto_stop(), count == 3);
+    }
+}
+
+#[test]
+fn upward_wide_image_entering_at_the_top_survives_sidebar_masking() {
+    for gap in [None, Some(274), Some(302)] {
+        check_upward_wide_image(gap);
+    }
+}
+
+fn check_upward_wide_image(gap: Option<usize>) {
+    let doc = document(H + 280, |x, y| {
+        if Some(x) == gap && y == 149 {
+            return [46, 46, 46, 255];
+        }
+        if (LEFT..274).contains(&x) || ((274..RIGHT).contains(&x) && (90..150).contains(&y)) {
+            photo(x, y)
+        } else {
+            [46, 46, 46, 255]
+        }
+    });
+    let frame = |y: usize| view(&doc[y * STRIDE..]);
+    for offsets in [&[200, 0][..], &[200, 150, 149, 90, 0]] {
+        let mut session = ScrollSession::new(frame(280), 900, false).unwrap();
+        for &y in offsets {
+            assert!(matches!(
+                session.append_frame(frame(y)),
+                Ok(ScrollMatchOutcome::Matched { .. })
+            ));
+            assert_page(&session, &doc[y * STRIDE..]);
+            assert_eq!(
+                session.active_viewport().unwrap().right(),
+                if y < 150 { RIGHT as i32 } else { 274 }
+            );
+        }
+    }
+}
+
+#[test]
+fn periodic_body_cannot_discard_a_moving_right_column_as_a_scrollbar() {
+    for mark in [56, 80] {
+        check_periodic_right_column(mark);
+    }
+}
+
+fn check_periodic_right_column(mark: usize) {
+    let render = |offset: usize| {
+        (0..100)
+            .flat_map(|y| {
+                (0..320).flat_map(move |x| {
+                    let row = offset + y;
+                    if x >= 304 {
+                        if (mark..mark + 5).contains(&row) {
+                            [64, 64, 64, 255]
+                        } else {
+                            [220, 220, 220, 255]
+                        }
+                    } else if offset == 70 && (10..40).contains(&x) && (10..15).contains(&y) {
+                        [255; 4]
+                    } else {
+                        photo(x, if row < 50 { row + 200 } else { row % 80 })
+                    }
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let frame = |pixels| FrameView::rgba(320, 100, pixels);
+    let first = render(0);
+    let second = render(50);
+    let third = render(70);
+    let mut session = ScrollSession::new(frame(&first), 900, false).unwrap();
+    session.append_frame(frame(&second)).unwrap();
+    assert_eq!((session.position(), session.total_height()), (50, 150));
+    assert_eq!(
+        session.append_frame(frame(&third)),
+        Ok(ScrollMatchOutcome::NoOverlap)
+    );
+    assert_eq!((session.position(), session.total_height()), (50, 150));
+}
+
+#[test]
+fn upward_corner_toast_is_replaced_by_clear_overlap() {
+    for browser in [
+        Browser {
+            top: 0,
+            bottom: H,
+            rail: 0,
+        },
+        PORTAL,
+    ] {
+        let mut first = browser.frame(42, 0);
+        let right = W - browser.rail;
+        for y in browser.top..browser.top + 44 {
+            let end = y * STRIDE + right * 4;
+            first[end - 38 * 4..end].fill(255);
+        }
+        let mut session = ScrollSession::new(view(&first), 900, false).unwrap();
+        let next = browser.frame(0, 0);
+        assert!(matches!(
+            session.append_frame(view(&next)),
+            Ok(ScrollMatchOutcome::Matched { shift_px: 42, .. })
+        ));
+        let rows = session
+            .strips()
+            .iter()
+            .flat_map(|s| s.pixels_rgba.as_chunks::<STRIDE>().0);
+        assert_eq!(session.total_height(), H as u32 + 42);
+        for (y, row) in rows
+            .enumerate()
+            .skip(browser.top)
+            .take(browser.bottom + 42 - browser.top)
+        {
+            for x in browser.rail..right {
+                assert_eq!(row[x * 4..x * 4 + 4], photo(x, y), "({x}, {y})");
+            }
+        }
+    }
+}
+
+#[test]
+fn upward_overlap_keeps_committed_pixels_under_a_new_overlay() {
+    let doc = document(H + 32, photo);
+    for left in [148, 304] {
+        let mut next = doc[..H * STRIDE].to_vec();
+        for y in 100..138 {
+            let i = y * STRIDE + left * 4;
+            next[i..i + 32 * 4].fill(255);
+        }
+        let mut session = ScrollSession::new(view(&doc[32 * STRIDE..]), 900, false).unwrap();
+        assert!(matches!(
+            session.append_frame(view(&next)),
+            Ok(ScrollMatchOutcome::Matched { shift_px: 32, .. })
+        ));
+        assert_page(&session, &doc);
+    }
 }
 
 #[test]

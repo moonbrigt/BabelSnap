@@ -13,14 +13,14 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{ERROR_TIMEOUT, S_OK},
+        Foundation::{E_UNEXPECTED, ERROR_TIMEOUT, S_OK},
         System::{
             Com::*,
             Variant::{VARIANT, VT_BOOL},
         },
         UI::Accessibility::*,
     },
-    core::HRESULT,
+    core::{HRESULT, IUnknown},
 };
 use windows_sys::Win32::{
     Foundation::HWND,
@@ -119,7 +119,9 @@ fn focus_check<T>(
     });
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(FocusIssue::Protected) => Err(PlatformError::SelectionProtected),
+        Err(FocusIssue::Protected | FocusIssue::UiaPasswordUnknown) => {
+            Err(PlatformError::SelectionProtected)
+        }
         Err(_) => Ok(None),
     }
 }
@@ -253,32 +255,111 @@ fn automation() -> windows::core::Result<IUIAutomation2> {
 }
 
 // Chromium classes alone also match Electron editors and terminal hosts.
-fn read_only_browser_document(
-    process: &str,
-    class: &str,
-    control: UIA_CONTROLTYPE_ID,
-    read_only: Option<bool>,
-) -> bool {
-    control == UIA_DocumentControlTypeId
-        && read_only == Some(true)
-        && matches!(
-            (process, class),
-            (
-                "chrome" | "msedge" | "chromium" | "brave" | "opera" | "vivaldi",
-                "chrome_renderwidgethosthwnd" | "intermediate d3d window"
-            ) | ("firefox", "mozillawindowclass")
-        )
+fn browser_content_window(process: &str, class: &str) -> bool {
+    matches!(
+        (process, class),
+        (
+            "chrome" | "msedge" | "chromium" | "brave" | "opera" | "vivaldi",
+            "chrome_renderwidgethosthwnd" | "intermediate d3d window"
+        ) | ("firefox", "mozillawindowclass")
+    )
 }
 
-fn document_read_only(element: &IUIAutomationElement) -> Option<bool> {
-    unsafe {
-        let pattern = element
-            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-            .ok()?;
-        let range = pattern.DocumentRange().ok()?;
-        // Mixed, unsupported or writable ranges cannot prove a read-only surface.
-        variant_bool(&range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok()?)
+fn browser_content_control(
+    control: UIA_CONTROLTYPE_ID,
+    value: Option<bool>,
+    text: Option<bool>,
+    text_edit: Option<bool>,
+) -> bool {
+    // Any writable pattern vetoes copying, including on contenteditable groups.
+    if [value, text, text_edit].contains(&Some(false)) {
+        return false;
     }
+    // A page with a search box can report Mixed for the entire document.
+    // Only an explicit read-only ValuePattern authorizes a focused input.
+    (control != UIA_EditControlTypeId && control != UIA_ComboBoxControlTypeId)
+        || value == Some(true)
+}
+
+fn read_only_attribute(
+    automation: &IUIAutomation2,
+    value: &VARIANT,
+    text_range: bool,
+) -> windows::core::Result<Option<bool>> {
+    if let Some(read_only) = variant_bool(value) {
+        return Ok(Some(read_only));
+    }
+    // Only UIA's actual reserved values denote unsupported or mixed attributes.
+    // A disconnected provider or malformed VARIANT is not evidence of either.
+    if unsafe { automation.CheckNotSupported(value)? }.as_bool()
+        || (text_range
+            && IUnknown::try_from(value)? == unsafe { automation.ReservedMixedAttributeValue()? })
+    {
+        return Ok(None);
+    }
+    Err(E_UNEXPECTED.into())
+}
+
+fn browser_properties_safe(
+    automation: &IUIAutomation2,
+    element: &IUIAutomationElement,
+) -> windows::core::Result<bool> {
+    let available = |property| {
+        let value = unsafe { element.GetCurrentPropertyValue(property)? };
+        variant_bool(&value).ok_or_else(|| windows::core::Error::from_hresult(E_UNEXPECTED))
+    };
+    let range_read_only = |pattern: &IUIAutomationTextPattern| {
+        let value = unsafe {
+            pattern
+                .DocumentRange()?
+                .GetAttributeValue(UIA_IsReadOnlyAttributeId)?
+        };
+        read_only_attribute(automation, &value, true)
+    };
+    unsafe {
+        let control = element.CurrentControlType()?;
+        let value = element.GetCurrentPropertyValueEx(UIA_ValueIsReadOnlyPropertyId, true)?;
+        let value = read_only_attribute(automation, &value, false)?;
+        // Query availability separately so a failed pattern lookup is never
+        // confused with a control that does not implement the pattern.
+        let text = if available(UIA_IsTextPatternAvailablePropertyId)? {
+            let pattern =
+                element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)?;
+            range_read_only(&pattern)?
+        } else {
+            None
+        };
+        let text_edit = if available(UIA_IsTextEditPatternAvailablePropertyId)? {
+            let pattern = element
+                .GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)?;
+            range_read_only(&pattern)?
+        } else {
+            None
+        };
+        Ok(browser_content_control(control, value, text, text_edit))
+    }
+}
+
+fn safe_selection<E>(
+    empty: bool,
+    probe: impl Fn() -> Result<Option<E>, FocusIssue>,
+    browser_safe: impl FnOnce(&E) -> windows::core::Result<bool>,
+) -> Result<bool, PlatformError> {
+    let Some(current) = focus_check(&probe)? else {
+        return Ok(false);
+    };
+    if !empty {
+        return Ok(true);
+    }
+    let Some(element) = current else {
+        return Ok(false);
+    };
+    if !matches!(browser_safe(&element), Ok(true)) {
+        return Ok(false);
+    }
+    // Script can move virtual focus under the same HWND during any UIA call.
+    // Require a live element verified against the original owner again.
+    Ok(matches!(focus_check(probe)?, Some(Some(_))))
 }
 
 fn native_password_from_char(class: &str, password: usize) -> Option<bool> {
@@ -381,30 +462,23 @@ impl Focus {
     }
 
     fn safe(&self, cancelled: &dyn Fn() -> bool, empty: bool) -> Result<bool, PlatformError> {
-        let Some(current) = focus_check(|| self.probe(cancelled, false))? else {
-            return Ok(false);
-        };
-        if !empty {
-            return Ok(true);
-        }
-        let Some(element) = current else {
-            return Ok(false);
-        };
-        let Ok(control) = (unsafe { element.CurrentControlType() }) else {
-            return Ok(false);
-        };
-        if control != UIA_DocumentControlTypeId {
-            return Ok(false);
-        }
-        let Some(app) = app_info(self.target) else {
-            return Ok(false);
-        };
-        Ok(read_only_browser_document(
-            &app.process_name.to_ascii_lowercase(),
-            &Self::class_name(self.native_focus),
-            control,
-            document_read_only(&element),
-        ) && self.check_target(cancelled, true).is_ok())
+        let safe = safe_selection(
+            empty,
+            || self.probe(cancelled, false),
+            |element| {
+                let Some(app) = app_info(self.target) else {
+                    return Ok(false);
+                };
+                if !browser_content_window(
+                    &app.process_name.to_ascii_lowercase(),
+                    &Self::class_name(self.native_focus),
+                ) {
+                    return Ok(false);
+                }
+                browser_properties_safe(&self.automation, element)
+            },
+        )?;
+        Ok(safe && (!empty || self.check_target(cancelled, true).is_ok()))
     }
 
     fn probe(

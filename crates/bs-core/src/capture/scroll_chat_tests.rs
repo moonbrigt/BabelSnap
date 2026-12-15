@@ -72,13 +72,24 @@ fn view(bytes: &[u8]) -> FrameView<'_> {
 
 #[test]
 fn sparse_messages_fixed_bars_and_scrolling_thumb_are_pixel_exact() {
+    check_sparse_messages(false);
+}
+
+#[test]
+fn upward_chat_from_the_last_message_preserves_each_bubble() {
+    check_sparse_messages(true);
+}
+
+fn check_sparse_messages(upward: bool) {
     let doc = document();
     let max = doc.len() / (W * 4) - (H - TOP - FOOT);
-    let mut s = ScrollSession::new(view(&viewport(&doc, 0)), MAX_SCROLL_HEIGHT, false).unwrap();
+    let offset = |distance| if upward { max - distance } else { distance };
+    let mut s =
+        ScrollSession::new(view(&viewport(&doc, offset(0))), MAX_SCROLL_HEIGHT, false).unwrap();
     let mut y = 0;
     for step in [15, H * 35 / 100, 15, 15].into_iter().cycle() {
         y = (y + step).min(max);
-        let outcome = s.append_frame(view(&viewport(&doc, y))).unwrap();
+        let outcome = s.append_frame(view(&viewport(&doc, offset(y)))).unwrap();
         assert!(
             matches!(outcome, ScrollMatchOutcome::Matched { .. }),
             "y={y} {outcome:?}"
@@ -103,6 +114,32 @@ fn sparse_messages_fixed_bars_and_scrolling_thumb_are_pixel_exact() {
     {
         assert!(got[..(W - 14) * 4] == want[..(W - 14) * 4], "row {i}");
     }
+}
+
+#[test]
+fn upward_scrollbar_recovery_rejects_changed_message_pixels() {
+    let doc = document();
+    let mut s = ScrollSession::new(view(&viewport(&doc, 5920)), MAX_SCROLL_HEIGHT, false).unwrap();
+    for offset in [5905, 5716, 5701, 5686, 5671] {
+        assert!(matches!(
+            s.append_frame(view(&viewport(&doc, offset))),
+            Ok(ScrollMatchOutcome::Matched { .. })
+        ));
+    }
+    let mut next = viewport(&doc, 5482);
+    let glyph = (TOP + 5827 - 5482 + 10) * W + W - 112 + 8;
+    next[glyph * 4] ^= 255;
+    let revision = s.content_revision();
+    assert_eq!(
+        s.append_frame(view(&next)),
+        Ok(ScrollMatchOutcome::NoOverlap)
+    );
+    assert_eq!(s.content_revision(), revision);
+    next[glyph * 4] ^= 255;
+    assert!(matches!(
+        s.append_frame(view(&next)),
+        Ok(ScrollMatchOutcome::Matched { shift_px: 189, .. })
+    ));
 }
 
 #[test]

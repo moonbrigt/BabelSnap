@@ -94,11 +94,23 @@ impl Format {
 
     // Only borrow the source handle while the clipboard is open. Duplicate all
     // bytes (including embedded NULs) before disturbing the original owner.
-    fn duplicate(fmt: u32, source: HGLOBAL, total: &mut usize) -> Result<Self> {
+    fn duplicate(
+        fmt: u32,
+        role: FormatRole,
+        source: HGLOBAL,
+        total: &mut usize,
+    ) -> Result<Option<Self>> {
+        // Only known markers may legitimately advertise no rendered bytes.
+        if source.is_null() && role == FormatRole::Marker {
+            return Ok(None);
+        }
         if source.is_null() || unsafe { GlobalFlags(source) } == GMEM_INVALID_HANDLE {
             return Err(failed());
         }
         let size = unsafe { GlobalSize(source) };
+        if size == 0 && role == FormatRole::Marker {
+            return Ok(None);
+        }
         reserve_bytes(total, size)?;
         let copy = Self::allocate(fmt, size)?;
         unsafe {
@@ -116,7 +128,7 @@ impl Format {
                 return Err(failed());
             }
         }
-        Ok(copy)
+        Ok(Some(copy))
     }
 }
 
@@ -162,21 +174,75 @@ fn is_hglobal_format(fmt: u32) -> bool {
     )
 }
 
-fn requires_live_owner(fmt: u32) -> bool {
-    if fmt < 0xC000 {
-        return false;
-    }
+fn registered_name(fmt: u32) -> Option<String> {
     let mut name = [0; 256];
     let len = unsafe { GetClipboardFormatNameW(fmt, name.as_mut_ptr(), name.len() as i32) };
-    // A byte copy cannot recreate the source's OLE object or its private handles.
-    // If the registered format cannot be identified, leave it untouched as well.
-    len <= 0
-        || matches!(
-            String::from_utf16_lossy(&name[..len as usize])
-                .to_ascii_lowercase()
-                .as_str(),
-            "dataobject" | "ole private data"
-        )
+    (len > 0).then(|| String::from_utf16_lossy(&name[..len as usize]))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormatRole {
+    Payload,
+    RichPayload,
+    Metadata,
+    Marker,
+}
+
+// None means the live owner cannot be reconstructed by copying its handles.
+fn registered_role(name: &str) -> Option<FormatRole> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "dataobject" | "ole private data" => return None,
+        "excludeclipboardcontentfrommonitorprocessing"
+        | "canincludeinclipboardhistory"
+        | "canuploadtocloudclipboard"
+        | "clipboard viewer ignore"
+        | "chromium web custom mime data format" => FormatRole::Marker,
+        "preferred dropeffect"
+        | "object descriptor"
+        | "link source descriptor"
+        | "embed source"
+        | "embedded object"
+        | "link source"
+        | "ownerlink" => FormatRole::Metadata,
+        "html format" | "rich text format" | "png" => FormatRole::RichPayload,
+        _ => FormatRole::Payload,
+    })
+}
+
+// Classify the complete offer without triggering delayed rendering. Every
+// payload in the resulting plan must be duplicated or the copy is cancelled.
+fn preflight(ids: &[u32], name: impl Fn(u32) -> Option<String>) -> Result<Vec<(u32, FormatRole)>> {
+    let has_dib = ids.contains(&u32::from(CF_DIB)) || ids.contains(&u32::from(CF_DIBV5));
+    let mut needs_rich_payload = false;
+    let mut plan = Vec::with_capacity(ids.len());
+    for &fmt in ids {
+        let role = match u16::try_from(fmt).map_err(|_| failed())? {
+            CF_BITMAP | CF_PALETTE if has_dib => continue,
+            CF_ENHMETAFILE | CF_METAFILEPICT => {
+                needs_rich_payload = true;
+                continue;
+            }
+            CF_DIB | CF_DIBV5 => FormatRole::RichPayload,
+            CF_LOCALE => FormatRole::Metadata,
+            0xc000..=0xffff => {
+                let Some(role) = registered_role(&name(fmt).ok_or_else(failed)?) else {
+                    continue;
+                };
+                role
+            }
+            _ if is_hglobal_format(fmt) => FormatRole::Payload,
+            _ => return Err(failed()),
+        };
+        plan.push((fmt, role));
+    }
+    if !ids.is_empty()
+        && !plan.iter().any(|&(_, role)| {
+            role == FormatRole::RichPayload || (!needs_rich_payload && role == FormatRole::Payload)
+        })
+    {
+        return Err(failed());
+    }
+    Ok(plan)
 }
 
 struct Snapshot(Vec<Format>);
@@ -192,13 +258,12 @@ impl Snapshot {
                 (GetLastError() != 0).then(|| Err(failed()))
             }
         });
-        let mut bytes = 0usize;
         let start = Instant::now();
-        let mut snapshot = Self::collect(offered, |fmt| unsafe {
-            if start.elapsed() >= Duration::from_millis(200) || requires_live_owner(fmt) {
-                return Ok(None);
+        let mut snapshot = Self::collect(offered, registered_name, |fmt| {
+            if start.elapsed() >= Duration::from_millis(200) {
+                return Err(failed());
             }
-            Format::duplicate(fmt, GetClipboardData(fmt), &mut bytes).map(Some)
+            Ok(unsafe { GetClipboardData(fmt) })
         })?;
         if start.elapsed() >= Duration::from_millis(200) {
             return Err(failed());
@@ -227,37 +292,24 @@ impl Snapshot {
     }
     fn collect(
         offered: impl IntoIterator<Item = Result<u32>>,
-        mut duplicate: impl FnMut(u32) -> Result<Option<Format>>,
+        name: impl Fn(u32) -> Option<String>,
+        mut data: impl FnMut(u32) -> Result<HGLOBAL>,
     ) -> Result<Self> {
+        // Count every offered ID before asking the owner to render anything.
         let mut ids = Vec::new();
-        let mut dib = false;
-        for (index, item) in offered.into_iter().enumerate() {
-            if index >= FORMAT_COUNT_LIMIT {
+        for item in offered {
+            if ids.len() == FORMAT_COUNT_LIMIT {
                 return Err(PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE));
             }
-            let fmt = item?;
-            // USER32 lists synthesized bitmap views after the source DIB.
-            // Never request a GDI conversion, or accept a bitmap-first payload.
-            if dib && fmt == u32::from(CF_BITMAP) {
-                continue;
-            }
-            dib |= fmt == u32::from(CF_DIB) || fmt == u32::from(CF_DIBV5);
-            // A text preview does not make a mixed payload restorable. Refuse the
-            // entire transaction before injecting Ctrl+C if any format is lost.
-            if !is_hglobal_format(fmt) {
-                return Err(failed());
-            }
-            ids.push(fmt);
+            ids.push(item?);
         }
-        // Restoring an empty snapshot clears the clipboard. Only do this if it
-        // really was empty. CF_LOCALE alone cannot reconstruct the payload.
-        if !ids.is_empty() && ids.iter().all(|&id| id == u32::from(CF_LOCALE)) {
-            return Err(failed());
-        }
-        // Preflight the whole list before requesting any delayed rendering.
-        let mut formats = Vec::with_capacity(ids.len());
-        for fmt in ids {
-            formats.push(duplicate(fmt)?.ok_or_else(failed)?);
+        let plan = preflight(&ids, name)?;
+        let mut formats = Vec::with_capacity(plan.len());
+        let mut bytes = 0;
+        for (fmt, role) in plan {
+            if let Some(copy) = Format::duplicate(fmt, role, data(fmt)?, &mut bytes)? {
+                formats.push(copy);
+            }
         }
         Ok(Self(formats))
     }
@@ -607,34 +659,171 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_vector_only_clipboard_cannot_be_replaced_by_a_selection_copy() {
-        let offered = [CF_ENHMETAFILE, CF_METAFILEPICT].map(|fmt| Ok(u32::from(fmt)));
-        let snapshot = Snapshot::collect(offered, |_| panic!("not an HGLOBAL"));
-        assert!(snapshot.is_err());
-        assert!(
-            Snapshot::collect([], |_| panic!("empty"))
-                .unwrap()
-                .0
-                .is_empty()
-        );
-        // A format can also be advertised by a delayed renderer but never materialize.
-        let text = [Ok(u32::from(CF_UNICODETEXT))];
-        assert!(Snapshot::collect(text, |_| Ok(None)).is_err());
-        let fake = |fmt| Ok(Some(Format(fmt, null_mut())));
-        assert!(Snapshot::collect([Ok(u32::from(CF_LOCALE))], fake).is_err());
-        let text = [Ok(u32::from(CF_UNICODETEXT))];
-        assert_eq!(Snapshot::collect(text, fake).unwrap().0.len(), 1);
+    const DATA_OBJECT: u16 = 0xc001;
+    const OLE_PRIVATE: u16 = 0xc002;
+    const HTML: u16 = 0xc003;
+    const DROP_EFFECT: u16 = 0xc004;
+    const EXCLUDE: u16 = 0xc005;
+    const DELAYED: u16 = 0xc006;
+    const HISTORY: u16 = 0xc007;
+    const SYNC: u16 = 0xc008;
+    const DESCRIPTOR: u16 = 0xc009;
+    const MIME_HTML: u16 = 0xc00a;
+    const CHROMIUM_MARKER: u16 = 0xc00b;
+    const RTF: u16 = 0xc102;
+    const PNG: u16 = 0xc103;
+    const CUSTOM: u16 = 0xc104;
+
+    fn mock_name(fmt: u32) -> Option<String> {
+        Some(
+            match fmt as u16 {
+                DATA_OBJECT => "DataObject",
+                OLE_PRIVATE => "Ole Private Data",
+                HTML => "HTML Format",
+                MIME_HTML => "text/html",
+                DESCRIPTOR => "Object Descriptor",
+                DELAYED => "Clipboard Viewer Ignore",
+                CHROMIUM_MARKER => "Chromium Web Custom MIME Data Format",
+                RTF => "Rich Text Format",
+                PNG => "PNG",
+                DROP_EFFECT => "Preferred DropEffect",
+                HISTORY => "CanIncludeInClipboardHistory",
+                SYNC => "CanUploadToCloudClipboard",
+                EXCLUDE => "ExcludeClipboardContentFromMonitorProcessing",
+                _ => "Other registered data",
+            }
+            .into(),
+        )
+    }
+
+    fn offered(ids: &[u16]) -> impl Iterator<Item = Result<u32>> {
+        ids.iter().map(|&id| Ok(u32::from(id)))
     }
 
     #[test]
-    fn a_text_preview_cannot_replace_an_incomplete_clipboard_snapshot() {
-        for extra in [CF_ENHMETAFILE, CF_BITMAP, 0xC123] {
-            let offered = [CF_UNICODETEXT, extra].map(|fmt| Ok(u32::from(fmt)));
-            let snapshot = Snapshot::collect(offered, |fmt| {
-                Ok((fmt == u32::from(CF_UNICODETEXT)).then_some(Format(fmt, null_mut())))
+    fn exotic_or_metadata_only_clipboards_cannot_be_replaced() {
+        let metadata = Format::allocate(0, 4).unwrap();
+        for ids in [
+            &[CF_ENHMETAFILE][..],
+            &[CF_ENHMETAFILE, CF_METAFILEPICT],
+            &[CF_BITMAP, CF_PALETTE],
+            &[DATA_OBJECT, OLE_PRIVATE],
+            &[CF_LOCALE],
+            &[DATA_OBJECT, OLE_PRIVATE, CF_LOCALE],
+            &[EXCLUDE, DROP_EFFECT, DELAYED],
+            &[CF_ENHMETAFILE, HISTORY, SYNC],
+            &[DELAYED],
+        ] {
+            let result = Snapshot::collect(offered(ids), mock_name, |fmt| match fmt as u16 {
+                CF_LOCALE | EXCLUDE | DROP_EFFECT | HISTORY | SYNC => Ok(metadata.1),
+                DELAYED => Ok(null_mut()),
+                _ => panic!("requested an owner-dependent format"),
             });
-            assert!(snapshot.is_err(), "missing clipboard format {extra:#x}");
+            assert!(
+                matches!(result, Err(PlatformError::Unavailable(_))),
+                "{ids:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_offers_are_rejected_before_requesting_any_delayed_rendering() {
+        for ids in [
+            &[CF_UNICODETEXT, CF_OWNERDISPLAY][..],
+            &[CF_UNICODETEXT, CF_PRIVATEFIRST],
+            &[CF_UNICODETEXT, CF_BITMAP],
+            &[PNG, CF_PALETTE],
+            &[CF_BITMAP, HTML],
+            &[CF_ENHMETAFILE, CF_UNICODETEXT],
+            &[CF_UNICODETEXT, CF_METAFILEPICT],
+            &[DATA_OBJECT, OLE_PRIVATE, DESCRIPTOR, CF_ENHMETAFILE],
+        ] {
+            let mut requests = 0;
+            let result = Snapshot::collect(offered(ids), mock_name, |_| {
+                requests += 1;
+                Ok(null_mut())
+            });
+            assert!(result.is_err(), "{ids:?}");
+            assert_eq!(requests, 0, "{ids:?}");
+        }
+        assert!(
+            Snapshot::collect(offered(&[CF_TEXT, CUSTOM]), |_| None, |_| unreachable!()).is_err()
+        );
+    }
+
+    #[test]
+    fn ole_descriptors_are_not_standalone_payloads() {
+        for name in [
+            "Object Descriptor",
+            "Link Source Descriptor",
+            "Embed Source",
+            "Embedded Object",
+            "Link Source",
+            "OwnerLink",
+        ] {
+            let result = Snapshot::collect(
+                offered(&[CF_LOCALE, DESCRIPTOR]),
+                |_| Some(name.into()),
+                |_| panic!("no independent payload for {name}"),
+            );
+            assert!(result.is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn registered_payloads_are_required_even_with_plain_text_available() {
+        let text = Format::allocate(u32::from(CF_UNICODETEXT), 4).unwrap();
+        let empty = Format::allocate(0, 0).unwrap();
+        for id in [HTML, MIME_HTML, RTF, PNG, CUSTOM, DROP_EFFECT, DESCRIPTOR] {
+            for missing in [null_mut(), empty.1] {
+                let result = Snapshot::collect(offered(&[CF_UNICODETEXT, id]), mock_name, |fmt| {
+                    Ok(if fmt == text.0 { text.1 } else { missing })
+                });
+                assert!(result.is_err(), "missing format {id:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_standard_data_or_enumeration_error_aborts_even_with_a_text_preview() {
+        let text = Format::allocate(0, 4).unwrap();
+        for id in [CF_DIB, CF_HDROP, CF_UNICODETEXT] {
+            let result = Snapshot::collect(offered(&[CF_TEXT, id]), mock_name, |fmt| {
+                Ok(if fmt == u32::from(CF_TEXT) {
+                    text.1
+                } else {
+                    null_mut()
+                })
+            });
+            assert!(result.is_err());
+        }
+        assert!(
+            Snapshot::collect(
+                [Ok(u32::from(CF_TEXT)), Err(failed())],
+                mock_name,
+                |_| unreachable!()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn empty_registered_markers_can_be_skipped_only_with_a_real_payload() {
+        let marker = Format::allocate(u32::from(DELAYED), 0).unwrap();
+        let text = Format::allocate(u32::from(CF_UNICODETEXT), 4).unwrap();
+        for handle in [null_mut(), marker.1] {
+            let data = |fmt| Ok(if fmt == text.0 { text.1 } else { handle });
+            for id in [DELAYED, HISTORY, SYNC, EXCLUDE, CHROMIUM_MARKER] {
+                for ids in [
+                    [DATA_OBJECT, id, CF_UNICODETEXT],
+                    [CF_UNICODETEXT, id, OLE_PRIVATE],
+                ] {
+                    let snapshot = Snapshot::collect(offered(&ids), mock_name, data).unwrap();
+                    assert_eq!(snapshot.0.len(), 1);
+                    assert_eq!(snapshot.0[0].0, text.0);
+                }
+                assert!(Snapshot::collect(offered(&[id]), mock_name, data).is_err());
+            }
         }
     }
 
@@ -739,48 +928,34 @@ mod tests {
         );
     }
 
-    #[test]
-    fn snapshot_round_trips_ordered_binary_payloads_without_the_system_clipboard() {
-        // Real local allocations, mock enumeration and publication. No OpenClipboard.
-        let entries: &[(u16, &[u8])] = &[
-            (CF_UNICODETEXT, b"A\0B\0\0\0"),
-            (CF_TEXT, b"AB\0"),
-            (CF_DIB, b"\x28\0\0\0\x80\xff"),
-            (CF_BITMAP, b"synthetic"),
-            (CF_DIBV5, b"\x7c\0\0\0\xfe"),
-            (0xc101, b"<b>AB</b>\0"),
-            (0xc102, b"{\\rtf1 AB}\0"),
-            (0xc103, b"\x89PNG\r\n\x1a\n"),
-            (CF_HDROP, b"\x14\0\0\0a\0\0\0b\0\0\0\0\0"),
-            (0xc104, b"\0\xff\0\xfe"),
-        ];
-        let mut total = 0;
-        let mut snapshot =
-            Snapshot::collect(entries.iter().map(|(fmt, _)| Ok(u32::from(*fmt))), |fmt| {
-                assert_ne!(fmt, u32::from(CF_BITMAP));
-                let bytes = entries
-                    .iter()
-                    .find(|(id, _)| u32::from(*id) == fmt)
-                    .unwrap()
-                    .1;
-                let source = Format::allocate(fmt, bytes.len())?;
+    // Local allocations and mock publication only. Never open the system clipboard.
+    fn round_trip(ids: &[u16], entries: &[(u16, &[u8])]) {
+        let sources: Vec<_> = entries
+            .iter()
+            .map(|&(id, bytes)| {
+                let source = Format::allocate(u32::from(id), bytes.len()).unwrap();
                 unsafe {
                     let dst = GlobalLock(source.1);
                     assert!(!dst.is_null());
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast(), bytes.len());
                     GlobalUnlock(source.1);
                 }
-                Format::duplicate(fmt, source.1, &mut total).map(Some)
+                source
             })
-            .unwrap();
-        snapshot.exclude_history(|| 0xc105).unwrap();
-        snapshot.exclude_history(|| 0xc105).unwrap();
+            .collect();
+        let mut snapshot = Snapshot::collect(offered(ids), mock_name, |fmt| {
+            Ok(sources
+                .iter()
+                .find(|source| source.0 == fmt)
+                .expect("must not request a GDI or live OLE handle")
+                .1)
+        })
+        .unwrap();
+        drop(sources);
+        snapshot.exclude_history(|| u32::from(EXCLUDE)).unwrap();
+        snapshot.exclude_history(|| u32::from(EXCLUDE)).unwrap();
         let empty = Cell::new(false);
-        let mut expected = entries
-            .iter()
-            .copied()
-            .filter(|(id, _)| *id != CF_BITMAP)
-            .chain([(0xc105, &[0u8; 4][..])]);
+        let mut expected = entries.iter().copied().chain([(EXCLUDE, &[0u8; 4][..])]);
         snapshot
             .publish(
                 || {
@@ -806,7 +981,95 @@ mod tests {
             )
             .unwrap();
         assert!(expected.next().is_none());
-        let mut snapshot = Snapshot::collect([], |_| unreachable!()).unwrap();
+    }
+
+    #[test]
+    fn web_copy_restores_unicode_locale_and_html_without_live_ole_handles() {
+        round_trip(
+            &[DATA_OBJECT, CF_UNICODETEXT, CF_LOCALE, HTML, OLE_PRIVATE],
+            &[
+                (CF_UNICODETEXT, b"A\0B\0\0\0"),
+                (CF_LOCALE, b"\x09\x04\0\0"),
+                (HTML, b"<b>AB</b>\0"),
+            ],
+        );
+    }
+
+    #[test]
+    fn screenshots_restore_both_dibs_in_either_bitmap_order() {
+        let entries: &[(u16, &[u8])] = &[
+            (CF_DIB, b"\x28\0\0\0\x80\xff"),
+            (CF_DIBV5, b"\x7c\0\0\0\xfe"),
+        ];
+        round_trip(
+            &[CF_BITMAP, CF_DIB, CF_DIBV5, DATA_OBJECT, OLE_PRIVATE],
+            entries,
+        );
+        round_trip(
+            &[
+                CF_PALETTE,
+                CF_DIB,
+                CF_BITMAP,
+                CF_DIBV5,
+                CF_METAFILEPICT,
+                CF_ENHMETAFILE,
+            ],
+            entries,
+        );
+        round_trip(&[CF_DIBV5, CF_BITMAP, CF_PALETTE], &entries[1..]);
+    }
+
+    #[test]
+    fn vector_views_require_a_preserved_rich_document_or_image() {
+        for rich in [HTML, RTF, PNG, CF_DIB, CF_DIBV5] {
+            round_trip(
+                &[CF_ENHMETAFILE, CF_UNICODETEXT, rich, CF_METAFILEPICT],
+                &[(CF_UNICODETEXT, b"A\0\0\0"), (rich, b"rich\0payload")],
+            );
+        }
+    }
+
+    #[test]
+    fn explorer_copy_restores_paths_and_drop_effect() {
+        round_trip(
+            &[DATA_OBJECT, CF_HDROP, DROP_EFFECT, OLE_PRIVATE],
+            &[
+                (CF_HDROP, b"\x14\0\0\0a\0\0\0b\0\0\0\0\0"),
+                (DROP_EFFECT, b"\x01\0\0\0"),
+            ],
+        );
+    }
+
+    #[test]
+    fn snapshot_round_trips_ordered_binary_payloads_without_the_system_clipboard() {
+        round_trip(
+            &[
+                CF_UNICODETEXT,
+                CF_TEXT,
+                CF_OEMTEXT,
+                CF_BITMAP,
+                CF_DIB,
+                RTF,
+                PNG,
+                CUSTOM,
+                CF_ENHMETAFILE,
+            ],
+            &[
+                (CF_UNICODETEXT, b"A\0B\0\0\0"),
+                (CF_TEXT, b"AB\0"),
+                (CF_OEMTEXT, b"AB\0"),
+                (CF_DIB, b"\x28\0\0\0\x80\xff"),
+                (RTF, b"{\\rtf1 AB}\0"),
+                (PNG, b"\x89PNG\r\n\x1a\n"),
+                (CUSTOM, b"\0\xff\0\xfe"),
+            ],
+        );
+    }
+
+    #[test]
+    fn empty_clipboard_stays_empty_without_a_history_marker() {
+        let empty = Cell::new(true);
+        let mut snapshot = Snapshot::collect([], mock_name, |_| unreachable!()).unwrap();
         snapshot
             .exclude_history(|| panic!("empty must stay empty"))
             .unwrap();
@@ -828,10 +1091,35 @@ mod tests {
         reserve_bytes(&mut total, FORMAT_LIMIT).unwrap();
         reserve_bytes(&mut total, SNAPSHOT_LIMIT - FORMAT_LIMIT).unwrap();
         assert!(reserve_bytes(&mut total, 1).is_err());
-        let many = (0..=FORMAT_COUNT_LIMIT).map(|n| Ok(0xc000 + n as u32));
-        assert!(Snapshot::collect(many, |fmt| Ok(Some(Format(fmt, null_mut())))).is_err());
-        let bitmap_first = [CF_BITMAP, CF_DIB].map(|id| Ok(u32::from(id)));
-        assert!(Snapshot::collect(bitmap_first, |_| unreachable!()).is_err());
+        let many = (0..=FORMAT_COUNT_LIMIT).map(|_| Ok(u32::from(CF_BITMAP)));
+        assert!(matches!(
+            Snapshot::collect(many, mock_name, |_| unreachable!()),
+            Err(PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE))
+        ));
+    }
+
+    #[test]
+    fn oversized_dib_or_aggregate_is_never_treated_as_an_optional_format() {
+        let large = Format::allocate(0, FORMAT_LIMIT + 1).unwrap();
+        let full = Format::allocate(0, FORMAT_LIMIT).unwrap();
+        let text = Format::allocate(0, 4).unwrap();
+        for (ids, image) in [
+            (&[CF_TEXT, CF_BITMAP, CF_DIB][..], large.1),
+            (&[CF_TEXT, 0xc103], large.1),
+            (&[CF_TEXT, CF_DIB, CF_DIBV5], full.1),
+        ] {
+            let result = Snapshot::collect(offered(ids), mock_name, |fmt| {
+                Ok(if fmt == u32::from(CF_TEXT) {
+                    text.1
+                } else {
+                    image
+                })
+            });
+            assert!(matches!(
+                result,
+                Err(PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE))
+            ));
+        }
     }
 
     #[test]
