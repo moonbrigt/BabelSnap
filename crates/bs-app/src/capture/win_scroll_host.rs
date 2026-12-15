@@ -28,6 +28,7 @@ mod wheel;
 use wheel::WheelCycle;
 #[path = "win_scroll_sampling.rs"]
 mod sampling;
+#[cfg(test)]
 use sampling::SAMPLE_INTERVAL;
 use sampling::{Observation, Sampling};
 #[cfg(test)]
@@ -501,15 +502,22 @@ fn drive_wheel(
         return Mode::Unavailable;
     };
     let blocked = [
-        Some(layers.layout.bounds),
-        layers.hint_bounds,
-        layers.preview_bounds,
+        layers.layout.bounds,
+        layers.hint_bounds.unwrap_or_default(),
+        layers.preview_bounds.unwrap_or_default(),
     ];
     let area = wheel::target_area(layers.region, observed.viewport);
     let cycle = cycle.get_or_insert_with(|| {
-        let blocked: Vec<_> = blocked.into_iter().flatten().collect();
-        WheelCycle::new(wheel::targets(area, pointer, &blocked))
+        let points = wheel::targets(area, pointer, &blocked);
+        if target.prefers_system_wheel() {
+            WheelCycle::with_initial_method(points, wheel::Method::System)
+        } else {
+            WheelCycle::new(points)
+        }
     });
+    if !gap && observed.viewport.is_some() {
+        cycle.constrain_to(area, &blocked);
+    }
     loop {
         match cycle.advance(Instant::now(), observed.height, area.height as u32, gap) {
             wheel::Action::Wait => return Mode::Automatic { gap },
@@ -523,10 +531,18 @@ fn drive_wheel(
                 }
                 // The first probe can predate viewport detection. Recheck
                 // even a previously successful point against the latest pane.
-                if area.contains(point) && !blocked.iter().flatten().any(|r| r.contains(point)) {
+                let allowed = |p| area.contains(p) && !blocked.iter().any(|r| r.contains(p));
+                if allowed(point) {
                     let result = match method {
-                        wheel::Method::Posted => target.post_wheel(point, delta),
-                        wheel::Method::System => watch.inject_wheel(target, point, delta),
+                        wheel::Method::Posted => watch.post_wheel(target, point, delta),
+                        wheel::Method::System => match watch.park_for_wheel(target, point) {
+                            Ok(true) => {
+                                cycle.parked(Instant::now());
+                                return Mode::Automatic { gap };
+                            }
+                            Ok(false) => watch.inject_parked(target, delta, allowed),
+                            Err(error) => Err(error),
+                        },
                     };
                     if let Some(mode) = Mode::after_wheel(result, gap) {
                         return mode;
@@ -554,16 +570,25 @@ pub(super) fn materialize(session: &ScrollSession) -> CapturedFrame {
     }
 }
 
+struct BarPress {
+    button: ScrollButton,
+    automatic: bool,
+}
+
 fn bar_click(
-    pressed: &mut Option<ScrollButton>,
+    pressed: &mut Option<BarPress>,
     msg: &MSG,
     layout: &ScrollBar,
+    mode: Mode,
 ) -> Option<ScrollButton> {
     let p = IntPoint::new(msg.lParam as i16 as i32, (msg.lParam >> 16) as i16 as i32);
     let hit = layout.hit(p);
     match msg.message {
         WM_LBUTTONDOWN => {
-            *pressed = hit;
+            *pressed = hit.map(|button| BarPress {
+                button,
+                automatic: mode.automatic(),
+            });
             if hit.is_some() {
                 capture_press(msg.hwnd);
                 unsafe {
@@ -576,13 +601,19 @@ fn bar_click(
                 }
             }
         }
-        WM_MOUSEMOVE if pressed.is_some() && hit != *pressed => {
+        WM_MOUSEMOVE if pressed.as_ref().is_some_and(|p| Some(p.button) != hit) => {
             pressed.take();
             release_press(msg.hwnd);
         }
         WM_LBUTTONUP => {
             let down = pressed.take();
-            if release_press(msg.hwnd) && down == hit {
+            if release_press(msg.hwnd)
+                && let Some(down) = down
+                && Some(down.button) == hit
+                // A pointer takeover or Space may already have fulfilled
+                // the action the button represented at mouse-down.
+                && (down.button != ScrollButton::Toggle || down.automatic == mode.automatic())
+            {
                 return hit;
             }
         }
@@ -762,7 +793,7 @@ fn run_session(
             } else if hotkey && msg.wParam == SAVE_HOTKEY as usize {
                 Some(ScrollButton::Save)
             } else if is_bar {
-                bar_click(&mut pressed, &msg, &layers.layout)
+                bar_click(&mut pressed, &msg, &layers.layout, mode)
             } else {
                 None
             };
@@ -817,15 +848,7 @@ fn run_session(
                 Mode::Manual
             };
         }
-        if mode.automatic()
-            && let (Some(start), Some(p)) = (auto_pointer, cursor_position())
-            && region.contains(p)
-            && !layers.layout.contains_card(p)
-            && cycle.as_ref().map_or_else(
-                || p.x.abs_diff(start.x) > 8 || p.y.abs_diff(start.y) > 8,
-                |cycle| cycle.pointer_moved(Instant::now(), start, p),
-            )
-        {
+        if mode.automatic() && takeover.as_ref().is_some_and(WheelTakeover::pointer_moved) {
             mode.toggle();
         }
         if let Some(worker) = sampling.as_ref() {
@@ -1053,11 +1076,41 @@ fn auto_button_keeps_target_focus_and_delivers_the_click() {
             ..Default::default()
         };
         assert_eq!(
-            bar_click(&mut pressed, &msg, &layers.layout),
+            bar_click(&mut pressed, &msg, &layers.layout, Mode::Manual),
             (message == WM_LBUTTONUP).then_some(ScrollButton::Toggle)
         );
     }
     assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+}
+
+#[cfg(test)]
+#[test]
+fn pause_press_does_not_restart_after_pointer_takeover_before_release() {
+    let screen = IntRect::new(-20000, -20000, 1280, 800);
+    let area = IntRect::new(-19800, -19800, 640, 360);
+    let layers = Layers::new(screen, screen, area, 1.).unwrap();
+    let layout = &layers.layout;
+    let y = layout.bounds.height / 2;
+    let x = (0..layout.bounds.width)
+        .find(|&x| layout.hit(IntPoint::new(x, y)) == Some(ScrollButton::Toggle))
+        .unwrap();
+    let mut pressed = None;
+    let mut click = |message, mode| {
+        let msg = MSG {
+            hwnd: layers.bar.window.0,
+            message,
+            lParam: ((y << 16) | x) as isize,
+            ..Default::default()
+        };
+        bar_click(&mut pressed, &msg, layout, mode)
+    };
+    let mut mode = Mode::Automatic { gap: false };
+    assert_eq!(click(WM_LBUTTONDOWN, mode), None);
+    mode.toggle(); // The host observed pointer movement while the button was held.
+    assert_eq!(mode, Mode::Paused);
+    assert_eq!(click(WM_LBUTTONUP, mode), None);
+    assert_eq!(click(WM_LBUTTONDOWN, mode), None);
+    assert_eq!(click(WM_LBUTTONUP, mode), Some(ScrollButton::Toggle));
 }
 
 #[cfg(test)]
@@ -1096,6 +1149,7 @@ fn orphan_edit_release_is_ignored_and_only_a_matched_click_edits() {
                 ..Default::default()
             },
             layout,
+            Mode::Manual,
         )
     };
     assert_eq!(event(WM_LBUTTONUP, ScrollButton::Edit), None);

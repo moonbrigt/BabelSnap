@@ -68,16 +68,16 @@ component ModelRow inherits Rectangle {
                 enabled: !root.waiting;
                 activated => { root.configure(root.item.id); }
             }
-            if root.binding && !root.item.selectable && root.item.reason != "": ChoiceButton {
+            if root.binding && !root.item.selectable && root.item.reason != "" && !root.offer-download: ChoiceButton {
                 muted-label: true;
                 label: I18n.t("原因", "Why?");
                 accessible-description: root.item.name + " " + root.item.reason + " " + root.item.status;
                 activated => { root.explain(root.item.name + " · " + root.item.reason); }
             }
             if root.offer-download: ActionButton {
-                label: I18n.t("下载", "Download");
+                label: root.item.reason != "" ? I18n.t("补齐基础包", "Install base") : I18n.t("下载", "Download");
                 enabled: !root.waiting && !root.download-busy;
-                accessible-description: root.item.name + " " + root.item.summary;
+                accessible-description: root.item.name + " " + root.item.summary + " " + root.item.reason;
                 activated => { root.download(root.item.id); }
             }
             if root.item.testable && !root.offer-download: ChoiceButton {
@@ -280,7 +280,7 @@ export component ModelPoolView inherits FocusScope {
                                     ModelRow {
                                         item: row;
                                         binding: root.binding;
-                                        offer-download: root.kind == PoolKind.translation && row.downloadable && !row.ready;
+                                        offer-download: row.downloadable && !row.ready;
                                         download-busy: root.downloading != "";
                                         download(id) => { root.confirm-id = ""; root.download(id, false); }
                                         testing: root.testing == row.id;

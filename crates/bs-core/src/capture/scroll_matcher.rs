@@ -579,6 +579,65 @@ type Alignment<T> = Result<(ScrollMatchOutcome, Option<T>), AnchorConflict>;
 
 pub struct ScrollMatcher;
 impl ScrollMatcher {
+    // Mirror the downward clear-corner check at the committed top. Require a
+    // solid old rectangle, matching borders and newly revealed texture.
+    pub(super) fn cleared_top_corner(
+        old: FrameView<'_>,
+        new: FrameView<'_>,
+        r: IntRect,
+        prepend: u32,
+    ) -> Option<IntRect> {
+        let top = r.y as usize;
+        let dy = prepend as usize;
+        let end = (old.height as usize).min(r.bottom() as usize - dy);
+        if top + 4 >= end {
+            return None;
+        }
+        let left = r.x as usize;
+        let right = r.right() as usize;
+        let first = old.row(top).as_chunks::<4>().0;
+        for edge in [left, right - 1] {
+            let color = first[edge];
+            let solid = |&x: &usize| first[x] == color;
+            let (cols, neighbor) = if edge == left {
+                let n = (left..right).take_while(solid).count();
+                (left..left + n, left + n)
+            } else {
+                let n = (left..right).rev().take_while(solid).count();
+                (right - n..right, (right - n).saturating_sub(1))
+            };
+            if cols.len() < 4 || cols.len() * 5 > right - left {
+                continue;
+            }
+            let bytes = cols.start * 4..cols.end * 4;
+            let bottom = (top..end)
+                .find(|&y| old.row(y)[bytes.clone()] != old.row(top)[bytes.clone()])
+                .unwrap_or(end);
+            if bottom < top + 4
+                || bottom == end
+                || old.row(bottom)[bytes.clone()] != new.row(bottom + dy)[bytes.clone()]
+            {
+                continue;
+            }
+            let mut boundary = 0;
+            let mut revealed = 0;
+            for y in top..bottom {
+                let adjacent = old.row(y).as_chunks::<4>().0[neighbor];
+                let line = new.row(y + dy);
+                boundary +=
+                    usize::from(adjacent != color && line.as_chunks::<4>().0[neighbor] == adjacent);
+                let patch = &line[bytes.clone()];
+                revealed += usize::from(
+                    patch != &new.row(y + dy - 1)[bytes.clone()] && anchors::detailed(patch),
+                );
+            }
+            if boundary * 2 >= bottom - top && revealed * 2 >= bottom - top {
+                return Some(viewport::rect(cols, top..bottom));
+            }
+        }
+        None
+    }
+
     pub(super) fn only_indicator_changed(
         previous: FrameView<'_>,
         next: FrameView<'_>,
@@ -614,7 +673,12 @@ impl ScrollMatcher {
             (w / 25).clamp(4, 8)..w - (w / 8).clamp(16, 26)
         };
         if let Some(r) = known {
-            let result = Self::match_viewport(previous, next, r, true)?;
+            let result = match Self::match_viewport(previous, next, r, true) {
+                Err(AnchorConflict::DisputedColumns) if r.width as usize == w => {
+                    return Self::upward_scrollbar_match(previous, next, r);
+                }
+                other => other?,
+            };
             if result.0 != NoOverlap {
                 return Ok(result);
             }
@@ -659,6 +723,164 @@ impl ScrollMatcher {
         Ok((result, body.map(|body| viewport::rect(0..w, body))))
     }
 
+    // A scrollbar has a fixed track and a single solid thumb. Low detail
+    // alone cannot distinguish a moving document column from that track.
+    fn scrollbar(rows: FrameView<'_>, right: usize) -> Option<(&[u8], &[u8], Range<usize>)> {
+        let h = rows.height as usize;
+        let gutter = |y| &rows.row(y)[right * 4..];
+        let track = if gutter(0) == gutter(h / 2) {
+            gutter(0)
+        } else {
+            gutter(h - 1)
+        };
+        let start = (0..h).find(|&y| gutter(y) != track)?;
+        let thumb = gutter(start);
+        let end = (start..h).find(|&y| gutter(y) != thumb).unwrap_or(h);
+        if end - start < 4 || (end - start) * 4 > h || (end..h).any(|y| gutter(y) != track) {
+            return None;
+        }
+        let track_pixels = track.as_chunks::<4>().0;
+        let thumb_pixels = thumb.as_chunks::<4>().0;
+        let mut changed = (0..track_pixels.len()).filter(|&x| track_pixels[x] != thumb_pixels[x]);
+        let first = changed.next()?;
+        let last = changed.next_back().unwrap_or(first);
+        if thumb_pixels[first..=last]
+            .iter()
+            .any(|p| *p != thumb_pixels[first])
+        {
+            return None;
+        }
+        Some((track, thumb, start..end))
+    }
+
+    fn upward_scrollbar_match(
+        previous: FrameView<'_>,
+        next: FrameView<'_>,
+        r: IntRect,
+    ) -> Alignment<IntRect> {
+        let a = previous.subview(r);
+        let b = next.subview(r);
+        let w = r.width as usize;
+        let h = r.height as usize;
+        let right = w - (w / 20).min(16);
+        let conflict = AnchorConflict::DisputedColumns;
+        let Some((track, thumb, old)) = Self::scrollbar(a, right) else {
+            return Err(conflict);
+        };
+        let Some((next_track, next_thumb, new)) = Self::scrollbar(b, right) else {
+            return Err(conflict);
+        };
+        if track != next_track
+            || thumb != next_thumb
+            || old.len() != new.len()
+            || new.start > old.start
+        {
+            return Err(conflict);
+        }
+        // A document marker can look exactly like a thumb. If the adjacent
+        // body and marker together support downward motion, do not strip it.
+        if let Some((
+            ScrollMatchOutcome::Matched {
+                seam_in_prev,
+                seam_in_next,
+                ..
+            },
+            _,
+        )) = anchors::exact(a, b, &(w / 2..w), Some(&(0..h)))?
+            && seam_in_prev > seam_in_next
+        {
+            return Err(conflict);
+        }
+        let Some((
+            outcome @ ScrollMatchOutcome::Matched {
+                seam_in_prev,
+                seam_in_next,
+                shift_px,
+                ..
+            },
+            _,
+        )) = anchors::exact(a, b, &(0..right), Some(&(0..h)))?
+        else {
+            return Err(conflict);
+        };
+        let dy = shift_px as usize;
+        if seam_in_prev >= seam_in_next || h - dy < SHORT_OVERLAP_END || old.start - new.start >= dy
+        {
+            return Err(conflict);
+        }
+        let mut changed = 0;
+        for (old, new) in a.rows().zip(b.rows().skip(dy)) {
+            if old != new {
+                changed += 1;
+                if changed * 4 > h - dy || old[..right * 4] != new[..right * 4] {
+                    return Err(conflict);
+                }
+            }
+        }
+        Ok(Self::translate(outcome, r.y as u32, r))
+    }
+
+    // extend_motion checks the lower frame's incoming lines. When moving up,
+    // also inspect the upper frame's new lines before the rails are filled.
+    fn extend_top(above: FrameView<'_>, below: FrameView<'_>, r: IntRect, dy: usize) -> IntRect {
+        let w = above.width as usize;
+        let (left, right) = (r.x as usize, r.right() as usize);
+        if left == 0 && right == w {
+            return r;
+        }
+        let top = r.y as usize;
+        let incoming = top..top + dy;
+        let overlap = top..r.bottom() as usize - dy;
+        let minimum = (w / 30).clamp(4, 14);
+        let mut fresh = vec![false; w];
+        let mut contrast = vec![false; w];
+        // Include the inside neighbor on each side so a one-pixel gap
+        // at the former viewport boundary can be checked from both sides.
+        for x in (0..=left).chain(right - 1..w) {
+            let value = |frame: FrameView<'_>, y| frame.gray(&frame.row(y).as_chunks::<4>().0[x]);
+            let first = value(above, top);
+            for y in incoming.clone() {
+                let new = value(above, y);
+                fresh[x] |= if above.format == below.format {
+                    above.row(y).as_chunks::<4>().0[x] != below.row(y).as_chunks::<4>().0[x]
+                } else {
+                    new.abs_diff(value(below, y)) > 2
+                };
+                contrast[x] |= new.abs_diff(first) > 2;
+                if fresh[x] && contrast[x] {
+                    break;
+                }
+            }
+        }
+        let extends = |&x: &usize| {
+            // Allow a single canvas-coloured pixel inside a textured scanline.
+            (fresh[x] || (x > 0 && x + 1 < w && fresh[x - 1] && fresh[x + 1]))
+                && overlap.clone().all(|y| {
+                    let a = above.row(y + dy).as_chunks::<4>().0[x];
+                    let b = below.row(y).as_chunks::<4>().0[x];
+                    above.gray(&a).abs_diff(below.gray(&b)) <= 2
+                })
+        };
+        let width = |cols: Range<usize>| {
+            if cols.len() >= minimum
+                && (contrast[cols.clone()].iter().all(|&v| v)
+                    || incoming
+                        .clone()
+                        .any(|y| anchors::detailed(&above.row(y)[cols.start * 4..cols.end * 4])))
+            {
+                cols.len()
+            } else {
+                0
+            }
+        };
+        let a = left - (0..left).rev().take_while(extends).count();
+        let b = right + (right..w).take_while(extends).count();
+        viewport::rect(
+            left - width(a..left)..right + width(right..b),
+            top..r.bottom() as usize,
+        )
+    }
+
     fn match_viewport(
         previous: FrameView<'_>,
         next: FrameView<'_>,
@@ -686,11 +908,14 @@ impl ScrollMatcher {
         } else {
             (next, previous)
         };
-        let viewport = if locked {
+        let mut viewport = if locked {
             viewport::extend_motion(above, below, rect, shift_px as usize)
         } else {
             viewport::extend(above, below, rect, shift_px as usize)
         };
+        if seam_in_prev < seam_in_next {
+            viewport = Self::extend_top(above, below, viewport, shift_px as usize);
+        }
         if !locked && viewport != rect {
             // A cropped search may have excluded an entire reverse overlap.
             // Require the same unique signed displacement in the restored view.

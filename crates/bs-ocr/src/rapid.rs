@@ -162,6 +162,14 @@ impl RapidOcrSlot {
     }
 
     fn resolve_files(&self, model: &ModelAsset) -> Result<RapidOcrFiles, ProviderError> {
+        if model.provider_key == RAPID_MULTILANG
+            && (model.install_state == bs_core::ModelInstallState::Error
+                || !bs_providers::downloads::rapid_recognizer_present(model))
+        {
+            return Err(ProviderError::NotInstalled(
+                "RapidOCR 识别文件缺失或校验失败，请重新下载或导入".into(),
+            ));
+        }
         if let Some(manifest) = rapid_package(&model.provider_key) {
             let missing = self.missing_files(manifest).collect::<Vec<_>>();
             if !missing.is_empty() {

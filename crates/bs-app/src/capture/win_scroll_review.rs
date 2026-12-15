@@ -109,6 +109,7 @@ fn manual_idle_and_automatic_bottom_keep_the_session_open() {
     cycle.observe(start + SAMPLE_INTERVAL, Sample::AlreadyCaptured);
     for attempt in 1..=4 {
         let now = start + WHEEL_INTERVAL * attempt;
+        cycle.observe(now, idle);
         assert_eq!(
             cycle.advance(now, 400, 400, false),
             wheel::Action::Wheel(point, wheel::Method::Posted, -120)
@@ -172,11 +173,30 @@ fn quiet_posts_probe_system_input_and_alternate_points_before_pausing() {
                 Action::Wait
             );
         }
-        assert_eq!(cycle.advance(now, 400, 400, false), action);
-        if action == Action::Wheel(center, Method::System, -120) {
-            assert!(!cycle.pointer_moved(now, cursor, center));
-            assert!(cycle.pointer_moved(now, cursor, IntPoint::new(center.x + 12, center.y)));
-            assert!(cycle.pointer_moved(now + SAMPLE_INTERVAL, cursor, center));
+        let dispatched = cycle.advance(now, 400, 400, false);
+        assert_eq!(dispatched, action);
+        if let Action::Wheel(park, Method::System, -120) = dispatched
+            && park != cursor
+        {
+            cycle.parked(now);
+            assert_eq!(
+                cycle.advance(now + SAMPLE_INTERVAL, 400, 400, false),
+                Action::Wait
+            );
+            assert_eq!(
+                cycle.advance(now + SAMPLE_INTERVAL * 2, 400, 400, false),
+                action
+            );
+            // While parked, the center stays the anchor across samples.
+            // Once released, a move from the original cursor still counts.
+            assert!(!WheelTakeover::moved_from(park, center));
+            assert!(WheelTakeover::moved_from(
+                park,
+                IntPoint::new(center.x + 12, center.y)
+            ));
+            assert!(WheelTakeover::moved_from(cursor, center));
+            cycle.observe(now + SAMPLE_INTERVAL * 3, Sample::Unchanged);
+            continue;
         }
         cycle.observe(now + SAMPLE_INTERVAL, Sample::Unchanged);
     }
@@ -216,6 +236,7 @@ fn successful_wheel_tunes_against_inner_height() {
             score: 1.,
         }),
     );
+    cycle.observe(start + WHEEL_INTERVAL, Sample::Unchanged);
     assert_eq!(
         cycle.advance(start + WHEEL_INTERVAL, 882, 250, false),
         wheel::Action::Wheel(point, wheel::Method::Posted, -90)

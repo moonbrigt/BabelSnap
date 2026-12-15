@@ -255,8 +255,14 @@ fn fixture_images() -> (CapturedFrame, CapturedFrame) {
     (frame, history)
 }
 
-fn make_fixture(region: IntRect) -> Box<Fixture> {
-    let class: Vec<u16> = "BabelSnapTask100Fixture\0".encode_utf16().collect();
+fn make_fixture(region: IntRect, browser: bool) -> Box<Fixture> {
+    // Exercise real GetClassNameW and the full host against a test-owned root.
+    let name = if browser {
+        "Chrome_WidgetWin_1"
+    } else {
+        "BabelSnapTask100Fixture"
+    };
+    let class: Vec<u16> = name.encode_utf16().chain([0]).collect();
     let module = unsafe { GetModuleHandleW(null()) };
     unsafe {
         RegisterClassW(&WNDCLASSW {
@@ -352,6 +358,7 @@ fn activate_fixture(hwnd: HWND, region: IntRect) {
 enum Start {
     Manual,
     Hotkey,
+    Browser,
     Button,
 }
 
@@ -404,10 +411,14 @@ fn drive(region: IntRect, screen: IntRect, start: Start, fixture: &Fixture) -> S
                 PostMessageW(bar, WM_LBUTTONDOWN, 0, ((y << 16) | toggle) as isize);
                 PostMessageW(bar, WM_LBUTTONUP, 0, ((y << 16) | toggle) as isize);
             }
-        } else if start == Start::Hotkey {
+        } else if matches!(start, Start::Hotkey | Start::Browser) {
             unsafe { PostMessageW(bar, WM_HOTKEY, SPACE_HOTKEY as usize, 0) };
         }
+        let mut parked = Vec::new();
         while wheels.offset.load(Relaxed) < ADVANCE && Instant::now() < deadline {
+            if automatic && wheels.offset.load(Relaxed) > 0 {
+                parked.push(cursor_position());
+            }
             if !automatic && target.inject_wheel(center, -120).is_err() {
                 break;
             }
@@ -421,6 +432,7 @@ fn drive(region: IntRect, screen: IntRect, start: Start, fixture: &Fixture) -> S
         } else {
             true
         };
+        let restored = cursor_position();
         unsafe {
             PostMessageW(bar, WM_LBUTTONDOWN, 0, ((y << 16) | x) as isize);
             PostMessageW(bar, WM_LBUTTONUP, 0, ((y << 16) | x) as isize);
@@ -433,6 +445,23 @@ fn drive(region: IntRect, screen: IntRect, start: Start, fixture: &Fixture) -> S
         }
         assert!(positioned, "pointer did not reach the auto-scroll button");
         assert!(settled, "wheel kept firing after bottom");
+        if automatic {
+            assert!(
+                !parked.is_empty(),
+                "no steady park during automatic scrolling"
+            );
+            for point in &parked {
+                let p = point.expect("missing cursor position");
+                assert!(VIEWPORT.contains(IntPoint::new(p.x - region.x, p.y - region.y)));
+                assert_eq!(*point, parked[0], "pointer moved between ticks");
+            }
+        }
+        let expected = if start == Start::Button {
+            Some(button)
+        } else {
+            prior
+        };
+        assert_eq!(restored, expected, "pointer was not restored at bottom");
     });
     // The input worker lives only for this test fixture and joins after capture.
     let result = run_session(
@@ -478,13 +507,14 @@ fn native_modal_manual_and_auto_scroll() {
         (Start::Manual, "02-inner-modal-manual-long-capture.png"),
         (Start::Hotkey, "01-inner-modal-long-capture.png"),
         (Start::Button, "03-inner-modal-button-long-capture.png"),
+        (Start::Browser, "04-inner-modal-browser-long-capture.png"),
     ] {
         let automatic = start != Start::Manual;
-        let fixture = make_fixture(region);
+        let fixture = make_fixture(region, start == Start::Browser);
         assert_eq!(unsafe { GetForegroundWindow() }, fixture.window.0);
         let prior = cursor_position().unwrap();
         let sidebar = IntPoint::new(region.x + 85, region.y + 210);
-        if start == Start::Hotkey {
+        if matches!(start, Start::Hotkey | Start::Browser) {
             assert_ne!(unsafe { SetCursorPos(sidebar.x, sidebar.y) }, 0);
         }
         let initial = capture(region).unwrap();
@@ -496,12 +526,15 @@ fn native_modal_manual_and_auto_scroll() {
             .unwrap();
         }
         let session = drive(region, screen, start, &fixture);
-        if start == Start::Hotkey && cursor_position() == Some(sidebar) {
+        if matches!(start, Start::Hotkey | Start::Browser) && cursor_position() == Some(sidebar) {
             unsafe { SetCursorPos(prior.x, prior.y) };
         }
         let final_frame = materialize(&session);
         assert_eq!(fixture.wheels.offset.load(Relaxed), ADVANCE);
         assert!(fixture.wheels.system.load(Relaxed) > 0);
+        if start == Start::Browser {
+            assert_eq!(fixture.wheels.posted.load(Relaxed), 0);
+        }
         if start == Start::Button {
             assert_eq!(unsafe { GetForegroundWindow() }, fixture.window.0);
             assert!(fixture.wheels.posted.load(Relaxed) >= 1);
