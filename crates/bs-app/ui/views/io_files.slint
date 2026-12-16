@@ -3,7 +3,7 @@ import { I18n, Palette, Metrics, SettingInput, TabStrip, SegmentedTab, Card, Ico
 
 export struct DocumentRow {
     ticket: int, name: string, format: string, status: string,
-    pending: bool, busy: bool, cancelling: bool, complete: bool, failed: bool,
+    pending: bool, busy: bool, cancelling: bool, complete: bool, failed: bool, retry: bool,
 }
 
 export global IoFiles {
@@ -15,7 +15,8 @@ export global IoFiles {
     in property <image> translated-image;
     in property <image> fitted-preview;
     callback resize-preview(image, int, int);
-    in-out property <bool> show-original;
+    in property <bool> show-original: true;
+    callback show-frame(bool);
     in-out property <float> zoom: 1;
     in property <string> image-source;
     in property <bool> has-overflow;
@@ -43,8 +44,10 @@ export global IoFiles {
 }
 
 // Preserve path entry as a secondary chooser on platforms without a native dialog.
-component PathChooser inherits PopupWindow {
+export component PathChooser inherits PopupWindow {
     in property <bool> for-image;
+    close-policy: close-on-click-outside;
+    forward-focus: entry;
     width: 310px;
     height: 104px;
     Card { VerticalLayout {
@@ -59,7 +62,7 @@ component PathChooser inherits PopupWindow {
 component PasteButton inherits ActionButton {
     width: 220px;
     large: true;
-    label: I18n.t("从剪贴板中粘贴", "Paste from clipboard");
+    label: I18n.t("粘贴图片", "Paste image") + "  Ctrl+V";
     leading-inset: 35px;
     Path {
         x: (parent.width - caption-measure.preferred-width - 24px) / 2;
@@ -76,10 +79,8 @@ component DropCard inherits Card {
     vertical-stretch: 1;
     min-height: 240px;
     function browse() {
-        if !IoFiles.native-picker { chooser.show(); }
-        else if root.for-image { IoFiles.pick-image(); } else { IoFiles.pick-document(); }
+        if root.for-image { IoFiles.pick-image(); } else { IoFiles.pick-document(); }
     }
-    chooser := PathChooser { for-image: root.for-image; }
     HorizontalLayout {
         padding: 10px;
         Rectangle {
@@ -114,7 +115,7 @@ component DropCard inherits Card {
                 if root.for-image: HorizontalLayout { alignment: center;
                     PasteButton { activated => { IoFiles.paste-image(); } }
                 }
-                Hint { min-width: 0px; text: root.for-image ? I18n.t("支持的文件类型：.jpg、.jpeg、.png、.webp、.bmp", "Supported file types: .jpg, .jpeg, .png, .webp, .bmp")
+                Hint { min-width: 0px; text: root.for-image ? I18n.t("支持 .jpg、.jpeg、.png、.webp、.bmp（上限 20 MiB）", "JPG, JPEG, PNG, WebP or BMP (up to 20 MiB)")
                     : I18n.t("支持的文件类型：.docx、.pptx、.xlsx、.pdf（单个上限 50 MiB）", "Supported file types: .docx, .pptx, .xlsx, .pdf (50 MiB per file)");
                     font-size: 12px; horizontal-alignment: center; }
             }
@@ -151,8 +152,8 @@ export component ImageTranslationView inherits VerticalLayout {
                 private property <bool> wrap-actions: modes.preferred-width + actions.preferred-width + 8px > self.width;
                 height: wrap-actions ? 72px : 34px;
                 modes := TabStrip { x: 0px; y: 0px; width: self.preferred-width; height: 34px;
-                    SegmentedTab { compact: true; label: I18n.t("原位译图", "Translated"); selected: !IoFiles.show-original; enabled: IoFiles.has-image; activated => { IoFiles.show-original = false; } }
-                    SegmentedTab { compact: true; label: I18n.t("原图", "Original"); selected: IoFiles.show-original; enabled: IoFiles.original-image.width > 0; activated => { IoFiles.show-original = true; } }
+                    SegmentedTab { compact: true; label: I18n.t("原位译图", "Translated"); selected: !IoFiles.show-original; enabled: IoFiles.has-image; activated => { IoFiles.show-frame(false); } }
+                    SegmentedTab { compact: true; label: I18n.t("原图", "Original"); selected: IoFiles.show-original; enabled: IoFiles.original-image.width > 0; activated => { IoFiles.show-frame(true); } }
                 }
                 actions := HorizontalLayout {
                     x: toolbar.width - self.width; y: toolbar.wrap-actions ? 37px : 0px;
@@ -212,12 +213,11 @@ export component ImageTranslationView inherits VerticalLayout {
 
 export component DocumentTranslationView inherits VerticalLayout {
     in property <bool> can-translate;
-    chooser := PathChooser {}
     vertical-stretch: 1; spacing: 8px;
     if IoFiles.documents.length == 0: DropCard {}
     HorizontalLayout { spacing: 6px;
         if IoFiles.documents.length > 0: ActionButton { label: I18n.t("添加文档", "Browse files");
-            activated => { if IoFiles.native-picker { IoFiles.pick-document(); } else { chooser.show(); } }
+            activated => { IoFiles.pick-document(); }
         }
         Rectangle { horizontal-stretch: 1; }
         ActionButton { label: I18n.t("打开结果目录", "Open results folder"); activated => { IoFiles.open-results(); } }
@@ -232,7 +232,7 @@ export component DocumentTranslationView inherits VerticalLayout {
                         Text { text: job.name; min-width: 0px; horizontal-stretch: 1; font-size: 15px; color: Palette.ink; vertical-alignment: center; overflow: elide; }
                         if !job.failed: VerticalLayout { alignment: center; Badge { label: job.status; ready: job.complete; } }
                         if job.failed: VerticalLayout { alignment: center; Badge { label: I18n.t("失败", "Failed"); warning: true; } }
-                        if job.pending: ActionButton { label: job.failed ? I18n.t("重试", "Retry") : I18n.t("开始翻译", "Translate"); enabled: root.can-translate && IoFiles.document-can-submit; accessible-description: job.name; activated => { IoFiles.submit-document(job.ticket); } }
+                        if job.pending: ActionButton { label: job.retry ? I18n.t("重试", "Retry") : I18n.t("开始翻译", "Translate"); enabled: root.can-translate && IoFiles.document-can-submit; accessible-description: job.name; activated => { IoFiles.submit-document(job.ticket); } }
                         if job.busy: ChoiceButton { label: I18n.t("取消", "Cancel"); enabled: !job.cancelling; accessible-description: job.name; activated => { IoFiles.cancel-document(job.ticket); } }
                         if job.complete: ActionButton { label: I18n.t("打开译文", "Open translation"); accessible-description: job.name; activated => { IoFiles.open-document(job.ticket); } }
                         if !job.busy: ChoiceButton { label: I18n.t("移除", "Remove"); accessible-description: job.name; activated => { IoFiles.remove-document(job.ticket); } }

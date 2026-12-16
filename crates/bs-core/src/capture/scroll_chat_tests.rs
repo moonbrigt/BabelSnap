@@ -189,3 +189,43 @@ fn partial_rounded_bubbles_cannot_claim_a_different_message() {
         Ok(ScrollMatchOutcome::Matched { shift_px: 15, .. })
     ));
 }
+
+#[test]
+fn reversing_a_live_chat_thumb_can_revisit_the_middle_and_grow_either_end() {
+    let doc = document();
+    let mut s = ScrollSession::new(view(&viewport(&doc, 2700)), MAX_SCROLL_HEIGHT, false).unwrap();
+    let mut low = 2700;
+    let mut high = 2700;
+    let path = (5..30)
+        .rev()
+        .chain([17, 28])
+        .chain(29..58)
+        .chain([32, 14, 5, 4, 3]);
+    for y in path.map(|y| y * 90) {
+        let result = s.append_frame(view(&viewport(&doc, y))).unwrap();
+        assert_ne!(
+            result,
+            ScrollMatchOutcome::NoOverlap,
+            "y={y}, previous={} viewport={:?}",
+            s.position() as usize + low,
+            s.active_viewport()
+        );
+        low = low.min(y);
+        high = high.max(y);
+        assert_eq!(s.position() as usize, y - low, "y={y}");
+        assert_eq!(s.total_height() as usize, H + high - low);
+    }
+    for (y, row) in s
+        .strips()
+        .iter()
+        .flat_map(|s| s.pixels_rgba.as_chunks::<{ W * 4 }>().0)
+        .skip(TOP)
+        .take(H + high - low - TOP - FOOT)
+        .enumerate()
+    {
+        assert!(
+            row[..(W - 16) * 4] == doc[(y + low) * W * 4..][..(W - 16) * 4],
+            "y={y}"
+        );
+    }
+}

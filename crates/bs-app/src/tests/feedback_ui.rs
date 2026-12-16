@@ -901,6 +901,388 @@ fn ocr_row_confirms_success_restarts_on_repeat_and_reverts() {
     assert_eq!(green(), 0);
 }
 
+#[test]
+fn window_text_shortcut_only_submits_from_the_ready_source_and_never_cancels() {
+    use crate::{commands::Command, ui_bridge::Bridge};
+    let clock = TestClock::with_clipboard(Some("first"));
+    let ui = MainWindow::new().unwrap();
+    let (bus, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let bridge = Bridge::new(&ui, bus, Default::default());
+    bridge.bind_translation_history(&ui);
+    ui.set_ready(true);
+    ui.set_active_page(UiPage::Io);
+    show(&ui);
+    let window = ui.window();
+    clock.advance(1);
+    window.take_snapshot().unwrap();
+    click(window, 350., 243.);
+    let submit = || control_keys(window, &["\n"]);
+    submit();
+    assert!(commands.try_recv().is_err());
+    control_keys(window, &["v"]);
+    key(window, Key::Return);
+    assert_eq!(ui.get_source_text(), "first\n");
+    window.dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Shift.into(),
+    });
+    key(window, Key::Return);
+    window.dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Shift.into(),
+    });
+    assert_eq!(ui.get_source_text(), "first\n\n");
+    window.dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    window.dispatch_event(WindowEvent::KeyPressRepeated {
+        text: Key::Return.into(),
+    });
+    window.dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    assert!(!ui.get_translation_busy() && commands.try_recv().is_err());
+
+    // Slint's public WindowEvent has no composition variant. Set the preedit
+    // property on the actual focused input and dispatch the normal shortcut.
+    use slint::private_unstable_api::re_exports::{ItemRc, TextInput, WindowInner};
+    use std::ops::ControlFlow;
+    let input = ItemRc::new_root(WindowInner::from_pub(window).component())
+        .visit_descendants(|item| {
+            if let Some(field) = item.downcast::<TextInput>()
+                && field.as_pin_ref().has_focus()
+            {
+                return ControlFlow::Break(field);
+            }
+            ControlFlow::Continue(())
+        })
+        .expect("source has focus");
+    input.as_pin_ref().preedit_text.set("zhong".into());
+    submit();
+    assert!(!ui.get_translation_busy() && commands.try_recv().is_err());
+    input.as_pin_ref().preedit_text.set("".into());
+    let mut binding = ui.get_binding();
+    binding.unconfirmed = true;
+    ui.set_binding(binding.clone());
+    submit();
+    assert!(commands.try_recv().is_err());
+    binding.unconfirmed = false;
+    ui.set_binding(binding);
+    submit();
+    assert!(
+        matches!(commands.try_recv(), Ok(Command::Translate(_, req)) if req.text == "first\n\n")
+    );
+    submit();
+    assert!(ui.get_translation_busy() && commands.try_recv().is_err());
+    control_keys(window, &["v"]);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::CancelTranslation)
+    ));
+    assert!(!ui.get_translation_busy());
+    click(window, 814., 243.);
+    submit();
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn focused_translate_button_ignores_ctrl_enter_and_leaving_text_cancels_only_text() {
+    use crate::{
+        commands::{Command, Event},
+        ui_bridge::Bridge,
+        ui_events::on_event,
+    };
+    let clock = TestClock::install();
+    let ui = MainWindow::new().unwrap();
+    let (bus, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let bridge = Bridge::new(&ui, bus, Default::default());
+    bridge.bind_translation_history(&ui);
+    ui.set_ready(true);
+    ui.set_active_page(UiPage::Io);
+    bridge.bind_io_files(&ui, || Err(arboard::Error::ContentNotAvailable), |_| Ok(()));
+    let files = ui.global::<crate::IoFiles>();
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("active.docx");
+    std::fs::write(&doc, b"fixture").unwrap();
+    files.invoke_choose_path(doc.to_str().unwrap().into(), false);
+    use slint::Model;
+    let job = files.get_documents().row_data(0).unwrap().ticket;
+    files.invoke_submit_document(job);
+    assert!(
+        matches!(commands.try_recv(), Ok(Command::Io(crate::io_work::IoCommand::SubmitDocument(ticket, ..))) if job == ticket)
+    );
+    ui.set_source_text("draft".into());
+    ui.invoke_source_edited("draft".into());
+    show(&ui);
+    let window = ui.window();
+    clock.advance(1);
+    window.take_snapshot().unwrap();
+    use slint::private_unstable_api::re_exports::{AccessibleStringProperty, ItemRc, WindowInner};
+    let click_label = |label: &str| {
+        let point = ItemRc::new_root(WindowInner::from_pub(window).component())
+            .visit_descendants(|item| {
+                if item
+                    .accessible_string_property(AccessibleStringProperty::Label)
+                    .is_some_and(|text| text == label)
+                {
+                    return std::ops::ControlFlow::Break(
+                        item.map_to_window(item.geometry().center()),
+                    );
+                }
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap_or_else(|| panic!("missing button {label}"));
+        click(window, point.x, point.y);
+    };
+    click_label("翻译");
+    assert!(matches!(commands.try_recv(), Ok(Command::Translate(..))));
+    control_keys(window, &["\n"]);
+    assert!(ui.get_translation_busy() && commands.try_recv().is_err());
+    key(window, Key::Space);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::CancelTranslation)
+    ));
+    key(window, Key::Return);
+    let Ok(Command::Translate(ticket, _)) = commands.try_recv() else {
+        panic!("plain Enter should activate the focused button")
+    };
+    click_label("图片");
+    assert_eq!(ui.get_io_tab(), 1);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::CancelTranslation)
+    ));
+    assert!(!ui.get_translation_busy() && commands.try_recv().is_err());
+    let row = files.get_documents().row_data(0).unwrap();
+    assert!(row.busy && !row.cancelling && row.ticket == job);
+    assert_ne!(bridge.state.lock().unwrap().translation_ticket, ticket);
+    on_event(
+        &ui,
+        &mut bridge.state.lock().unwrap(),
+        Event::Translation(ticket, Ok(text_outcome())),
+    );
+    assert_eq!(ui.get_source_text(), "draft");
+    assert!(ui.get_translated_text().is_empty() && ui.get_result_summary().is_empty());
+}
+
+fn text_outcome() -> crate::commands::TranslationOutcome {
+    use bs_core::{HistorySourceKind, NewHistoryEntry};
+    crate::commands::TranslationOutcome {
+        trace: Default::default(),
+        history_id: None,
+        entry: NewHistoryEntry {
+            source_kind: HistorySourceKind::IoText,
+            source_app: None,
+            source_language: "en".into(),
+            target_language: "zh-Hans".into(),
+            source_text: "hello".into(),
+            translated_text: "你好".into(),
+            translation_model: "fixture".into(),
+            ocr_engine_name: None,
+            latency_ms: 10,
+            result_file_path: None,
+        },
+    }
+}
+
+#[test]
+fn window_clear_edit_and_language_changes_reject_late_results() {
+    use crate::{
+        commands::{BindingChange, Command, Event},
+        ui_bridge::Bridge,
+        ui_events::on_event,
+        view_model as vm,
+    };
+    let _clock = TestClock::install();
+    let ui = MainWindow::new().unwrap();
+    let (bus, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let bridge = Bridge::new(&ui, bus, Default::default());
+    bridge.bind_translation_history(&ui);
+    ui.set_ready(true);
+    ui.set_active_page(UiPage::Io);
+    let target = vm::target_index("zh-Hans");
+    ui.set_target_index(target);
+    ui.invoke_io_swap();
+    assert_eq!((ui.get_source_index(), ui.get_target_index()), (0, target));
+    assert!(!ui.get_toast().is_empty() && commands.try_recv().is_err());
+    let deliver = |ticket| {
+        let result = text_outcome();
+        on_event(
+            &ui,
+            &mut bridge.state.lock().unwrap(),
+            Event::Translation(ticket, Ok(result)),
+        );
+    };
+    for step in 0..3 {
+        ui.set_source_text("hello".into());
+        ui.invoke_source_edited("hello".into());
+        ui.invoke_io_translate();
+        let Ok(Command::Translate(ticket, _)) = commands.try_recv() else {
+            panic!("missing request")
+        };
+        match step {
+            0 => ui.invoke_io_clear(),
+            1 => {
+                ui.set_source_text("changed".into());
+                ui.invoke_source_edited("changed".into());
+            }
+            _ => ui.invoke_io_source(vm::source_index("en")),
+        }
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::CancelTranslation)
+        ));
+        deliver(ticket);
+        assert_eq!(ui.get_source_text(), ["", "changed", "hello"][step]);
+        assert!(!ui.get_translation_busy() && ui.get_translated_text().is_empty());
+        assert!(
+            ui.get_result_summary().is_empty() && bridge.state.lock().unwrap().result.is_none()
+        );
+    }
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::Bind(_, BindingChange::Languages(..)))
+    ));
+}
+
+#[test]
+fn swap_during_an_earlier_save_does_not_relabel_the_previous_translation() {
+    use crate::{
+        commands::Event, io_work::IoEvent, ui_bridge::Bridge, ui_events::on_event, view_model as vm,
+    };
+    let _clock = TestClock::install();
+    let ui = MainWindow::new().unwrap();
+    let (bus, _commands) = tokio::sync::mpsc::unbounded_channel();
+    let bridge = Bridge::new(&ui, bus, Default::default());
+    bridge.bind_translation_history(&ui);
+    ui.set_source_text("hello".into());
+    ui.set_target_index(vm::target_index("zh-Hans"));
+    let reflect = |event| on_event(&ui, &mut bridge.state.lock().unwrap(), event);
+    reflect(Event::Translation(0, Ok(text_outcome())));
+    ui.invoke_io_target(vm::target_index("fr"));
+    ui.invoke_io_swap();
+    assert_eq!(ui.get_source_index(), vm::source_index("fr"));
+    reflect(Event::RestoreIoLanguages("auto".into(), "fr".into()));
+    reflect(Event::Io(IoEvent::LanguagesSaved(
+        "fr".into(),
+        "en".into(),
+        true,
+    )));
+    assert_eq!(ui.get_source_text(), "hello");
+}
+
+#[tokio::test]
+async fn auto_swap_commits_only_after_save_and_only_for_the_unedited_source() {
+    use crate::{
+        commands::{Command, Event},
+        ui_bridge::Bridge,
+        ui_events::on_event,
+        view_model as vm,
+    };
+    let _clock = TestClock::install();
+    for edit in [false, true] {
+        let fixture = super::Fixture::new(false);
+        let mut binding = fixture.service.binding(super::MODULE).unwrap();
+        binding.source_language = "auto".into();
+        binding.target_language = "zh-Hans".into();
+        fixture
+            .service
+            .select_module_binding(binding, true)
+            .unwrap();
+        let ui = MainWindow::new().unwrap();
+        let (bus, mut events, controller) = fixture.start();
+        let bridge = Bridge::new(&ui, bus.clone(), Default::default());
+        bridge.bind_translation_history(&ui);
+        ui.set_active_page(UiPage::Io);
+        let reflect = |event| on_event(&ui, &mut bridge.state.lock().unwrap(), event);
+        reflect(super::next(&mut events, |e| matches!(e, Event::Snapshot(_))).await);
+        ui.set_source_text("hello".into());
+        ui.invoke_source_edited("hello".into());
+        let ticket = bridge.state.lock().unwrap().translation_ticket;
+        reflect(Event::Translation(ticket, Ok(text_outcome())));
+        assert!(!ui.get_result_summary().is_empty());
+        assert_eq!(ui.get_source_index(), 0);
+        ui.invoke_io_swap();
+        assert_eq!(ui.get_source_text(), "hello");
+        assert_eq!(ui.get_translated_text(), "你好");
+        if edit {
+            ui.set_source_text("edited".into());
+            ui.invoke_source_edited("edited".into());
+        }
+        reflect(
+            super::next(&mut events, |event| {
+                matches!(
+                    event,
+                    Event::Io(crate::io_work::IoEvent::LanguagesSaved(..))
+                )
+            })
+            .await,
+        );
+        reflect(super::next(&mut events, |e| matches!(e, Event::Snapshot(_))).await);
+        assert_eq!(ui.get_source_index(), vm::source_index("zh-Hans"));
+        assert_eq!(ui.get_target_index(), vm::target_index("en"));
+        let expected = if edit { "edited" } else { "你好" };
+        assert_eq!(ui.get_source_text(), expected);
+        assert_eq!(ui.get_char_count(), expected.chars().count() as i32);
+        assert!(ui.get_translated_text().is_empty() && ui.get_result_summary().is_empty());
+        bus.send(Command::Stop).unwrap();
+        controller.await.unwrap();
+    }
+}
+
+#[test]
+fn window_file_actions_fit_both_locales() {
+    use crate::IoFiles;
+    let clock = TestClock::install();
+    let ui = MainWindow::new().unwrap();
+    ui.set_ready(true);
+    ui.set_active_page(UiPage::Io);
+    show(&ui);
+    let window = ui.window();
+    let files = ui.global::<IoFiles>();
+    let frame = slint::Image::from_rgba8(SharedPixelBuffer::clone_from_slice(
+        &[34u8, 60, 180, 255].repeat(240 * 120),
+        240,
+        120,
+    ));
+    files.set_original_image(frame.clone());
+    files.set_translated_image(frame);
+    files.set_has_image(true);
+    files.set_has_overflow(true);
+    files.set_image_source("example".into());
+    let cleared = Rc::new(Cell::new(false));
+    let observed = cleared.clone();
+    files.on_clear_image(move || observed.set(true));
+    for en in [true, false] {
+        ui.global::<crate::I18n>().set_english(en);
+        for width in [820, 940, 1100] {
+            window.set_size(LogicalSize::new(width as f32, 560.));
+            ui.set_io_tab(1);
+            files.set_image_selected(true);
+            clock.advance(1);
+            let snapshot = window.take_snapshot().unwrap();
+            assert_eq!(snapshot.width(), width);
+            if let Some(dir) = std::env::var_os("BS_IO_PREVIEW_DIR") {
+                let png = bs_docs::InPlaceImageRenderer::encode_rgba(
+                    width,
+                    560,
+                    snapshot.as_bytes().to_vec(),
+                )
+                .unwrap();
+                std::fs::write(
+                    std::path::PathBuf::from(dir).join(format!("image-{en}-{width}.png")),
+                    png,
+                )
+                .unwrap();
+            }
+            cleared.set(false);
+            for y in [206., 243.] {
+                click(window, width as f32 - 54., y);
+            }
+            assert!(cleared.get(), "Clear unreachable, en={en}, width={width}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn target_language_reaches_the_request_and_stays_independent_per_module() {
     use super::{
@@ -1518,7 +1900,7 @@ fn chinese_script_limitations_follow_the_selected_target_only() {
 }
 
 #[tokio::test]
-async fn language_write_failure_restores_both_indices_without_erasing_the_source() {
+async fn failed_language_change_and_swap_keep_completed_text_and_respect_new_edits() {
     use super::{Fixture, next};
     use crate::{
         commands::{Command, Event},
@@ -1538,19 +1920,61 @@ async fn language_write_failure_restores_both_indices_without_erasing_the_source
     let reflect = |event| on_event(&ui, &mut state.lock().unwrap(), event);
     reflect(next(&mut events, |e| matches!(e, Event::Snapshot(_))).await);
     ui.invoke_navigate(UiPage::Io);
-    ui.set_source_text("unsaved text".into());
+    ui.set_source_text("hello".into());
+    ui.invoke_source_edited("hello".into());
     let before = (ui.get_source_index(), ui.get_target_index());
+    assert_eq!(before.0, 0);
+    let ticket = state.lock().unwrap().translation_ticket;
+    let mut completed = text_outcome();
+    if before.1 == crate::view_model::target_index("en") {
+        completed.entry.source_language = "fr".into();
+    }
+    completed.entry.target_language = crate::view_model::language(before.1 + 1).into();
+    reflect(Event::Translation(ticket, Ok(completed)));
+    let summary = ui.get_result_summary();
+    assert!(!summary.is_empty());
     std::fs::create_dir_all(fixture.paths.settings_dir.join("model-pool.json")).unwrap();
-    let new_target = (before.1 + 1) % 9;
-    ui.set_target_index(new_target);
-    ui.invoke_io_target(new_target);
-    ui.invoke_io_translate();
-    assert!(!ui.get_translation_busy());
-    reflect(next(&mut events, |e| matches!(e, Event::RestoreIoLanguages(..))).await);
-    reflect(next(&mut events, |e| matches!(e, Event::Error(_))).await);
-    assert_eq!(before, (ui.get_source_index(), ui.get_target_index()));
-    assert_eq!(ui.get_source_text().as_str(), "unsaved text");
-    assert!(ui.get_toast_warning());
+    for step in 0..3 {
+        if step == 0 {
+            let new_target = (before.1 + 1) % 9;
+            ui.set_target_index(new_target);
+            ui.invoke_io_target(new_target);
+        } else {
+            ui.invoke_io_swap();
+        }
+        assert_ne!(before, (ui.get_source_index(), ui.get_target_index()));
+        ui.invoke_io_translate();
+        assert!(!ui.get_translation_busy());
+        assert_eq!(ui.get_source_text(), "hello");
+        assert_eq!(ui.get_translated_text(), "你好");
+        if step == 2 {
+            ui.set_source_text("new draft".into());
+            ui.invoke_source_edited("new draft".into());
+        }
+        reflect(
+            next(&mut events, |event| {
+                matches!(
+                    event,
+                    Event::Io(crate::io_work::IoEvent::LanguagesSaved(..))
+                )
+            })
+            .await,
+        );
+        reflect(next(&mut events, |e| matches!(e, Event::Snapshot(_))).await);
+        reflect(next(&mut events, |e| matches!(e, Event::RestoreIoLanguages(..))).await);
+        reflect(next(&mut events, |e| matches!(e, Event::Error(_))).await);
+        assert_eq!(before, (ui.get_source_index(), ui.get_target_index()));
+        assert!(ui.get_toast_warning());
+        if step == 2 {
+            assert_eq!(ui.get_source_text(), "new draft");
+            assert!(ui.get_translated_text().is_empty() && state.lock().unwrap().result.is_none());
+        } else {
+            assert_eq!(ui.get_source_text(), "hello");
+            assert_eq!(ui.get_translated_text(), "你好");
+            assert_eq!(ui.get_result_summary(), summary);
+            assert!(state.lock().unwrap().result.is_some());
+        }
+    }
     bus.send(Command::Stop).unwrap();
     controller.await.unwrap();
 }

@@ -10,6 +10,7 @@ use bs_capture::overlay_ui::{
 use bs_core::{
     FrameView, IntPoint, IntRect, MAX_SCROLL_HEIGHT, ScrollError, ScrollMatchOutcome, ScrollSession,
 };
+use bs_platform::diagnostics::ScrollEvent;
 use bs_platform::{
     CapturedFrame, PlatformBundle, ScreenCapturer, ScrollTarget, ScrollWheelError, WheelTakeover,
     compute_dim_mask_rects, cursor_position,
@@ -90,7 +91,10 @@ fn masks(desktop: IntRect, r: IntRect, edge: i32) -> Result<Vec<Panel>> {
 const SPACE_HOTKEY: i32 = 1;
 const ESCAPE_HOTKEY: i32 = 2;
 const SAVE_HOTKEY: i32 = 3;
-const WHEEL_INTERVAL: Duration = Duration::from_millis(270);
+const WHEEL_INTERVAL: Duration = Duration::from_millis(150);
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(33);
+const MESSAGES_PER_PUMP: usize = 64;
+const OBSERVATIONS_PER_PUMP: usize = 16;
 
 pub enum Outcome {
     Cancelled,
@@ -146,6 +150,11 @@ impl Mode {
             _ if self.partial() => *self,
             _ => Self::Automatic { gap: false },
         };
+    }
+
+    fn observe(&mut self, observed: Observation, cycle: Option<&mut WheelCycle>) {
+        let same_run = !self.automatic() || cycle.is_some_and(|c| c.observe_frame(observed));
+        self.accepted(observed.sample, same_run);
     }
 
     fn accepted(&mut self, sample: Sample, same_run: bool) {
@@ -223,6 +232,142 @@ enum Sample {
     Frame(ScrollMatchOutcome),
     Limit,
     Unchanged,
+}
+
+// Counts cover the session. Percentiles cover at most the last 120 samples.
+#[derive(Default)]
+struct ScrollStats {
+    matched: u64,
+    stationary: u64,
+    no_overlap: u64,
+    capture_us: Vec<u64>,
+    match_us: Vec<u64>,
+    dxgi: bool,
+    height: u32,
+    compacted: u32,
+}
+
+impl ScrollStats {
+    fn observe(&mut self, sample: Sample, capture_us: u64, match_us: u64, queue: usize) {
+        match sample {
+            Sample::Frame(ScrollMatchOutcome::NoOverlap) => {
+                self.no_overlap += 1;
+                ScrollEvent::NoOverlap {
+                    capture_us,
+                    match_us,
+                    queue,
+                    compacted: self.compacted,
+                }
+                .record();
+            }
+            Sample::Frame(ScrollMatchOutcome::Stationary) | Sample::Unchanged => {
+                self.stationary += 1
+            }
+            Sample::Reverse
+            | Sample::AlreadyCaptured
+            | Sample::Frame(ScrollMatchOutcome::Matched { .. }) => self.matched += 1,
+            Sample::Limit => return,
+        }
+        self.capture_us.push(capture_us);
+        self.match_us.push(match_us);
+        if self.capture_us.len() == 120 {
+            self.summary();
+        }
+    }
+
+    fn summary(&mut self) {
+        if self.capture_us.is_empty() {
+            return;
+        }
+        let percentiles = |samples: &mut Vec<u64>| {
+            samples.sort_unstable();
+            let values = [50, 95].map(|n| samples[(samples.len() * n).div_ceil(100) - 1]);
+            samples.clear();
+            values
+        };
+        ScrollEvent::Summary {
+            dxgi: self.dxgi,
+            frames: self.matched + self.stationary + self.no_overlap,
+            matched: self.matched,
+            stationary: self.stationary,
+            no_overlap: self.no_overlap,
+            compacted: self.compacted,
+            capture_us: percentiles(&mut self.capture_us),
+            match_us: percentiles(&mut self.match_us),
+            height: self.height,
+        }
+        .record();
+    }
+}
+
+impl Drop for ScrollStats {
+    fn drop(&mut self) {
+        self.summary();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scroll_diagnostics_batch_timings_and_flush_the_last_sample() {
+    use bs_platform::diagnostics;
+    // The diagnostics sink is process-wide. Do not affect other UI tests.
+    const CHILD: &str = "BS_SCROLL_LOG_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = concat!(
+            module_path!(),
+            "::scroll_diagnostics_batch_timings_and_flush_the_last_sample"
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name.split_once("::").unwrap().1])
+            .env(CHILD, "1")
+            .env_remove("BABELSNAP_DIAG_LOG")
+            .env_remove("BABELSNAP_SELECTION_LOG")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let log = diagnostics::start(root.path()).unwrap();
+    ScrollEvent::Start {
+        fallback: None,
+        w: 1,
+        h: 1,
+    }
+    .record();
+    diagnostics::set_developer(root.path(), true).unwrap();
+    ScrollEvent::Start {
+        fallback: None,
+        w: 1200,
+        h: 900,
+    }
+    .record();
+    let mut stats = ScrollStats::default();
+    (stats.dxgi, stats.height, stats.compacted) = (true, 1800, 2);
+    for i in 1..=119 {
+        stats.observe(Sample::Reverse, i, 121 - i, 0);
+    }
+    stats.observe(Sample::Unchanged, 120, 1, 0);
+    stats.observe(Sample::Frame(ScrollMatchOutcome::NoOverlap), 7, 9, 3);
+    drop(stats);
+    drop(log);
+    let text = std::fs::read_to_string(diagnostics::log_path(root.path())).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{text}");
+    assert!(lines[0].starts_with("scroll stage=start backend=dxgi w=1200 h=900 "));
+    assert!(lines[1].contains("frames=120 matched=119 stationary=1 no_overlap=0 compacted=2 capture_p50_us=60 capture_p95_us=114 match_p50_us=60 match_p95_us=114 height=1800"));
+    assert!(
+        lines[2]
+            .starts_with("scroll stage=no_overlap capture_us=7 match_us=9 queue=3 compacted=2 ")
+    );
+    assert!(
+        lines[3].contains(
+            "stage=summary backend=dxgi frames=121 matched=119 stationary=1 no_overlap=1"
+        )
+    );
 }
 
 struct Hotkeys {
@@ -378,7 +523,16 @@ impl Layers {
         mode: Mode,
         hover: Option<ScrollButton>,
         stitched: Option<&ScrollSession>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        self.render_with(mode, hover, || stitched)
+    }
+
+    fn render_with<T: std::ops::Deref<Target = ScrollSession>>(
+        &mut self,
+        mode: Mode,
+        hover: Option<ScrollButton>,
+        acquire: impl FnOnce() -> Option<T>,
+    ) -> Result<bool> {
         let mut place = false;
         let bar_state = (mode.automatic(), hover);
         let blocked = mode.partial();
@@ -427,15 +581,21 @@ impl Layers {
             }
             self.hint_state = Some((mode, self.confirmed_height));
         }
-        if let Some(stitched) = stitched
+        let mut drawn = false;
+        if let Some(stitched) = acquire()
             && (hint_changed || self.preview_revision != Some(stitched.content_revision()))
         {
+            let revision = stitched.content_revision();
             let layer = self.preview_cache.render(
                 &mut self.painter,
-                stitched,
+                &stitched,
                 self.hint_bounds,
                 self.english,
             );
+            // Only thumbnail generation needs the session lock. Window
+            // positioning and painting can run concurrently with matching.
+            drop(stitched);
+            drawn = true;
             self.preview_bounds = layer.as_ref().map(|(r, _)| *r);
             if let Some((bounds, pm)) = layer {
                 place |= self
@@ -444,7 +604,7 @@ impl Layers {
             } else {
                 self.preview.hide();
             }
-            self.preview_revision = Some(stitched.content_revision());
+            self.preview_revision = Some(revision);
         } else if hint_changed {
             self.preview_revision = None;
         }
@@ -457,7 +617,7 @@ impl Layers {
         for card in cards {
             card.refresh();
         }
-        Ok(())
+        Ok(drawn)
     }
 
     fn hover(&self) -> Option<ScrollButton> {
@@ -519,7 +679,9 @@ fn drive_wheel(
         cycle.constrain_to(area, &blocked);
     }
     loop {
-        match cycle.advance(Instant::now(), observed.height, area.height as u32, gap) {
+        // Replaying committed rows advances the live origin without
+        // growing the image. Tune the next wheel against that movement.
+        match cycle.advance(Instant::now(), observed.position, area.height as u32, gap) {
             wheel::Action::Wait => return Mode::Automatic { gap },
             wheel::Action::Bottom => return Mode::Bottom,
             wheel::Action::Unavailable => return Mode::Unavailable,
@@ -544,6 +706,10 @@ fn drive_wheel(
                             Err(error) => Err(error),
                         },
                     };
+                    #[cfg(test)]
+                    if let Err(error) = &result {
+                        eprintln!("scroll dispatch {method:?} failed: {error:?}");
+                    }
                     if let Some(mode) = Mode::after_wheel(result, gap) {
                         return mode;
                     }
@@ -748,15 +914,17 @@ fn run_session(
         Mode::Manual
     };
     let mut latest = Observation {
-        at: Instant::now(),
+        present_at: Instant::now(),
+        captured_at: Instant::now(),
         final_frame: false,
         sample: Sample::Unchanged,
         height: first_session.total_height(),
+        position: first_session.position(),
         viewport: None,
         revision: first_session.content_revision(),
     };
     let mut stitched = Some(first_session);
-    let mut last_preview = Instant::now() - WHEEL_INTERVAL;
+    let mut last_preview = Instant::now() - PREVIEW_INTERVAL;
     let mut cycle: Option<WheelCycle> = None;
     let mut takeover: Option<WheelTakeover> = None;
     let mut auto_pointer = None;
@@ -779,7 +947,12 @@ fn run_session(
             return Ok(Outcome::Cancelled);
         }
         let mut msg = MSG::default();
-        while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+        let mut drained = false;
+        for _ in 0..MESSAGES_PER_PUMP {
+            if unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } == 0 {
+                drained = true;
+                break;
+            }
             let is_bar = msg.hwnd == layers.bar.window.0;
             let hotkey = is_bar && msg.message == WM_HOTKEY;
             if !guard.is_current()
@@ -842,6 +1015,10 @@ fn run_session(
                 .as_ref()
                 .is_some_and(|watch| target.is_some_and(|t| watch.requested_for(t)))
         {
+            #[cfg(test)]
+            if debug {
+                eprintln!("automatic scroll stopped on wheel or focus takeover");
+            }
             mode = if matches!(mode, Mode::Automatic { gap: true }) {
                 Mode::NoOverlap
             } else {
@@ -849,10 +1026,14 @@ fn run_session(
             };
         }
         if mode.automatic() && takeover.as_ref().is_some_and(WheelTakeover::pointer_moved) {
+            #[cfg(test)]
+            if debug {
+                eprintln!("automatic scroll stopped on pointer movement");
+            }
             mode.toggle();
         }
         if let Some(worker) = sampling.as_ref() {
-            loop {
+            for index in 0..OBSERVATIONS_PER_PUMP {
                 let observed = match worker.next() {
                     Ok(Some(observed)) => observed,
                     Ok(None) => break,
@@ -868,14 +1049,12 @@ fn run_session(
                         break;
                     }
                 };
+                if index + 1 == OBSERVATIONS_PER_PUMP {
+                    drained = false;
+                }
                 latest = observed;
                 layers.confirmed_height = observed.height;
-                if mode.automatic()
-                    && let Some(cycle) = &mut cycle
-                {
-                    cycle.observe(observed.at, observed.sample);
-                }
-                mode.accepted(observed.sample, true);
+                mode.observe(observed, cycle.as_mut());
                 if mode == Mode::Limit || observed.final_frame {
                     stitched = Some(sampling.take().expect("capture active").finish()?);
                     break;
@@ -979,17 +1158,23 @@ fn run_session(
             }
         }
 
+        // Both prepends and appends update the revision, including manual
+        // scrolls. A missed try_lock leaves this revision due for the next tick.
         let preview_due = layers.preview_revision != Some(latest.revision)
-            && last_preview.elapsed() >= Duration::from_millis(110);
-        let preview = if preview_due {
-            sampling.as_ref().and_then(Sampling::preview)
-        } else {
-            None
-        };
+            && last_preview.elapsed() >= PREVIEW_INTERVAL;
+        let hover = layers.hover();
         let render_at = Instant::now();
-        let image = preview.as_deref().or(stitched.as_ref());
-        layers.render(mode, layers.hover(), image)?;
-        if preview_due && image.is_some() {
+        let drawn = if let Some(session) = stitched.as_ref() {
+            layers.render(mode, hover, Some(session))?
+        } else {
+            layers.render_with(mode, hover, || {
+                sampling
+                    .as_ref()
+                    .filter(|_| preview_due)
+                    .and_then(Sampling::preview)
+            })?
+        };
+        if preview_due && drawn {
             last_preview = render_at;
             if debug {
                 eprintln!(
@@ -999,8 +1184,11 @@ fn run_session(
                 );
             }
         }
-        drop(preview);
-        if mode.automatic() && latest.at.elapsed() > Duration::from_secs(1) {
+        if mode.automatic() && latest.captured_at.elapsed() > Duration::from_secs(1) {
+            #[cfg(test)]
+            if debug {
+                eprintln!("automatic scroll stopped on capture timeout");
+            }
             mode = if matches!(mode, Mode::Automatic { gap: true }) {
                 Mode::NoOverlap
             } else {
@@ -1009,10 +1197,15 @@ fn run_session(
             takeover.take();
             cycle = None;
         }
+        // Give the next batch of input and observations priority over wheels.
+        // In particular a queued Finish or manual takeover must win.
+        if !drained {
+            continue;
+        }
         if let Mode::Automatic { gap } = mode
             && guard.is_current()
             && sampling.as_ref().is_some_and(Sampling::caught_up)
-            && latest.at.elapsed() <= WHEEL_INTERVAL
+            && latest.captured_at.elapsed() <= WHEEL_INTERVAL
             && let Some(watch) = takeover.as_ref()
             && target.is_none_or(|t| !watch.requested_for(t))
         {
@@ -1028,13 +1221,31 @@ fn run_session(
             if !mode.automatic() {
                 takeover.take();
                 cycle = None;
+                #[cfg(test)]
+                if debug {
+                    eprintln!("automatic scroll finished in {mode:?}");
+                }
+                #[cfg(test)]
+                if mode == Mode::Bottom {
+                    REVIEW_BOTTOM.store(true, std::sync::atomic::Ordering::Release);
+                }
             }
         }
+        // A pending redraw should not have to wait a full extra idle tick.
+        let mut wait = 20;
+        if layers.preview_revision != Some(latest.revision)
+            && let Some(remaining) = PREVIEW_INTERVAL.checked_sub(last_preview.elapsed())
+        {
+            wait = wait.min(remaining.as_millis() as u32 + 1);
+        }
         unsafe {
-            MsgWaitForMultipleObjectsEx(0, null(), 20, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            MsgWaitForMultipleObjectsEx(0, null(), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
     }
 }
+
+#[cfg(test)]
+static REVIEW_BOTTOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 #[path = "win_scroll_review.rs"]
@@ -1182,4 +1393,74 @@ pub(super) fn test_native_layer(screen: IntRect) {
         0
     );
     assert_eq!(affinity, WDA_NONE);
+}
+
+#[test]
+fn manual_frames_delivered_after_auto_dispatch_cannot_authorize_recovery() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let point = IntPoint::new(100, 100);
+    for sample in [
+        Sample::Frame(ScrollMatchOutcome::NoOverlap),
+        Sample::Reverse,
+    ] {
+        let mut mode = Mode::Manual;
+        mode.toggle();
+        let mut cycle = WheelCycle::new(vec![point]);
+        assert!(matches!(
+            cycle.advance(at(100), 80, 400, false),
+            wheel::Action::Wheel(_, _, -120)
+        ));
+        let stale = Observation {
+            present_at: at(90),
+            captured_at: at(110),
+            sample,
+            height: 480,
+            position: 80,
+            viewport: None,
+            revision: 1,
+            final_frame: false,
+        };
+        mode.observe(stale, Some(&mut cycle));
+        mode.observe(
+            Observation {
+                present_at: at(420),
+                captured_at: at(420),
+                sample: Sample::Unchanged,
+                ..stale
+            },
+            Some(&mut cycle),
+        );
+        let Mode::Automatic { gap } = mode else {
+            panic!("stale manual frame interrupted automatic scroll")
+        };
+        assert!(!gap);
+        assert!(matches!(
+            cycle.advance(at(420), 80, 400, gap),
+            wheel::Action::Wheel(_, _, -120)
+        ));
+    }
+}
+
+#[test]
+fn dispatch_time_itself_counts_for_the_host_and_wheel() {
+    let sent = Instant::now();
+    let mut cycle = WheelCycle::new(vec![IntPoint::new(100, 100)]);
+    let mut mode = Mode::Manual;
+    mode.toggle();
+    cycle.advance(sent, 80, 400, false);
+    mode.observe(
+        Observation {
+            present_at: sent,
+            captured_at: sent,
+            sample: Sample::Frame(ScrollMatchOutcome::NoOverlap),
+            height: 480,
+            position: 80,
+            viewport: None,
+            revision: 1,
+            final_frame: false,
+        },
+        Some(&mut cycle),
+    );
+    assert_eq!(mode, Mode::Automatic { gap: true });
 }

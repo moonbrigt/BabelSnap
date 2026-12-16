@@ -133,7 +133,12 @@ fn verbatim_regions_reserve_their_pixels_even_when_a_neighbor_needs_space() {
                 assert_eq!(pixels.get_pixel(x, y), image.get_pixel(x, y), "{literal}");
             }
         }
-        assert_eq!(omitted, ["OK"]);
+        assert!(omitted.is_empty());
+        assert!(
+            (18..37).any(|y| (5..52)
+                .any(|x| { image.get_pixel(x, y)[0] > 200 && pixels.get_pixel(x, y)[0] < 100 })),
+            "no new OK strokes above {literal}"
+        );
         assert!(
             (67..108).any(|x| (37..52).any(|y| pixels.get_pixel(x, y) != image.get_pixel(x, y)))
         );

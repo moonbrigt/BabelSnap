@@ -82,7 +82,7 @@ impl WheelTakeover {
         if region.is_empty() || LISTENING.get().is_some() {
             return None;
         }
-        let cursor = CursorPark::new(cursor_position()?);
+        let cursor = CursorPark::new(physical_cursor()?);
         let hook = unsafe {
             SetWindowsHookExW(
                 WH_MOUSE_LL,
@@ -120,7 +120,7 @@ impl WheelTakeover {
     }
 
     pub fn pointer_moved(&self) -> bool {
-        self.cursor.check(cursor_position()).is_err()
+        self.cursor.check(physical_cursor()).is_err()
     }
 
     pub fn post_wheel(
@@ -145,7 +145,7 @@ impl WheelTakeover {
         });
         target.check_target(root(hit_window(point)), focus)?;
         self.cursor
-            .park(cursor_position(), point, move_and_read_cursor)
+            .park(physical_cursor(), point, move_and_read_cursor)
     }
 
     /// Use the same foreground history for polling and the final SendInput gate.
@@ -165,7 +165,7 @@ impl WheelTakeover {
         delta: i32,
         allowed: impl FnOnce(IntPoint) -> bool,
     ) -> Result<(), ScrollWheelError> {
-        let actual = self.cursor.checked_target(cursor_position(), allowed)?;
+        let actual = self.cursor.checked_target(physical_cursor(), allowed)?;
         target.send_at_cursor(actual, delta)
     }
 }
@@ -174,26 +174,34 @@ impl Drop for WheelTakeover {
         LISTENING.set(None);
         unsafe { UnhookWindowsHookEx(self.hook) };
         PENDING_WHEEL.set(None);
-        self.cursor.finish(cursor_position(), set_cursor);
+        self.cursor.finish(physical_cursor(), set_cursor);
         TAKEN_OVER.set(false);
         RELEASE_CURSOR.set(false);
         FOREGROUND.set(null_mut());
     }
 }
 
+// The wheel hook and captured pane are in physical desktop pixels. Keep
+// the park, ownership check and restore in that same coordinate space,
+// independent of the calling thread's DPI awareness.
+fn physical_cursor() -> Option<IntPoint> {
+    let mut p = POINT::default();
+    (unsafe { GetPhysicalCursorPos(&mut p) } != 0).then_some(IntPoint::new(p.x, p.y))
+}
+
 fn set_cursor(point: IntPoint) -> bool {
-    unsafe { SetCursorPos(point.x, point.y) != 0 }
+    unsafe { SetPhysicalCursorPos(point.x, point.y) != 0 }
 }
 
 fn move_and_read_cursor(point: IntPoint) -> Result<IntPoint, ScrollWheelError> {
     if !set_cursor(point) {
         return Err(ScrollWheelError::Unavailable);
     }
-    let actual = cursor_position().ok_or(ScrollWheelError::TargetChanged)?;
-    if WheelTakeover::moved_from(point, actual) {
+    let actual = physical_cursor().ok_or(ScrollWheelError::TargetChanged)?;
+    if actual != point {
         let mut clip = RECT::default();
         if unsafe { GetClipCursor(&mut clip) } == 0 || !clipped_landing(point, actual, clip) {
-            // Do not reclaim a pointer the user moved during SetCursorPos.
+            // Do not reclaim a pointer the user moved during SetPhysicalCursorPos.
             return Err(ScrollWheelError::TargetChanged);
         }
     }
@@ -212,6 +220,7 @@ fn clipped_landing(point: IntPoint, actual: IntPoint, clip: RECT) -> bool {
 struct CursorPark {
     anchor: Cell<IntPoint>,
     original: Cell<Option<IntPoint>>,
+    landed: Cell<bool>,
     released: Cell<bool>,
 }
 
@@ -220,6 +229,7 @@ impl CursorPark {
         Self {
             anchor: Cell::new(start),
             original: Cell::new(None),
+            landed: Cell::new(false),
             released: Cell::new(false),
         }
     }
@@ -241,7 +251,7 @@ impl CursorPark {
         allowed: impl FnOnce(IntPoint) -> bool,
     ) -> Result<IntPoint, ScrollWheelError> {
         let actual = self.check(current)?;
-        if self.original.get().is_some()
+        if self.landed.get()
             && LISTENING
                 .get()
                 .is_some_and(|region| region.contains(actual))
@@ -260,9 +270,10 @@ impl CursorPark {
         move_to: impl FnOnce(IntPoint) -> Result<IntPoint, ScrollWheelError>,
     ) -> Result<bool, ScrollWheelError> {
         let current = self.check(current)?;
-        if self.original.get().is_some() && self.anchor.get() == point {
+        if self.landed.get() && self.anchor.get() == point {
             return Ok(false);
         }
+        self.landed.set(false);
         let landed = if current == point {
             current
         } else {
@@ -273,15 +284,19 @@ impl CursorPark {
             })?
         };
         if self.original.get().is_none() {
-            self.original.set(Some(current));
+            // Posted probes can precede the first real park by hundreds
+            // of milliseconds. Tolerated jitter must not move the return
+            // address captured when the watch acquired the pointer.
+            self.original.set(Some(self.anchor.get()));
         }
-        if WheelTakeover::moved_from(point, landed) {
+        if landed != point {
             // ClipCursor owns the limit. Keep the actual landing for cleanup,
             // but never dispatch the requested wheel at this different point.
             self.anchor.set(landed);
             return Err(ScrollWheelError::Unavailable);
         }
         self.anchor.set(point);
+        self.landed.set(true);
         Ok(current != landed)
     }
 
@@ -293,6 +308,7 @@ impl CursorPark {
     }
 
     fn restore(&self, current: Option<IntPoint>, move_to: impl FnOnce(IntPoint) -> bool) {
+        self.landed.set(false);
         if let Some(original) = self.original.take()
             && self.check(current).is_ok()
             && current != Some(original)
@@ -614,6 +630,43 @@ mod tests {
     }
 
     #[test]
+    fn clipped_landings_never_arm_dispatch_even_inside_the_jitter_radius() {
+        let start = IntPoint::new(25, 30);
+        let requested = IntPoint::new(100, 100);
+        LISTENING.set(Some(IntRect::new(0, 0, 200, 200)));
+        for dx in [1, 8, 9] {
+            let actual = IntPoint::new(100 - dx, 100);
+            let clip = RECT {
+                left: 0,
+                top: 0,
+                right: actual.x + 1,
+                bottom: 200,
+            };
+            assert!(clipped_landing(requested, actual, clip));
+            let park = CursorPark::new(start);
+            assert_eq!(
+                park.park(Some(start), requested, |_| Ok(actual)),
+                Err(ScrollWheelError::Unavailable)
+            );
+            assert_eq!(
+                park.checked_target(Some(actual), |_| true),
+                Err(ScrollWheelError::TargetChanged)
+            );
+            let mut restored = None;
+            park.finish(Some(actual), |p| {
+                restored = Some(p);
+                true
+            });
+            assert_eq!(restored, Some(start));
+
+            let park = CursorPark::new(start);
+            park.park(Some(start), requested, Ok).unwrap();
+            assert_eq!(park.checked_target(Some(actual), |_| true).is_ok(), dx <= 8);
+        }
+        LISTENING.set(None);
+    }
+
+    #[test]
     fn clipped_success_uses_the_real_landing_only_for_cleanup() {
         let start = IntPoint::new(25, 30);
         let requested = IntPoint::new(500, 400);
@@ -673,6 +726,29 @@ mod tests {
         ] {
             assert!(!system_wheel_class(name), "{name}");
         }
+    }
+
+    #[test]
+    fn jitter_before_the_first_park_keeps_the_exact_watch_origin() {
+        let start = IntPoint::new(-1281, 481);
+        let cursor = CursorPark::new(start);
+        let point = IntPoint::new(-620, 751);
+        cursor
+            .park(Some(IntPoint::new(-1279, 481)), point, Ok)
+            .unwrap();
+        let mut restored = None;
+        cursor.finish(Some(point), |p| {
+            restored = Some(p);
+            true
+        });
+        assert_eq!(restored, Some(start));
+
+        let cursor = CursorPark::new(start);
+        assert_eq!(
+            cursor.park(Some(IntPoint::new(-1272, 481)), point, Ok),
+            Err(ScrollWheelError::TargetChanged)
+        );
+        cursor.finish(Some(start), |_| panic!("user took over before the park"));
     }
 
     #[test]

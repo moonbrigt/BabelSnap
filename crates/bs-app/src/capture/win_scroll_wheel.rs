@@ -6,8 +6,15 @@ use std::time::{Duration, Instant};
 // unchanged frames have been sampled since the first dispatch.
 pub(super) const FIRST_RESPONSE: Duration = Duration::from_millis(320);
 const PARK_DELAY: Duration = Duration::from_millis(32);
+// Keep the last part of bottom confirmation passive. Repeated impulses
+// throughout the whole window can stack up behind a slow compositor.
+const BOTTOM_WINDOW: Duration = Duration::from_millis(1000);
+// A settled animation can already have supplied quiet samples before the
+// next wheel. Count at most 80 ms so a 900 ms delayed response still wins.
+const MAX_SETTLED_CREDIT: Duration = Duration::from_millis(80);
 const QUIET: Duration = Duration::from_millis(105);
-const MAX_SETTLE: Duration = Duration::from_millis(750);
+const RECOVERY_QUIET: Duration = Duration::from_millis(60);
+const MAX_SETTLE: Duration = Duration::from_millis(480);
 const MAX_CORRECTIONS: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,13 +96,15 @@ struct Observation {
     sampled: Option<Instant>,
     matched: bool,
     reversed: bool,
+    first_motion: Option<Instant>,
     last_motion: Option<Instant>,
+    stationary_since: Option<Instant>,
 }
 
 struct Dispatch {
     point: IntPoint,
     at: Instant,
-    height: u32,
+    position: u32,
     recovery: bool,
     observation: Observation,
 }
@@ -111,7 +120,7 @@ pub(super) struct WheelCycle {
     delta: i32,
     successful: bool,
     retried_unconfirmed: bool,
-    quiet: u8,
+    quiet_since: Option<Instant>,
     corrections: u8,
     furthest: u32,
 }
@@ -133,7 +142,7 @@ impl WheelCycle {
             delta: 120,
             successful: false,
             retried_unconfirmed: false,
-            quiet: 0,
+            quiet_since: None,
             corrections: 0,
             furthest: 0,
         }
@@ -158,29 +167,41 @@ impl WheelCycle {
         self.park_until = Some(now + PARK_DELAY);
     }
 
-    pub(super) fn observe(&mut self, at: Instant, sample: Sample) {
-        if let Some(sent) = &mut self.pending
-            && at >= sent.at
-        {
-            sent.observation.sampled = Some(at);
-            let motion = matches!(
-                sample,
-                Sample::Reverse
-                    | Sample::AlreadyCaptured
-                    | Sample::Frame(ScrollMatchOutcome::Matched { .. })
-            );
-            sent.observation.matched |= motion;
-            sent.observation.reversed |= matches!(sample, Sample::Reverse);
-            if motion || matches!(sample, Sample::Frame(ScrollMatchOutcome::NoOverlap)) {
-                sent.observation.last_motion = Some(at);
-            }
+    // The host must use the same dispatch boundary as the wheel state.
+    pub(super) fn observe_frame(&mut self, frame: super::Observation) -> bool {
+        self.observe(frame.present_at, frame.sample)
+    }
+
+    pub(super) fn observe(&mut self, at: Instant, sample: Sample) -> bool {
+        let Some(sent) = &mut self.pending else {
+            return false;
+        };
+        if at < sent.at {
+            return false;
         }
+        sent.observation.sampled = Some(at);
+        let motion = matches!(
+            sample,
+            Sample::Reverse
+                | Sample::AlreadyCaptured
+                | Sample::Frame(ScrollMatchOutcome::Matched { .. })
+        );
+        sent.observation.matched |= motion;
+        sent.observation.reversed |= matches!(sample, Sample::Reverse);
+        if motion || matches!(sample, Sample::Frame(ScrollMatchOutcome::NoOverlap)) {
+            sent.observation.first_motion.get_or_insert(at);
+            sent.observation.last_motion = Some(at);
+            sent.observation.stationary_since = None;
+        } else {
+            sent.observation.stationary_since.get_or_insert(at);
+        }
+        true
     }
 
     pub(super) fn advance(
         &mut self,
         now: Instant,
-        height: u32,
+        position: u32,
         viewport: u32,
         gap: bool,
     ) -> Action {
@@ -196,14 +217,21 @@ impl WheelCycle {
             if sent.observation.reversed && !sent.recovery {
                 return if gap { Action::Gap } else { Action::Manual };
             }
-            let advance = height.saturating_sub(sent.height);
+            let advance = position.saturating_sub(sent.position);
             // Measure quiet time in captured frames. UI or matcher latency
             // alone is not evidence that the compositor has come to rest.
-            if let Some(last) = sent.observation.last_motion
-                && now < sent.at + MAX_SETTLE
-                && sampled < last + QUIET
-            {
-                return Action::Wait;
+            if let Some(last) = sent.observation.last_motion {
+                let quiet = if gap || sent.recovery {
+                    RECOVERY_QUIET
+                } else {
+                    QUIET
+                };
+                // Late first motion must still be given time to settle.
+                let first = sent.observation.first_motion.unwrap_or(sent.at);
+                let deadline = (sent.at + MAX_SETTLE).max(first + QUIET);
+                if now < deadline && sampled < last + quiet {
+                    return Action::Wait;
+                }
             }
             // A transient gap can settle without proving that the wheel worked.
             // In that case both the quiet and response windows must expire.
@@ -216,9 +244,14 @@ impl WheelCycle {
                 } else {
                     Duration::from_millis(112)
                 };
-                if now < sent.at + delay {
+                if now < sent.at + delay || sampled < sent.at + delay {
                     return Action::Wait;
                 }
+            }
+            // Cap successful bursts as well as stationary probes. An immediate
+            // repaint can settle well before the next safe wheel interval.
+            if (sent.observation.matched || gap) && now < sent.at + WHEEL_INTERVAL {
+                return Action::Wait;
             }
             if self.targets.get(self.target) != Some(&sent.point) {
                 // The old impulse has settled, but its success proves nothing
@@ -228,22 +261,26 @@ impl WheelCycle {
                 }
                 self.successful = false;
                 self.retried_unconfirmed = false;
-                self.quiet = 0;
+                self.quiet_since = None;
                 self.method = self.initial_method;
             } else if gap {
+                self.quiet_since = None;
                 if self.corrections >= MAX_CORRECTIONS {
                     return Action::Gap;
                 }
                 self.corrections += 1;
-                self.furthest = self.furthest.max(height);
+                self.furthest = self.furthest.max(position);
                 self.delta = (self.delta / 2).max(30);
                 recover = true;
             } else if sent.observation.matched {
                 self.successful = true;
-                self.quiet = 0;
-                if !sent.recovery && height > self.furthest {
+                self.quiet_since = sent
+                    .observation
+                    .stationary_since
+                    .map(|at| at.max(now - MAX_SETTLED_CREDIT));
+                if !sent.recovery && position > self.furthest {
                     self.corrections = 0;
-                    self.furthest = height;
+                    self.furthest = position;
                 }
                 if !sent.recovery {
                     let next =
@@ -267,9 +304,14 @@ impl WheelCycle {
                 // Retry this point once without crediting pre-dispatch pixels.
                 self.retried_unconfirmed = true;
             } else if self.successful {
-                self.quiet += 1;
-                if self.quiet >= 4 {
+                // Anchor the window once. Delay in sampling or painting
+                // must not push probes into the passive half.
+                let since = *self.quiet_since.get_or_insert(sent.at);
+                if sampled >= since + BOTTOM_WINDOW && now >= since + BOTTOM_WINDOW {
                     return Action::Bottom;
+                }
+                if now >= since + BOTTOM_WINDOW / 2 {
+                    return Action::Wait;
                 }
             } else {
                 self.next_method();
@@ -284,7 +326,7 @@ impl WheelCycle {
         self.pending = Some(Dispatch {
             point,
             at: now,
-            height,
+            position,
             recovery: recover,
             observation: Observation::default(),
         });
@@ -299,7 +341,7 @@ impl WheelCycle {
         self.pending = None;
         self.successful = false;
         self.retried_unconfirmed = false;
-        self.quiet = 0;
+        self.quiet_since = None;
         self.delta = 120;
         match self.method {
             Method::Posted => self.method = Method::System,
@@ -347,6 +389,8 @@ mod tests {
         );
         driver.observe(at(start, 300), Sample::Unchanged);
         let sent = start + FIRST_RESPONSE;
+        assert_eq!(driver.advance(sent, 400, 400, false), Action::Wait);
+        driver.observe(sent, Sample::Unchanged);
         assert_eq!(driver.advance(sent, 400, 400, false), system(-120));
         driver.observe(at(sent, 160), Sample::Unchanged);
         assert_eq!(driver.advance(at(sent, 200), 400, 400, false), Action::Wait);
@@ -374,6 +418,11 @@ mod tests {
             Action::Wheel(IntPoint::new(400, 210), Method::System, -120)
         );
         driver.observe(at(start, 465), Sample::Unchanged);
+        assert_eq!(
+            driver.advance(at(start, 485), 480, 360, false),
+            Action::Wait
+        );
+        driver.observe(at(start, 485), Sample::Unchanged);
         let side = Action::Wheel(IntPoint::new(395, 210), Method::System, -120);
         assert_eq!(driver.advance(at(start, 485), 480, 360, false), side);
         driver.observe(at(start, 530), progress(80));
@@ -403,9 +452,14 @@ mod tests {
             Action::Wait
         );
         driver.observe(at(start, 220), progress(90));
-        driver.observe(at(start, 320), Sample::Unchanged);
+        driver.observe(at(start, 279), Sample::Unchanged);
         assert_eq!(
-            driver.advance(at(start, 320), 490, 400, false),
+            driver.advance(at(start, 279), 490, 400, false),
+            Action::Wait
+        );
+        driver.observe(at(start, 280), Sample::Unchanged);
+        assert_eq!(
+            driver.advance(at(start, 280), 490, 400, false),
             Action::Wait
         );
         driver.observe(at(start, 325), Sample::Unchanged);
@@ -426,6 +480,11 @@ mod tests {
             driver.observe(at(start, ms), Sample::Unchanged);
             assert_eq!(driver.advance(at(start, ms), 814, 377, false), Action::Wait);
         }
+        assert_eq!(
+            driver.advance(start + FIRST_RESPONSE, 814, 377, false),
+            Action::Wait
+        );
+        driver.observe(start + FIRST_RESPONSE, Sample::Unchanged);
         assert_eq!(
             driver.advance(start + FIRST_RESPONSE, 814, 377, false),
             system(-120)
@@ -458,10 +517,20 @@ mod tests {
         );
         assert_eq!(
             driver.advance(start + FIRST_RESPONSE, 814, 377, false),
+            Action::Wait
+        );
+        driver.observe(start + FIRST_RESPONSE, Sample::Unchanged);
+        assert_eq!(
+            driver.advance(start + FIRST_RESPONSE, 814, 377, false),
             system(-120)
         );
         assert!(!driver.successful);
         driver.observe(at(start, 360), Sample::Unchanged);
+        assert_eq!(
+            driver.advance(start + FIRST_RESPONSE * 2, 886, 377, false),
+            Action::Wait
+        );
+        driver.observe(start + FIRST_RESPONSE * 2, Sample::Unchanged);
         assert_eq!(
             driver.advance(start + FIRST_RESPONSE * 2, 886, 377, false),
             Action::Wheel(IntPoint::new(380, 303), Method::System, -120)
@@ -480,6 +549,11 @@ mod tests {
         let sent = start + PARK_DELAY;
         assert_eq!(driver.advance(sent, 500, 400, false), system(-120));
         driver.observe(sent + SAMPLE_INTERVAL, Sample::Unchanged);
+        assert_eq!(
+            driver.advance(sent + FIRST_RESPONSE, 500, 400, false),
+            Action::Wait
+        );
+        driver.observe(sent + FIRST_RESPONSE, Sample::Unchanged);
         assert_eq!(
             driver.advance(sent + FIRST_RESPONSE, 500, 400, false),
             Action::Unavailable
@@ -501,18 +575,23 @@ mod tests {
                 Action::Wait
             );
         }
-        driver.observe(at(start, 430), Sample::Unchanged);
+        driver.observe(at(start, 385), Sample::Unchanged);
         assert_eq!(
-            driver.advance(at(start, 430), height, 400, false),
+            driver.advance(at(start, 385), height, 400, false),
             Action::Wait
         );
         assert_eq!(
-            driver.advance(at(start, 500), height, 400, false),
+            driver.advance(at(start, 400), height, 400, false),
             Action::Wait
         );
-        driver.observe(at(start, 501), Sample::Unchanged);
+        driver.observe(at(start, 401), Sample::Unchanged);
         assert_eq!(
-            driver.advance(at(start, 501), height, 400, false),
+            driver.advance(at(start, 401), height, 400, false),
+            Action::Wait
+        );
+        driver.observe(at(start, 431), Sample::Unchanged);
+        assert_eq!(
+            driver.advance(at(start, 431), height, 400, false),
             system(-120)
         );
     }
@@ -525,7 +604,7 @@ mod tests {
         for i in 0..5 {
             let sent = start + MAX_SETTLE * i;
             assert_eq!(driver.advance(sent, height, 400, false), system(-120));
-            for ms in (29..750).step_by(30) {
+            for ms in (29..480).step_by(30) {
                 driver.observe(at(sent, ms), progress(1));
                 height += 1;
                 assert_eq!(
@@ -555,7 +634,7 @@ mod tests {
         assert_eq!(driver.advance(start, 400, 400, false), system(-120));
         for (i, delta) in [60, 30, 30].into_iter().enumerate() {
             let sent = at(start, i as u64 * 360);
-            for ms in [60, 120, 195, 255] {
+            for ms in [60, 120, 195, 255, 300] {
                 driver.observe(at(sent, ms), Sample::Frame(ScrollMatchOutcome::NoOverlap));
                 assert_eq!(driver.advance(at(sent, ms), 400, 400, true), Action::Wait);
             }
@@ -566,14 +645,14 @@ mod tests {
         }
         driver.observe(at(start, 1200), progress(210));
         driver.observe(at(start, 1260), Sample::Reverse);
-        driver.observe(at(start, 1364), Sample::Unchanged);
+        driver.observe(at(start, 1319), Sample::Unchanged);
         assert_eq!(
-            driver.advance(at(start, 1364), 610, 400, false),
+            driver.advance(at(start, 1319), 610, 400, false),
             Action::Wait
         );
-        driver.observe(at(start, 1365), Sample::Unchanged);
+        driver.observe(at(start, 1320), Sample::Unchanged);
         assert_eq!(
-            driver.advance(at(start, 1365), 610, 400, false),
+            driver.advance(at(start, 1320), 610, 400, false),
             system(-30)
         );
     }
@@ -586,6 +665,7 @@ mod tests {
         assert_eq!(driver.advance(start, 400, 400, false), wheel(-120));
         driver.observe(start + SAMPLE_INTERVAL, Sample::Unchanged);
         let sent = start + FIRST_RESPONSE;
+        driver.observe(sent, Sample::Unchanged);
         let system = Action::Wheel(POINT, Method::System, -120);
         assert_eq!(driver.advance(sent, 400, 400, false), system);
         driver.observe(at(sent, 16), Sample::Unchanged);
@@ -609,10 +689,12 @@ mod tests {
             (752, POINT, Method::System),
         ] {
             if ms > 0 {
+                driver.observe(at(start, ms - 1), Sample::Unchanged);
                 assert_eq!(
                     driver.advance(at(start, ms - 1), 400, 400, false),
                     Action::Wait
                 );
+                driver.observe(at(start, ms), Sample::Unchanged);
             }
             assert_eq!(
                 driver.advance(at(start, ms), 400, 400, false),
@@ -654,6 +736,7 @@ mod tests {
         let start = Instant::now();
         for retry in 0..count * 2 {
             let now = start + FIRST_RESPONSE * retry as u32;
+            driver.observe(now, Sample::Unchanged);
             let Action::Wheel(point, method, -120) = driver.advance(now, 700, 400, false) else {
                 panic!("missing retry {retry}");
             };
@@ -662,6 +745,7 @@ mod tests {
             driver.observe(now + SAMPLE_INTERVAL, Sample::Unchanged);
         }
         let end = start + FIRST_RESPONSE * (count * 2) as u32;
+        driver.observe(end, Sample::Unchanged);
         assert_eq!(driver.advance(end, 700, 400, false), Action::Unavailable);
     }
 
@@ -686,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn animation_settles_before_next_tick_but_a_fast_target_beats_the_old_interval() {
+    fn animation_waits_for_quiet_then_fast_targets_keep_the_new_cadence() {
         let mut driver = WheelCycle::new(vec![POINT]);
         let start = Instant::now();
         assert_eq!(driver.advance(start, 400, 400, false), wheel(-120));
@@ -702,16 +786,177 @@ mod tests {
             driver.advance(at(start, 210), 512, 400, false),
             Action::Wait
         );
-        driver.observe(at(start, 253), Sample::Unchanged);
-        assert_eq!(driver.advance(at(start, 253), 512, 400, false), wheel(-120));
-        driver.observe(at(start, 274), progress(100));
-        driver.observe(at(start, 379), Sample::Unchanged);
-        assert_eq!(driver.advance(at(start, 379), 612, 400, false), wheel(-120));
-        driver.observe(at(start, 399), Sample::Reverse);
+        driver.observe(at(start, 211), Sample::Unchanged);
         assert_eq!(
-            driver.advance(at(start, 402), 612, 400, false),
+            driver.advance(at(start, 211), 512, 400, false),
+            Action::Wait
+        );
+        let sent = at(start, 253);
+        driver.observe(sent, Sample::Unchanged);
+        assert_eq!(driver.advance(sent, 512, 400, false), wheel(-120));
+        driver.observe(at(sent, 21), progress(100));
+        driver.observe(at(sent, 148), Sample::Unchanged);
+        assert_eq!(driver.advance(at(sent, 149), 612, 400, false), Action::Wait);
+        assert_eq!(driver.advance(at(sent, 150), 612, 400, false), wheel(-120));
+        driver.observe(at(sent, 188), Sample::Reverse);
+        assert_eq!(
+            driver.advance(at(sent, 191), 612, 400, false),
             Action::Manual
         );
+    }
+
+    #[test]
+    fn a_700ms_response_resets_the_bottom_probes_and_a_stale_tick_cannot_confirm_bottom() {
+        let mut driver = WheelCycle::new(vec![POINT]);
+        let start = Instant::now();
+        assert_eq!(driver.advance(start, 400, 400, false), wheel(-120));
+        driver.observe(at(start, 20), progress(80));
+        driver.observe(at(start, 150), Sample::Unchanged);
+        let sent = at(start, 150);
+        assert_eq!(driver.advance(sent, 480, 400, false), wheel(-120));
+        for ms in [149, 150, 299, 300, 450, 600, 699] {
+            driver.observe(at(sent, ms), Sample::Unchanged);
+            let expected = if matches!(ms, 150 | 300 | 450) {
+                wheel(-120)
+            } else {
+                Action::Wait
+            };
+            assert_eq!(driver.advance(at(sent, ms), 480, 400, false), expected);
+        }
+        driver.observe(at(sent, 700), progress(80));
+        driver.observe(at(sent, 805), Sample::Unchanged);
+        let resumed = at(sent, 805);
+        assert_eq!(driver.advance(resumed, 560, 400, false), wheel(-120));
+        for ms in [150, 300, 450] {
+            driver.observe(at(resumed, ms), Sample::Unchanged);
+            assert_eq!(
+                driver.advance(at(resumed, ms), 560, 400, false),
+                wheel(-120)
+            );
+        }
+        driver.observe(at(resumed, 999), Sample::Unchanged);
+        assert_eq!(
+            driver.advance(at(resumed, 1800), 560, 400, false),
+            Action::Wait
+        );
+        driver.observe(at(resumed, 1000), Sample::Unchanged);
+        assert_eq!(
+            driver.advance(at(resumed, 1800), 560, 400, false),
+            Action::Bottom
+        );
+    }
+
+    #[test]
+    fn confirmed_idle_counts_toward_a_full_second_but_a_900ms_response_still_wins() {
+        for responds in [true, false] {
+            let mut driver = WheelCycle::new(vec![POINT]);
+            let start = Instant::now();
+            assert_eq!(driver.advance(start, 400, 400, false), wheel(-120));
+            driver.observe(at(start, 20), progress(80));
+            driver.observe(at(start, 40), Sample::Unchanged);
+            let sent = at(start, 150);
+            driver.observe(sent, Sample::Unchanged);
+            assert_eq!(driver.advance(sent, 480, 400, false), wheel(-120));
+            driver.observe(at(sent, 899), Sample::Unchanged);
+            assert_eq!(driver.advance(at(sent, 899), 480, 400, false), Action::Wait);
+            if responds {
+                driver.observe(at(sent, 900), progress(80));
+                driver.observe(at(sent, 1005), Sample::Unchanged);
+                assert_eq!(driver.advance(at(sent, 1005), 560, 400, false), wheel(-120));
+            } else {
+                driver.observe(at(sent, 919), Sample::Unchanged);
+                assert_eq!(
+                    driver.advance(at(sent, 1000), 480, 400, false),
+                    Action::Wait
+                );
+                driver.observe(at(sent, 920), Sample::Unchanged);
+                assert_eq!(
+                    driver.advance(at(sent, 1000), 480, 400, false),
+                    Action::Bottom
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_samples_cannot_push_another_probe_into_the_passive_half() {
+        let mut driver = WheelCycle::new(vec![POINT]);
+        let start = Instant::now();
+        assert_eq!(driver.advance(start, 400, 400, false), wheel(-120));
+        driver.observe(at(start, 20), progress(80));
+        let sent = at(start, 150);
+        driver.observe(sent, Sample::Unchanged);
+        assert_eq!(driver.advance(sent, 480, 400, false), wheel(-120));
+        for ms in [225, 456] {
+            driver.observe(at(sent, ms), Sample::Unchanged);
+            assert_eq!(driver.advance(at(sent, ms), 480, 400, false), wheel(-120));
+        }
+        for ms in [690, 900, 999] {
+            driver.observe(at(sent, ms), Sample::Unchanged);
+            assert_eq!(driver.advance(at(sent, ms), 480, 400, false), Action::Wait);
+        }
+        driver.observe(at(sent, 1000), Sample::Unchanged);
+        assert_eq!(
+            driver.advance(at(sent, 1000), 480, 400, false),
+            Action::Bottom
+        );
+    }
+
+    #[test]
+    fn an_eighty_ms_pause_mid_animation_does_not_issue_another_wheel() {
+        let mut driver = WheelCycle::new(vec![POINT]);
+        let start = Instant::now();
+        assert_eq!(driver.advance(start, 400, 400, false), wheel(-120));
+        driver.observe(at(start, 30), progress(30));
+        driver.observe(at(start, 80), progress(30));
+        driver.observe(at(start, 160), Sample::Unchanged);
+        assert_eq!(
+            driver.advance(at(start, 160), 460, 400, false),
+            Action::Wait
+        );
+        driver.observe(at(start, 170), progress(20));
+        driver.observe(at(start, 274), Sample::Unchanged);
+        assert_eq!(
+            driver.advance(at(start, 274), 480, 400, false),
+            Action::Wait
+        );
+        driver.observe(at(start, 275), Sample::Unchanged);
+        assert_eq!(driver.advance(at(start, 275), 480, 400, false), wheel(-120));
+    }
+
+    #[test]
+    fn a_90ms_present_captured_at_110ms_cannot_confirm_a_100ms_wheel() {
+        let start = Instant::now();
+        let mut driver = WheelCycle::new(vec![POINT]);
+        let sent = at(start, 100);
+        assert_eq!(driver.advance(sent, 400, 400, false), wheel(-120));
+        let observation = super::super::Observation {
+            present_at: at(start, 90),
+            captured_at: at(start, 110),
+            sample: progress(80),
+            height: 480,
+            position: 80,
+            viewport: None,
+            revision: 1,
+            final_frame: false,
+        };
+        assert!(observation.captured_at > sent);
+        driver.observe_frame(observation);
+        driver.observe(at(start, 250), Sample::Unchanged);
+        assert_eq!(
+            driver.advance(at(start, 250), 480, 400, false),
+            Action::Wait
+        );
+        assert_eq!(
+            driver.advance(sent + FIRST_RESPONSE, 480, 400, false),
+            Action::Wait
+        );
+        driver.observe(sent + FIRST_RESPONSE, Sample::Unchanged);
+        assert_eq!(
+            driver.advance(sent + FIRST_RESPONSE, 480, 400, false),
+            system(-120)
+        );
+        assert!(!driver.successful);
     }
 
     #[test]

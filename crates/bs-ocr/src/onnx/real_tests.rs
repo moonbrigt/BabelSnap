@@ -34,6 +34,14 @@ fn real_rapidocr_desktop_labels() {
             }
         }
     }
+    // A native-size slice of the 12 px desktop fits two refinement tiles.
+    let narrow = image::imageops::crop_imm(&desktop, 0, 0, 580, 800).to_image();
+    let narrow_labels: Vec<_> = expected
+        .iter()
+        .copied()
+        .filter(|&(x, y, _)| x < 580. && y < 800.)
+        .collect();
+    assert_eq!(narrow_labels.len(), 12);
     for id in [RAPID_DEFAULT, bs_core::catalog::RAPID_V5_SERVER] {
         let asset = ModelPoolCatalog::default_assets()
             .into_iter()
@@ -44,6 +52,10 @@ fn real_rapidocr_desktop_labels() {
             continue;
         }
         let mut session = load_session(&files, open_model).unwrap();
+        assert_eq!(
+            dense::tiles(narrow.width(), narrow.height(), session.detector_dimensions).len(),
+            2
+        );
         for (name, pixels, truth) in [
             (
                 "small",
@@ -59,6 +71,7 @@ fn real_rapidocr_desktop_labels() {
                 &mixed,
                 &[(50., 40., "设置 ID 为 A-204"), (50., 88., "然后点击 Save")][..],
             ),
+            ("narrow", &narrow, narrow_labels.as_slice()),
             ("desktop", &desktop, expected.as_slice()),
         ] {
             let frame = CapturedFrame {
@@ -66,15 +79,23 @@ fn real_rapidocr_desktop_labels() {
                 height: pixels.height(),
                 rgba: pixels.as_raw().clone(),
             };
+            let runs = session.detector_runs;
             let start = std::time::Instant::now();
             let lines = session.recognize_frame(&frame).unwrap();
             let elapsed = start.elapsed();
+            assert_eq!(
+                session.detector_runs - runs,
+                1,
+                "{id} {name}: extra frame pass"
+            );
+            assert_unique_lines(&lines);
             assert_eq!(
                 lines,
                 session
                     .recognize(&crate::encode_frame(&frame).unwrap())
                     .unwrap()
             );
+            assert_eq!(session.detector_runs - runs, 2, "{id} {name}: extra pass");
             for point in lines.iter().flat_map(|line| line.bounds.points) {
                 assert!((0.0..=f64::from(frame.width)).contains(&point.x));
                 assert!((0.0..=f64::from(frame.height)).contains(&point.y));
@@ -108,6 +129,159 @@ fn real_rapidocr_desktop_labels() {
             assert_eq!(correct, truth.len(), "{id} {name}: label text");
         }
     }
+}
+
+// Inspect every output, including tall Pass-1 boxes and off-grid detections.
+fn assert_unique_lines(lines: &[OcrLine]) {
+    for (i, a) in lines.iter().enumerate() {
+        let (x, y, w, h) = a.bounds.bounding_rect();
+        for b in &lines[i + 1..] {
+            let (u, v, width, height) = b.bounds.bounding_rect();
+            let overlap = (x + w).min(u + width) - x.max(u);
+            let distance = (y + h / 2. - v - height / 2.).abs();
+            assert!(
+                overlap < w.min(width) * 0.5 || distance > (0.4 * h.max(height)).max(4.),
+                "duplicate baseline: {:?} and {:?}",
+                a.bounds,
+                b.bounds
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the local tiny-code sample, RapidOCR models and ONNX Runtime"]
+fn real_rapidocr_tiny_code() {
+    let models = PathBuf::from(std::env::var_os("BS_TEST_RAPIDOCR_MODELS_DIR").unwrap());
+    let asset = ModelPoolCatalog::default_assets()
+        .into_iter()
+        .find(|a| a.id == RAPID_DEFAULT)
+        .unwrap();
+    let files = RapidOcrFiles::for_asset(&models.join("rapidocr"), &asset).unwrap();
+    let mut session = load_session(&files, open_model).unwrap();
+    let pixels = image::open(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.codex-tasks/samples/tiny-code-60lines.jpg"),
+    )
+    .unwrap()
+    .into_rgba8();
+    let frame = CapturedFrame {
+        width: pixels.width(),
+        height: pixels.height(),
+        rgba: pixels.into_raw(),
+    };
+    let start = std::time::Instant::now();
+    let lines = session.recognize_frame(&frame).unwrap();
+    eprintln!("recognized={} elapsed={:?}", lines.len(), start.elapsed());
+    assert_eq!(session.detector_runs, 2);
+    assert_eq!(
+        lines,
+        session
+            .recognize(&crate::encode_frame(&frame).unwrap())
+            .unwrap()
+    );
+    assert_eq!(session.detector_runs, 4);
+    assert_unique_lines(&lines);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.text == "Paste into Codex")
+            .count(),
+        1
+    );
+    for line in &lines {
+        for p in line.bounds.points {
+            assert!((0.0..=f64::from(frame.width)).contains(&p.x));
+            assert!((0.0..=f64::from(frame.height)).contains(&p.y));
+        }
+    }
+    // One independent anchor per source row. The partial label at the far
+    // right of the title bar is not a numbered line.
+    let anchors = [
+        "parts",
+        "pitfalls",
+        "changed",
+        "last",
+        "instructions",
+        "standing",
+        "written",
+        "global",
+        "parallel",
+        "part",
+        "edit",
+        "pitfalls",
+        "syntax",
+        "junior",
+        "behalf",
+        "checking",
+        "surface",
+        "tradeoffs",
+        "code",
+        "after",
+        "code",
+        "effects",
+        "watch",
+        "engineering",
+        "quality",
+        "default",
+        "oversight",
+        "tasks",
+        "tasks",
+        "key",
+        "edges",
+        "orders",
+        "goal",
+        "file",
+        "packages",
+        "dependencies",
+        "equal",
+        "better",
+        "training",
+        "branch",
+        "worse",
+        "stop",
+        "loop",
+        "advice",
+        "goals",
+        "found",
+        "criteria",
+        "tests",
+        "first",
+        "approach",
+        "review",
+        "schema",
+        "structured",
+        "wiki",
+        "sources",
+        "search",
+        "index",
+        "answers",
+        "rules",
+        "success",
+    ];
+    let mut seen = [false; 60];
+    let mut matched = 0;
+    for line in &lines {
+        let (x, y, _, h) = line.bounds.bounding_rect();
+        let centre = y + h / 2.;
+        if centre < 28. {
+            assert!(line.text == "Paste into Codex" || x > 540.);
+            continue;
+        }
+        let index = ((centre - 38.4) / 8.12).round() as usize;
+        assert!(index < anchors.len() && (centre - 38.4 - index as f64 * 8.12).abs() < 3.);
+        assert!(!seen[index], "split row {}", index + 1);
+        assert!(h <= 10., "merged row {}", index + 1);
+        seen[index] = true;
+        matched += usize::from(line.text.to_ascii_lowercase().contains(anchors[index]));
+    }
+    let count = seen.iter().filter(|&&s| s).count();
+    eprintln!(
+        "target lines {}/61, matched {matched}/60 anchors",
+        count + 1
+    );
+    assert!(count >= 59);
+    assert!(matched >= 50);
 }
 
 #[test]

@@ -90,7 +90,7 @@ impl LineModels {
         let mut crops: Vec<_> = boxes
             .into_iter()
             .enumerate()
-            .map(|(index, bounds)| Crop::new(index, bounds, self.dimensions))
+            .map(|(index, bounds)| Crop::new(index, bounds, self.dimensions, image.dimensions()))
             .collect();
         // A common tensor width must be identical to each crop's singleton
         // width. Widening a crop can change recognition even with zero padding.
@@ -101,10 +101,21 @@ impl LineModels {
         Ok(ordered)
     }
 
-    fn orient(&mut self, crops: &mut [RgbImage]) -> Result<(), ProviderError> {
+    fn orient(&mut self, crops: &mut [RgbImage], group: &[Crop]) -> Result<(), ProviderError> {
         let resized: Vec<_> = crops
             .iter()
-            .map(|crop| {
+            .zip(group)
+            .map(|(crop, spec)| {
+                if spec.tiny.is_some()
+                    && let Some(window) = orientation_window(crop)
+                {
+                    return image::imageops::resize(
+                        &*window,
+                        CLASSIFIER_WIDTH,
+                        CLASSIFIER_HEIGHT,
+                        FilterType::Triangle,
+                    );
+                }
                 let width = (CLASSIFIER_HEIGHT * crop.width())
                     .div_ceil(crop.height())
                     .clamp(1, CLASSIFIER_WIDTH);
@@ -166,7 +177,7 @@ impl LineModels {
             };
             let group = &crops[..n];
             let mut pixels: Vec<_> = group.iter().map(|crop| crop.extract(image)).collect();
-            self.orient(&mut pixels)?;
+            self.orient(&mut pixels, group)?;
             match self.read(&pixels, group, (n > 1).then_some(steps), ordered) {
                 Ok(steps) => {
                     self.observed_steps[width] = steps;
@@ -326,17 +337,115 @@ fn batch_len(crops: &[Crop], steps: usize, classes: usize) -> usize {
         .max(1)
 }
 
+// Squashing a very long line hides the orientation of individual glyphs.
+// Prefer edges spread over many scanlines to a blank or punctuation-only centre.
+fn orientation_window(crop: &RgbImage) -> Option<image::SubImage<&RgbImage>> {
+    let width = crop.height() * CLASSIFIER_WIDTH / CLASSIFIER_HEIGHT;
+    if crop.width() <= (2 * CLASSIFIER_WIDTH).max(width) {
+        return None;
+    }
+    let last = crop.width() - width;
+    let score = |&x: &u32| {
+        crop.as_raw()
+            .chunks_exact(crop.width() as usize * RGB_CHANNELS)
+            .step_by(2)
+            .map(|row| {
+                let pixels = row.as_chunks::<3>().0;
+                pixels[x as usize..(x + width) as usize]
+                    .windows(2)
+                    .filter(|p| super::contrast(&p[0], &p[1]) >= 24)
+                    .take(24)
+                    .count()
+            })
+            .sum::<usize>()
+    };
+    let left = (0..last)
+        .step_by((width / 2) as usize)
+        .chain([last])
+        .max_by_key(score)?;
+    (score(&left) >= crop.height() as usize)
+        .then(|| image::imageops::crop_imm(crop, left, 0, width, crop.height()))
+}
+
+const PAD: u32 = 2;
+
+struct TinyCrop {
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+}
+
+impl TinyCrop {
+    fn new(bounds: OcrQuad, (w, h): (u32, u32)) -> Self {
+        let [a, b, _, d] = bounds.points;
+        let left = (a.x.floor() as u32).saturating_sub(2).min(w - 1);
+        let right = (b.x.ceil() as u32 + 1).clamp(left + 1, w);
+        let top = (a.y.floor() as u32).min(h - 1);
+        let bottom = (d.y.ceil() as u32).clamp(top + 1, h);
+        Self {
+            left,
+            top,
+            width: right - left,
+            height: bottom - top,
+        }
+    }
+
+    fn padded_height(&self) -> u32 {
+        self.height + 2 * PAD
+    }
+
+    // A whole border row can be ink. Include both side margins and the
+    // opposite edge in each local median, without sampling adjacent lines.
+    fn background(&self, image: &RgbImage, edge: u32) -> image::Rgb<u8> {
+        let at = |x, y| image.get_pixel(self.left + x, self.top + y);
+        let mut samples = [[0u8; 40]; 3];
+        for i in 0..8 {
+            let x = (self.width - 1) * i / 7;
+            let y = (1 + (self.height.saturating_sub(3) * i / 7)).min(self.height - 1);
+            let pixels = [
+                at(x, 0),
+                at(x, self.height - 1),
+                at(0, y),
+                at(self.width - 1, y),
+                at(x, edge),
+            ];
+            for (channel, values) in samples.iter_mut().enumerate() {
+                for (j, pixel) in pixels.iter().enumerate() {
+                    values[i as usize * 5 + j] = pixel[channel];
+                }
+            }
+        }
+        image::Rgb(samples.map(|mut values| *values.select_nth_unstable(20).1))
+    }
+
+    fn padded(&self, image: &RgbImage) -> RgbImage {
+        let above = self.background(image, 0);
+        let below = self.background(image, self.height - 1);
+        RgbImage::from_fn(self.width, self.padded_height(), |x, y| {
+            if y < PAD {
+                above
+            } else if y >= self.height + PAD {
+                below
+            } else {
+                *image.get_pixel(self.left + x, self.top + y - PAD)
+            }
+        })
+    }
+}
+
 struct Crop {
     index: usize,
     bounds: OcrQuad,
     rotate: bool,
+    tiny: Option<TinyCrop>,
     rows: u32,
     width: u32,
     tensor_width: u32,
 }
 
 impl Crop {
-    fn new(index: usize, bounds: OcrQuad, (height, width): (i64, i64)) -> Self {
+    fn new(index: usize, bounds: OcrQuad, (height, width): (i64, i64), size: (u32, u32)) -> Self {
         let [a, b, _, d] = bounds.points;
         let box_width = (b.x - a.x).hypot(b.y - a.y);
         let box_height = (d.x - a.x).hypot(d.y - a.y);
@@ -347,7 +456,13 @@ impl Crop {
             (box_width, box_height)
         };
         let rows = u32::try_from(height).ok().filter(|h| *h != 0).unwrap_or(48);
-        let scaled = (f64::from(rows) * w / h.max(1.0))
+        let tiny =
+            (!rotate && (1.0..=12.).contains(&h) && a.y == b.y && a.x == d.x && rows > h as u32)
+                .then(|| TinyCrop::new(bounds, size));
+        let (w, h) = tiny.as_ref().map_or((w, h.max(1.)), |crop| {
+            (f64::from(crop.width), f64::from(crop.padded_height()))
+        });
+        let scaled = (f64::from(rows) * w / h)
             .ceil()
             .clamp(1.0, f64::from(MAX_WIDTH)) as u32;
         let tensor_width = u32::try_from(width)
@@ -358,6 +473,7 @@ impl Crop {
             index,
             bounds,
             rotate,
+            tiny,
             rows,
             width: scaled.min(tensor_width),
             tensor_width,
@@ -366,6 +482,14 @@ impl Crop {
 
     fn extract(&self, image: &RgbImage) -> RgbImage {
         let [a, b, c, d] = self.bounds.points;
+        if let Some(crop) = &self.tiny {
+            return image::imageops::resize(
+                &crop.padded(image),
+                self.width,
+                self.rows,
+                FilterType::CatmullRom,
+            );
+        }
         RgbImage::from_fn(self.width, self.rows, |x, y| {
             let (u, v) = (
                 (f64::from(x) + 0.5) / f64::from(self.width),
@@ -388,20 +512,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tiny_crop_pads_with_local_background_not_adjacent_strokes() {
+        for (paper, ink) in [(24, 238), (238, 24)] {
+            let image = RgbImage::from_fn(48, 12, |x, y| {
+                let stroke = !(2..10).contains(&y) || ((4..8).contains(&y) && x % 4 < 2);
+                image::Rgb([if stroke { ink } else { paper }; 3])
+            });
+            let crop = Crop::new(
+                0,
+                OcrQuad::from_rect(0., 2., 48., 8.),
+                (48, -1),
+                image.dimensions(),
+            );
+            let pixels = crop.extract(&image);
+            assert_eq!(pixels.dimensions(), (crop.width, 48));
+            for y in [0, 1, 46, 47] {
+                assert!(pixels.rows().nth(y).unwrap().all(|p| p.0 == [paper; 3]));
+            }
+            assert!(
+                pixels
+                    .rows()
+                    .nth(24)
+                    .unwrap()
+                    .any(|p| p[0].abs_diff(ink) < 10)
+            );
+        }
+    }
+
+    #[test]
     fn batch_budget_counts_crops_inputs_and_outputs_before_extraction() {
         let bounds = OcrQuad::from_rect(0., 0., 320., 48.);
-        let standard = std::array::from_fn::<_, MAX_BATCH, _>(|i| Crop::new(i, bounds, (48, 320)));
+        let standard = std::array::from_fn::<_, MAX_BATCH, _>(|i| {
+            Crop::new(i, bounds, (48, 320), (1024, 1024))
+        });
         assert_eq!(batch_len(&standard, 0, 18_710), 1);
         assert_eq!(batch_len(&standard, 40, 18_710), 3);
         assert_eq!(batch_len(&standard, 80, 18_710), 2);
         assert_eq!(batch_len(&standard, usize::MAX, 18_710), 1);
 
         let wide = OcrQuad::from_rect(0., 0., 1024., 416.);
-        let large = std::array::from_fn::<_, MAX_BATCH, _>(|i| Crop::new(i, wide, (416, 1024)));
+        let large = std::array::from_fn::<_, MAX_BATCH, _>(|i| {
+            Crop::new(i, wide, (416, 1024), (1024, 1024))
+        });
         // Two input tensors and logits fit. The crop buffers push them past 12 MiB.
         assert_eq!(batch_len(&large, 16, 100), 1);
 
-        let padded = std::array::from_fn::<_, MAX_BATCH, _>(|i| Crop::new(i, bounds, (1024, 2048)));
+        let padded = std::array::from_fn::<_, MAX_BATCH, _>(|i| {
+            Crop::new(i, bounds, (1024, 2048), (1024, 1024))
+        });
         // A single input tensor exceeds the budget. Keep the singleton path usable.
         assert_eq!(batch_len(&padded, 16, 100), 1);
     }
@@ -476,6 +634,7 @@ mod tests {
                 0,
                 OcrQuad::from_rect(0., 0., f64::from(width), 48.),
                 (48, -1),
+                image.dimensions(),
             );
             assert_eq!(crop.width, width.min(MAX_WIDTH));
             assert_eq!(crop.tensor_width, crop.width);
@@ -488,9 +647,19 @@ mod tests {
 
     #[test]
     fn crop_keeps_its_singleton_shape_and_rotates_tall_boxes() {
-        let narrow = Crop::new(2, OcrQuad::from_rect(2., 4., 40., 20.), (-1, -1));
-        let tall = Crop::new(1, OcrQuad::from_rect(4., 2., 10., 100.), (48, -1));
-        let fixed = Crop::new(0, tall.bounds, (48, 320));
+        let narrow = Crop::new(
+            2,
+            OcrQuad::from_rect(2., 4., 40., 20.),
+            (-1, -1),
+            (1024, 1024),
+        );
+        let tall = Crop::new(
+            1,
+            OcrQuad::from_rect(4., 2., 10., 100.),
+            (48, -1),
+            (1024, 1024),
+        );
+        let fixed = Crop::new(0, tall.bounds, (48, 320), (1024, 1024));
         assert_eq!(
             (narrow.width, narrow.tensor_width, narrow.rotate),
             (96, 320, false)
@@ -503,5 +672,76 @@ mod tests {
             (fixed.width, fixed.tensor_width, fixed.rotate),
             (320, 320, true)
         );
+    }
+
+    #[test]
+    fn tiny_rgb_keeps_equal_sum_ink_and_uses_actual_padded_aspect_ratio() {
+        let image = RgbImage::from_fn(20, 12, |x, y| {
+            image::Rgb(if (6..9).contains(&x) && (3..9).contains(&y) {
+                [0, 255, 0]
+            } else {
+                [85; 3]
+            })
+        });
+        let crop = Crop::new(
+            0,
+            OcrQuad::from_rect(4., 2., 6., 8.),
+            (48, -1),
+            image.dimensions(),
+        );
+        let pixels = crop.extract(&image);
+        assert_eq!(pixels.dimensions(), (36, 48));
+        let [r, g, b] = pixels.get_pixel(21, 24).0;
+        assert!(g > 235 && r < 20 && b < 20);
+        assert_eq!(pixels.get_pixel(21, 0).0, [85; 3]);
+        let clipped = Crop::new(
+            0,
+            OcrQuad::from_rect(0., 2., 20., 8.),
+            (48, -1),
+            image.dimensions(),
+        );
+        assert_eq!(clipped.width, 80);
+    }
+
+    #[test]
+    fn solid_stroke_on_one_edge_does_not_turn_padding_into_ink() {
+        for edge in [2, 9] {
+            let image = RgbImage::from_fn(48, 12, |_, y| {
+                image::Rgb(
+                    [if y == edge || !(2..10).contains(&y) {
+                        238
+                    } else {
+                        24
+                    }; 3],
+                )
+            });
+            let crop = Crop::new(
+                0,
+                OcrQuad::from_rect(0., 2., 48., 8.),
+                (48, -1),
+                image.dimensions(),
+            );
+            let pixels = crop.extract(&image);
+            for y in [0, 47] {
+                assert!(pixels.rows().nth(y).unwrap().all(|p| p.0 == [24; 3]));
+            }
+        }
+    }
+
+    #[test]
+    fn orientation_finds_ink_away_from_blank_or_punctuation_in_both_directions() {
+        assert!(orientation_window(&RgbImage::new(2048, 48)).is_none());
+        for punctuation in [false, true] {
+            let image = RgbImage::from_fn(2048, 48, |x, y| {
+                let text = (50..230).contains(&x) && (6..40).contains(&y) && x % 10 < 4;
+                let dots = punctuation && (900..1100).contains(&x) && y == 20 && x % 2 == 0;
+                image::Rgb([if text || dots { 255 } else { 0 }; 3])
+            });
+            for source in [&image, &image::imageops::rotate180(&image)] {
+                let window = orientation_window(source).unwrap().to_image();
+                assert_eq!(window.dimensions(), (96, 48));
+                assert!(window.pixels().filter(|p| p[0] != 0).count() > 1000);
+            }
+        }
     }
 }

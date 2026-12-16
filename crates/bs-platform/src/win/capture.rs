@@ -67,7 +67,7 @@ impl PlatformBundle {
     pub fn region_capturer(
         &self,
         region: IntRect,
-    ) -> Result<impl FnMut() -> Result<CapturedFrame, PlatformError>, PlatformError> {
+    ) -> Result<impl FnMut() -> Result<CapturedFrame, PlatformError> + use<>, PlatformError> {
         let dc = ScreenDc::acquire(region)?;
         let mut surface = CaptureSurface::new(dc.0, region.width, region.height)?;
         Ok(move || {

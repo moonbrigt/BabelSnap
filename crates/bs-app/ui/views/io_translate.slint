@@ -51,6 +51,8 @@ export component IoTranslateView inherits VerticalLayout {
     in property <string> result-summary;
     in property <bool> busy;
     in property <bool> ready;
+    private property <bool> can-submit: root.ready && root.count > 0 && !root.binding.unconfirmed;
+    callback leave-text();
     callback source-edited(string);
     callback set-source(int);
     callback set-target(int);
@@ -70,7 +72,11 @@ export component IoTranslateView inherits VerticalLayout {
             for label[index] in [I18n.t("文字", "Text"), I18n.t("图片", "Image"), I18n.t("文档", "Document")]: SegmentedTab {
                 label: label;
                 selected: root.active-tab == index;
-                activated => { IoFiles.zoom = 1; root.active-tab = index; }
+                activated => {
+                    if root.active-tab == 0 && index != 0 { root.leave-text(); }
+                    IoFiles.zoom = 1;
+                    root.active-tab = index;
+                }
             }
         }
     }
@@ -86,7 +92,11 @@ export component IoTranslateView inherits VerticalLayout {
                 model: I18n.source-languages; current-index <=> root.source-index;
                 selected => { root.set-source(self.current-index); }
             }
-            ActionButton { label: I18n.t("互换", "Swap"); activated => { root.swap(); } }
+            ActionButton {
+                label: I18n.t("互换", "Swap");
+                enabled: root.source-index != root.target-index + 1;
+                activated => { root.swap(); }
+            }
             SettingPicker {
                 width: 116px; field-label: I18n.t("目标语言", "Target language");
                 model: I18n.target-languages; current-index <=> root.target-index;
@@ -175,13 +185,17 @@ export component IoTranslateView inherits VerticalLayout {
                     placeholder: I18n.t("输入或粘贴要翻译的文字", "Type or paste text to translate");
                     field-label: I18n.t("原文", "Source text");
                     edited(text) => { root.source-edited(text); }
+                    submit-on-ctrl-enter: true;
+                    submit => { if root.can-submit && !root.busy { root.translate(); } }
                 }
                 HorizontalLayout {
-                    alignment: end;
+                    alignment: end; spacing: 8px; cross-axis-alignment: center;
+                    if !root.busy: Hint { text: "Ctrl+Enter"; }
                     ActionButton {
                         label: root.busy ? I18n.t("取消", "Cancel") : I18n.t("翻译", "Translate");
                         min-width: 88px; large: true; primary: !root.busy;
-                        enabled: root.busy || (root.ready && root.count > 0 && !root.binding.unconfirmed);
+                        enabled: root.busy || root.can-submit;
+                        accessible-description: root.busy ? "" : "Ctrl+Enter";
                         activated => { root.translate(); }
                     }
                 }

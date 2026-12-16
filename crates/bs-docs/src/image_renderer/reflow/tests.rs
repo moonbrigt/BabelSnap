@@ -18,7 +18,7 @@ fn solid(image: &mut RgbaImage, x: u32, y: u32, w: u32, h: u32, fill: Rgba<u8>) 
 }
 
 #[test]
-fn addressed_text_is_readable_in_full_without_painting_over_the_handle_or_avatar() {
+fn addressed_text_renders_with_its_prefix_and_keeps_the_avatar() {
     for text in [
         "@小明，别取消订单。",
         "@alice：请保留原文件！",
@@ -49,17 +49,22 @@ fn addressed_text_is_readable_in_full_without_painting_over_the_handle_or_avatar
             &CancellationToken::new(),
         )
         .unwrap();
-        assert_eq!(skipped, [message]);
+        assert!(skipped.is_empty(), "{message}");
         let rendered = decode(&output.png_bytes).unwrap();
-        for (x, y, p) in rendered.enumerate_pixels().filter(|(_, y, _)| *y < 68) {
+        for (x, y, p) in rendered.enumerate_pixels().filter(|(x, _, _)| *x < 66) {
             assert_eq!(p, source.get_pixel(x, y), "{x} {y}");
         }
-        assert_ne!(source, rendered);
+        assert!(
+            (18..36).any(|y| (66..290).any(|x| rendered.get_pixel(x, y) != source.get_pixel(x, y)))
+        );
+        assert!(
+            (68..86).any(|y| (68..162).any(|x| rendered.get_pixel(x, y) != source.get_pixel(x, y)))
+        );
     }
 }
 
 #[test]
-fn review_hollow_checkbox_survives_but_rounded_o_is_still_translatable() {
+fn hollow_marks_inside_translated_boxes_do_not_veto_words() {
     for (paper, ink) in [(255, 0), (0, 255)] {
         let ink = Rgba([ink, ink, ink, 255]);
         for icon in [true, false] {
@@ -80,8 +85,8 @@ fn review_hollow_checkbox_survives_but_rounded_o_is_still_translatable() {
             }
             let label = if icon { "Send" } else { "O Send" };
             let (output, omitted) = render(&source, &[line(label, 12, 20, 160, 20)], &["OK"]);
-            assert_eq!(omitted, usize::from(icon), "{label} on {paper}");
-            assert_eq!(output == source, icon);
+            assert_eq!(omitted, 0, "{label} on {paper}");
+            assert_ne!(output, source);
         }
     }
 }
@@ -138,7 +143,7 @@ fn reflow_erases_only_source_lines_and_preserves_art_touching_the_boxes() {
 }
 
 #[test]
-fn text_too_long_for_a_narrow_box_keeps_the_source_intact() {
+fn an_extreme_translation_is_fitted_even_at_the_right_edge() {
     let mut source = RgbaImage::from_pixel(36, 18, Rgba([255; 4]));
     solid(&mut source, 20, 2, 14, 14, Rgba([22, 22, 22, 255]));
     let lines = [line("X", 20, 2, 14, 14)];
@@ -147,8 +152,14 @@ fn text_too_long_for_a_narrow_box_keeps_the_source_intact() {
         &lines,
         &["Do not lose the end of this translation."],
     );
-    assert_eq!(omitted, 1);
-    assert_eq!(source, output);
+    assert_eq!(omitted, 0);
+    assert_ne!(source, output);
+    assert!(
+        output
+            .enumerate_pixels()
+            .all(|(x, y, p)| x >= 20 || p == source.get_pixel(x, y))
+    );
+    assert!((2..16).any(|y| (20..34).any(|x| output.get_pixel(x, y)[0] < 170)));
 }
 
 #[test]
@@ -168,7 +179,7 @@ fn a_short_label_may_borrow_more_than_its_own_width_without_touching_a_button() 
 }
 
 #[test]
-fn never_erase_a_badge_inside_a_box_or_an_icon_between_lines() {
+fn colored_ink_in_a_line_is_replaced_but_an_icon_in_the_gap_is_preserved() {
     let lines = [
         line("Do not disconnect", 20, 8, 155, 18),
         line("until the end.", 20, 41, 132, 18),
@@ -177,8 +188,13 @@ fn never_erase_a_badge_inside_a_box_or_an_icon_between_lines() {
         let mut source = RgbaImage::from_pixel(200, 70, Rgba([255; 4]));
         solid(&mut source, x, y, 11, 11, Rgba([18, 146, 223, 255]));
         let (output, omitted) = render(&source, &lines, &["Wait to disconnect."]);
-        assert_eq!(omitted, 1);
-        assert_eq!(source, output);
+        assert_eq!(omitted, 0);
+        assert_ne!(source, output);
+        if y == 28 {
+            assert_eq!(source.get_pixel(x, y), output.get_pixel(x, y));
+        } else {
+            assert_ne!(source.get_pixel(x, y), output.get_pixel(x, y));
+        }
     }
 }
 
@@ -188,8 +204,13 @@ fn overlapping_or_estimated_boxes_never_erase_a_neighbor() {
     solid(&mut source, 20, 8, 110, 35, Rgba([18, 18, 18, 255]));
     let mut lines = [line("A", 20, 8, 100, 23), line("B", 20, 26, 110, 21)];
     let (output, omitted) = render(&source, &lines, &["First", "Second"]);
-    assert_eq!(omitted, 2);
-    assert_eq!(source, output);
+    assert_eq!(omitted, 0);
+    for band in [8..26, 31..47] {
+        assert!(
+            band.into_iter()
+                .any(|y| (20..120).any(|x| output.get_pixel(x, y) != source.get_pixel(x, y)))
+        );
+    }
     lines[0].bounds.estimated = true;
     let (output, omitted) = render(&source, &lines[..1], &["First"]);
     assert_eq!(omitted, 1);
@@ -226,7 +247,7 @@ fn avoid_isolated_punctuation_and_preserve_every_character() {
             bottom: 30,
         },
     );
-    layout.balance_short_tail(&text, 114.);
+    layout.balance_short_tail(&text, 114., &CancellationToken::new());
     assert!(layout.rows.len() > 1);
     assert!(
         layout
@@ -264,16 +285,16 @@ fn a_blank_overlap_with_an_avatar_does_not_hide_the_heading() {
 }
 
 #[test]
-fn recover_a_clipped_dot_only_above_matching_ink() {
+fn a_clipped_dot_does_not_prevent_paragraph_translation() {
     let mut source = RgbaImage::from_pixel(260, 90, Rgba([255; 4]));
     solid(&mut source, 86, 44, 3, 2, Rgba([36, 36, 36, 255]));
     let lines = [
         line("Keep holding the button", 20, 15, 210, 19),
         line("until it turns red.", 20, 46, 180, 19),
     ];
-    let (unchanged, omitted) = render(&source, &lines, &["Wait."]);
-    assert_eq!(omitted, 1);
-    assert_eq!(unchanged, source);
+    let (changed, omitted) = render(&source, &lines, &["Wait."]);
+    assert_eq!(omitted, 0);
+    assert_ne!(changed, source);
     solid(&mut source, 86, 49, 3, 12, Rgba([36, 36, 36, 255]));
     let (translated, omitted) = render(&source, &lines, &["Wait."]);
     assert_eq!(omitted, 0);
@@ -288,7 +309,8 @@ fn textured_background_gets_a_card_and_legacy_username_stays_unchanged() {
     assert_eq!(omitted, 0);
     assert_ne!(changed, gradient);
     assert_eq!(changed.get_pixel(9, 9), gradient.get_pixel(9, 9));
-    assert_ne!(changed.get_pixel(16, 9), gradient.get_pixel(16, 9));
+    assert_eq!(changed.get_pixel(16, 9), gradient.get_pixel(16, 9));
+    assert_ne!(changed.get_pixel(16, 13), gradient.get_pixel(16, 13));
     assert_eq!(changed.get_pixel(201, 24), changed.get_pixel(230, 24));
     let source = RgbaImage::from_pixel(256, 48, Rgba([255; 4]));
     let bytes = encode(source.clone()).unwrap().png_bytes;
@@ -327,23 +349,38 @@ fn edge_crop_checks_vertically_varying_paper_without_rejecting_a_plain_margin() 
 }
 
 #[test]
-fn preserve_transparency_and_never_erase_a_partial_translation() {
+fn unresolved_glyph_keeps_source_but_a_transparent_pixel_does_not_suppress_the_line() {
     let lines = [line("A label", 12, 12, 220, 21)];
     let mut source = RgbaImage::from_pixel(270, 60, Rgba([255; 4]));
     solid(&mut source, 20, 15, 47, 12, Rgba([42, 42, 42, 255]));
-    let (unchanged, omitted) = render(&source, &lines, &["A missing glyph \u{10ffff}"]);
-    assert_eq!(omitted, 1);
-    assert_eq!(source, unchanged);
+    let missing = "A missing glyph \u{10ffff}";
+    let (changed, omitted) = paint(
+        source.clone(),
+        &[Block {
+            lines: &lines,
+            text: Some(missing),
+        }],
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(omitted, [missing]);
+    assert_eq!(source, changed);
     source.put_pixel(21, 20, Rgba([255, 255, 255, 0]));
-    let (unchanged, omitted) = render(&source, &lines, &["Changed"]);
-    assert_eq!(omitted, 1);
-    assert_eq!(source, unchanged);
+    let (changed, omitted) = render(&source, &lines, &["Changed"]);
+    assert_eq!(omitted, 0);
+    assert_ne!(source, changed);
+    assert!(
+        changed
+            .enumerate_pixels()
+            .all(|(x, y, p)| (12..232).contains(&x) && (12..33).contains(&y)
+                || p == source.get_pixel(x, y))
+    );
 }
 
 #[test]
-fn paint_reports_failures_in_reading_order_even_after_a_late_font_failure() {
-    let a = line("A", 12, 12, 190, 21);
-    let b = line("B", 220, 12, 8, 21);
+fn paint_reports_only_degenerate_boxes_in_reading_order() {
+    let a = line("A", 12, 12, 190, 3);
+    let b = line("B", 220, 12, 1, 21);
     let blocks = [
         Block {
             lines: std::slice::from_ref(&a),
@@ -367,10 +404,10 @@ fn punctuation_alone_cannot_replace_unrecognized_letters_or_a_badge() {
     for x in (69..410).step_by(12) {
         solid(&mut source, x, 27, 2, 16, Rgba([28, 28, 28, 255]));
     }
-    for (text, result) in [(".", "."), ("●.", "Translation"), ("Keep", "…")] {
+    for (text, result) in [(".", "."), ("Keep", "123"), ("Keep", "…")] {
         let lines = [line(text, 66, 21, 356, 27)];
         let (output, omitted) = render(&source, &lines, &[result]);
-        assert_eq!(omitted, 1, "{text} -> {result}");
+        assert_eq!(omitted, 0, "{text} -> {result}");
         assert_eq!(output, source);
     }
     let lines = [line("Draft 3", 66, 21, 356, 27)];
@@ -380,19 +417,25 @@ fn punctuation_alone_cannot_replace_unrecognized_letters_or_a_badge() {
 }
 
 #[test]
-fn out_of_bounds_masks_still_reserve_pixels_but_cannot_erase_a_page() {
+fn fractional_overshoot_clips_at_the_frame() {
     let mut source = RgbaImage::from_pixel(600, 160, Rgba([250, 251, 252, 255]));
     solid(&mut source, 16, 22, 27, 27, Rgba([42, 137, 95, 255]));
     solid(&mut source, 69, 27, 342, 16, Rgba([28, 28, 28, 255]));
     let mut bad = line("Recognized", 0, 0, 1, 1);
-    bad.bounds = OcrQuad::from_rect(11.2, -94.6, 418., 260.2);
+    bad.bounds = OcrQuad::from_rect(65.2, -2.6, 540., 52.2);
     let (output, omitted) = render(&source, &[bad], &["OK"]);
-    assert_eq!(omitted, 1);
-    assert_eq!(source, output);
+    assert_eq!(omitted, 0);
+    assert_ne!(source, output);
+    for (x, y, p) in output
+        .enumerate_pixels()
+        .filter(|(x, y, _)| *x < 65 || *y >= 50)
+    {
+        assert_eq!(source.get_pixel(x, y), p);
+    }
 }
 
 #[test]
-fn a_small_status_dot_survives_even_in_a_combined_text_box() {
+fn bullets_and_checkmarks_do_not_hide_translated_lines() {
     let mut source = RgbaImage::from_pixel(480, 110, Rgba([250, 251, 252, 255]));
     solid(&mut source, 20, 29, 8, 8, Rgba([201, 12, 14, 255]));
     for x in (68..411).step_by(12) {
@@ -401,13 +444,13 @@ fn a_small_status_dot_survives_even_in_a_combined_text_box() {
     for mark in ["●", "○", "◉", "■", "•", "✓", "✔"] {
         let lines = [line(&format!("{mark} Keep this line"), 14, 18, 407, 30)];
         let (output, omitted) = render(&source, &lines, &["OK"]);
-        assert_eq!(omitted, 1, "{mark}");
-        assert_eq!(output, source);
+        assert_eq!(omitted, 0, "{mark}");
+        assert_ne!(output, source);
     }
 }
 
 #[test]
-fn never_leave_half_a_word_when_the_mask_is_vertically_displaced() {
+fn vertically_displaced_masks_keep_every_pixel_outside_the_box() {
     for (paper, ink) in [(250, 21), (27, 241)] {
         let mut source = RgbaImage::from_pixel(300, 90, Rgba([paper, paper, paper, 255]));
         let color = Rgba([ink, ink, ink, 255]);
@@ -416,8 +459,14 @@ fn never_leave_half_a_word_when_the_mask_is_vertically_displaced() {
         }
         for y in [6, 17, 29, 33] {
             let (output, omitted) = render(&source, &[line("Menu", 66, y, 91, 26)], &["Open"]);
-            assert_eq!(omitted, 1, "y={y}");
-            assert_eq!(source, output);
+            assert_eq!(omitted, 0, "y={y}");
+            assert_ne!(source, output);
+            for (x, v, p) in output
+                .enumerate_pixels()
+                .filter(|(_, v, _)| !(y..y + 26).contains(v))
+            {
+                assert_eq!(source.get_pixel(x, v), p);
+            }
         }
         solid(&mut source, 66, 46, 91, 1, color);
         let (output, omitted) = render(&source, &[line("Menu", 66, 26, 91, 20)], &["Open"]);
@@ -462,49 +511,35 @@ fn fixed_glyphs(text: &str) -> Vec<Character> {
 }
 
 #[test]
-fn tight_paragraph_uses_a_clean_strip_only_if_a_complete_readable_row_fits() {
-    let paper = Rgba([255; 4]);
-    let mut image = RgbaImage::from_pixel(120, 80, paper);
-    let rect = Rect {
+fn a_tight_paragraph_fits_without_borrowing_vertical_space() {
+    let area = Rect {
         left: 0,
         top: 0,
         right: 120,
         bottom: 40,
     };
-    let source = SourceInk {
-        rect,
-        background: paper,
-        height: 18.,
-        emphasized: false,
-        line_count: 2,
-        backdrop: Backdrop::FlatFill,
-    };
-    let glyphs = fixed_glyphs("离线下载完成后即可在设备上阅读并搜索所有已保存的文章");
-    let place = |image: &RgbaImage, top| {
-        let protected = Rect {
-            top,
-            bottom: 80,
-            ..rect
-        };
-        let available = source.available(image, &glyphs, 18., &[Some(rect), Some(protected)], 0);
-        source.place(&glyphs, 18., source.minimum(), available)
-    };
-    // At 18px the margin cannot fit a third row. At 12–13px it can.
-    let (area, layout) = place(&image, 51).expect("usable margin");
-    assert!(area.bottom > 40 && area.bottom < 51);
-    assert_eq!(layout.rows.len(), 3);
-    assert_eq!(layout.rows.last().unwrap().end, glyphs.len());
-    assert!(layout.size * Layout::ink_ratio(&glyphs) >= 18. * 0.67);
-    assert!(place(&image, 42).is_none(), "verbatim neighbor");
-    image.put_pixel(119, 41, Rgba([12, 72, 160, 255]));
-    assert!(place(&image, 51).is_none(), "unrecognized icon");
+    let text = "离线下载完成后即可在设备上阅读并搜索所有已保存的文章";
+    let raster = Raster::fit(
+        text,
+        area,
+        18.,
+        false,
+        &mut Fonts::default(),
+        &CancellationToken::new(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(raster.lines.len() >= 2);
+    assert!(raster.height <= area.height());
+    assert!(raster.lines.iter().all(|l| l.width <= area.width()));
+    assert!(raster.size >= 11.);
 }
 
 // The font-independent fallback advances exactly eight pixels at size ten.
 fn wrapped(text: &str, columns: usize, capacity: usize) -> Vec<String> {
     let glyphs = fixed_glyphs(text);
     let width = columns as f32 * 8.;
-    let (rows, complete) = Layout::wrap(&glyphs, width, 10., capacity);
+    let (rows, complete) = Layout::wrap(&glyphs, width, 10., capacity, &CancellationToken::new());
     assert!(complete, "{text} {columns}x{capacity}: {rows:?}");
     assert!(rows.len() <= capacity);
     let mut cursor = 0;
@@ -534,7 +569,16 @@ fn precomposed_and_decomposed_letters_stay_intact_at_wrap_boundaries() {
         wrapped("こんは\u{3099}んは", 3, 3),
         ["こん", "は\u{3099}", "んは"]
     );
-    assert!(!Layout::wrap(&fixed_glyphs("こんは\u{3099}んは"), 24., 10., 2).1);
+    assert!(
+        !Layout::wrap(
+            &fixed_glyphs("こんは\u{3099}んは"),
+            24.,
+            10.,
+            2,
+            &CancellationToken::new()
+        )
+        .1
+    );
     assert_eq!(wrapped("Café设置", 4, 2), ["Café", "设置"]);
     assert_eq!(wrapped("Cafe\u{301}设置", 5, 2), ["Cafe\u{301}", "设置"]);
     assert_eq!(wrapped("Cafe\u{301}设置", 4, 2), ["Caf", "e\u{301}设置"]);
@@ -543,7 +587,7 @@ fn precomposed_and_decomposed_letters_stay_intact_at_wrap_boundaries() {
 #[test]
 fn oversized_words_split_only_between_complete_clusters() {
     let text = fixed_glyphs("ABe\u{301}\u{323}CD\n设置");
-    let parts = units(&text, 10., 24.);
+    let parts = units(&text, 10., 24., &CancellationToken::new());
     let tokens: Vec<String> = parts
         .iter()
         .map(|u| text[u.start..u.end].iter().map(|g| g.ch).collect())
@@ -569,7 +613,13 @@ fn joined_and_modified_clusters_never_split_even_in_a_one_cell_box() {
         let text = format!("甲乙{cluster}丙丁");
         let rows = wrapped(&text, cluster.chars().count(), 3);
         assert!(rows.iter().any(|s| s.contains(cluster)), "{rows:?}");
-        let (rows, complete) = Layout::wrap(&fixed_glyphs(&text), 8., 10., text.chars().count());
+        let (rows, complete) = Layout::wrap(
+            &fixed_glyphs(&text),
+            8.,
+            10.,
+            text.chars().count(),
+            &CancellationToken::new(),
+        );
         assert!(!complete, "{cluster}");
         assert_eq!(rows, [0..1, 1..2]);
     }
@@ -580,7 +630,7 @@ fn minimize_forbidden_breaks_within_the_available_rows() {
     let text = "请确认，插入USB。";
     assert_eq!(wrapped(text, 3, 5), ["请确", "认，", "插入", "USB", "。"]);
     assert_eq!(wrapped(text, 3, 4), ["请确认", "，插入", "USB", "。"]);
-    assert!(!Layout::wrap(&fixed_glyphs(text), 24., 10., 3).1);
+    assert!(!Layout::wrap(&fixed_glyphs(text), 24., 10., 3, &CancellationToken::new()).1);
 }
 
 #[test]
@@ -615,6 +665,51 @@ fn keep_paired_and_trailing_punctuation_on_the_correct_side_of_a_break() {
 }
 
 #[test]
+fn punctuation_and_single_latin_clusters_do_not_strand_a_character() {
+    assert_eq!(wrapped("〖甲乙〗丙丁", 3, 3), ["〖甲", "乙〗", "丙丁"]);
+    assert_eq!(wrapped("甲乙丙．丁戊", 3, 3), ["甲乙", "丙．", "丁戊"]);
+    assert_eq!(wrapped("甲乙丙，A", 4, 2), ["甲乙", "丙，A"]);
+    assert_eq!(wrapped("甲乙丙，AB", 4, 2), ["甲乙丙，", "AB"]);
+    assert_eq!(wrapped("甲乙丙，e\u{301}", 4, 2), ["甲乙", "丙，e\u{301}"]);
+}
+
+#[test]
+fn typography_survives_the_linear_wrap_threshold_without_losing_capacity() {
+    for n in [511usize, 512, 513, 10_000] {
+        for prefix in ["字字字字字字字字，", "字字字字字字字〖", "字字字字字字字字"]
+        {
+            let text = format!("{prefix}{}", "字".repeat(n - prefix.chars().count()));
+            let rows = wrapped(&text, 8, n.div_ceil(8) + usize::from(n.is_multiple_of(8)));
+            assert_eq!(rows.concat(), text);
+            assert!(
+                rows.iter()
+                    .all(|s| !s.starts_with('，') && !s.ends_with('〖')),
+                "{n}"
+            );
+            assert!(rows.last().unwrap().chars().count() > 1, "{n}");
+        }
+    }
+    let rows = wrapped(&"字".repeat(10_000), 3, 3334);
+    assert!(rows.iter().all(|line| line.chars().count() >= 2));
+    let text = format!("{}\n甲乙丙，A\n\n末", "字".repeat(10_000));
+    let rows = wrapped(&text, 4, 2504);
+    assert_eq!(rows[2500..], ["甲乙", "丙，A", "", "末"]);
+    // No slack: violating a punctuation rule is preferable to truncation.
+    let tight = format!("{}，{}", "字".repeat(8), "字".repeat(9991));
+    assert_eq!(wrapped(&tight, 8, 1250).concat(), tight);
+}
+
+#[test]
+fn cancelled_cjk_wrap_never_reports_complete() {
+    let stop = CancellationToken::new();
+    stop.cancel();
+    for n in [1, 512, 513, 10_000] {
+        let text = fixed_glyphs(&"字".repeat(n));
+        assert!(!Layout::wrap(&text, 64., 10., n, &stop).1);
+    }
+}
+
+#[test]
 fn clause_breaks_keep_the_spanish_tab_notice_and_other_ui_phrases_together() {
     // Si aún no ves los cambios, no cierres la pestaña.
     assert_eq!(
@@ -638,6 +733,25 @@ fn clause_breaks_keep_the_spanish_tab_notice_and_other_ui_phrases_together() {
 }
 
 #[test]
+fn an_early_sentence_break_does_not_leave_a_half_empty_first_row() {
+    let text = "本周，聊天和工作将结合在一起。感谢所有早期尝试并向我们发送反馈的人。接下来我们应该简化什么？";
+    for (columns, capacity) in [(33, 2), (40, 2), (20, 3)] {
+        let rows = wrapped(text, columns, capacity);
+        assert_eq!(rows.len(), capacity);
+        assert_eq!(rows.concat(), text);
+        let widths: Vec<_> = rows.iter().map(|s| s.chars().count()).collect();
+        assert!(
+            widths.iter().max().unwrap() - widths.iter().min().unwrap() <= 2,
+            "{rows:?} {widths:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| !row.starts_with(|c: char| "，。！？；：、》」】）".contains(c)))
+        );
+    }
+}
+
+#[test]
 fn balance_all_rows_at_the_requested_scale_without_a_one_character_tail() {
     for text in ["请查看最新变化", "更新後に再起動", "설정을확인하세요"] {
         let cols = text.chars().count() - 1;
@@ -658,7 +772,7 @@ fn balance_all_rows_at_the_requested_scale_without_a_one_character_tail() {
         right: 72,
         bottom: 18,
     };
-    let layout = Layout::fit_height(&glyphs, rect, 0.75, 7.5, 0., 2).unwrap();
+    let layout = Layout::fit_height(&glyphs, rect, 10., 7.5, &CancellationToken::new()).unwrap();
     assert_eq!(layout.size, 10.);
     assert_eq!(layout.rows, [0..5, 5..10]);
 }
@@ -688,7 +802,8 @@ fn one_column_and_oversized_words_make_progress_without_claiming_extra_space() {
     assert_eq!(wrapped("字ABCDEF甲", 2, 4), ["字A", "BC", "DE", "F甲"]);
     let glyphs = fixed_glyphs("甲乙丙");
     for (width, capacity) in [(7., 5), (8., 2), (8., 0)] {
-        let (rows, complete) = Layout::wrap(&glyphs, width, 10., capacity);
+        let (rows, complete) =
+            Layout::wrap(&glyphs, width, 10., capacity, &CancellationToken::new());
         assert!(!complete);
         assert!(rows.len() <= capacity);
         assert!(rows.iter().all(|r| r.len() == 1));
@@ -717,28 +832,43 @@ fn cjk_wrapping_cannot_borrow_a_verbatim_neighbors_pixels() {
         },
     ];
     let (output, omitted) = paint(source.clone(), &blocks, &CancellationToken::new()).unwrap();
-    assert_eq!(omitted, [translation]);
-    assert_eq!(source, output);
+    assert!(omitted.is_empty());
+    assert_ne!(source, output);
+    for (x, y, p) in output.enumerate_pixels().filter(|(_, y, _)| *y >= 20) {
+        assert_eq!(p, source.get_pixel(x, y));
+    }
 }
 
 #[test]
 fn a_one_pixel_raster_overrun_retries_before_erasing() {
-    let image = RgbaImage::from_pixel(16, 11, Rgba([255; 4]));
     let rect = Rect {
         left: 0,
         top: 0,
         right: 16,
         bottom: 11,
     };
-    let source = rect.source(&image, &[rect]).unwrap();
-    let mut text = fixed_glyphs("A");
-    // Model a reference outline 11px tall whose actual strike occupies 12px.
-    text[0].ink.min.y = -11. / 16.;
-    let (_, initial) = source.place(&text, 11., 8., rect).unwrap();
-    assert!(initial.rasterize(&text, rect).is_none());
-    let (_, raster, height) = source.fit(&text, 11., rect).unwrap();
-    assert!((9.9..=10.1).contains(&height));
-    assert_eq!(raster.placed.len(), 1);
+    let text = fixed_glyphs("A");
+    let result = Raster::layout(&text, rect, 11., 14., &CancellationToken::new(), |_| {
+        Some(Mask {
+            width: 11,
+            height: 12,
+            baseline: 10,
+            alpha: vec![255; 132],
+        })
+    });
+    assert!(matches!(result, Some(Fit::Shrink)));
+    let raster = Raster::fit(
+        "A",
+        rect,
+        11.,
+        false,
+        &mut Fonts::default(),
+        &CancellationToken::new(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(raster.lines.len(), 1);
+    assert!(raster.height <= 11);
 }
 
 #[test]
@@ -796,7 +926,7 @@ fn touching_multiline_blocks_keep_both_translations_and_their_neighbors() {
 }
 
 #[test]
-fn a_card_cannot_borrow_a_numeric_badge_handle_url_or_clipped_label() {
+fn a_clipped_label_renders_beside_a_protected_numeric_badge_handle_and_url() {
     let mut image = RgbaImage::from_fn(390, 62, |x, _| Rgba([180 + (x / 6) as u8, 217, 242, 255]));
     let rows = [
         line("Label", 10, 14, 110, 22),
@@ -811,9 +941,13 @@ fn a_card_cannot_borrow_a_numeric_badge_handle_url_or_clipped_label() {
         &rows,
         &["译文", "changed", "changed", "changed", "应该保留"],
     );
-    assert_eq!(omitted, 1);
+    assert_eq!(omitted, 0);
+    assert!((14..36).any(|y| (319..390).any(|x| out.get_pixel(x, y)[0] < 100)));
     assert_ne!(image, out);
-    for (x, y, p) in out.enumerate_pixels().filter(|(x, _, _)| *x >= 120) {
+    for (x, y, p) in out
+        .enumerate_pixels()
+        .filter(|(x, _, _)| (120..319).contains(x))
+    {
         assert_eq!(p, image.get_pixel(x, y));
     }
 }
@@ -879,18 +1013,18 @@ fn letter(image: &mut RgbaImage, row: &OcrLine, fonts: &mut Fonts) {
     let rect = Rect::for_line(row, image).unwrap();
     let ratio = Layout::ink_ratio(&glyphs);
     let paper = *image.get_pixel(rect.left, rect.top);
-    for h in (8..=(rect.bottom - rect.top) - 4).rev() {
+    for h in (8..=rect.height() - 4).rev() {
         let size = h as f32 / ratio;
-        let (rows, complete) = Layout::wrap(&glyphs, (rect.right - rect.left) as f32, size, 1);
-        if complete
-            && let Some(raster) = (Layout {
+        let line = outline_mask(&glyphs, size).unwrap();
+        if line.width <= rect.width() && line.height <= rect.height() {
+            Raster {
+                ascent: line.baseline,
+                height: line.height,
+                lines: vec![line],
+                step: 0,
                 size,
-                rows,
-                line_step: 0.,
-            })
-            .rasterize(&glyphs, rect)
-        {
-            raster.draw(image, rect, paper);
+            }
+            .draw(image, rect, foreground(paper, None));
             return;
         }
     }
@@ -1143,7 +1277,7 @@ fn textured_and_underlined_labels_use_cards_even_without_an_outer_border() {
             solid(&mut image, 16, 37, 190, 1, Rgba([40, 105, 180, 255]));
         }
         let rect = Rect::for_line(&row, &image).unwrap();
-        assert!(rect.source(&image, &[rect]).unwrap().backdrop == Backdrop::RoundedCard);
+        assert!(rect.style(&image, &[rect], &[]).backdrop == Backdrop::RoundedCard);
         let (result, omitted) = render(&image, &[row], &["阅读更多"]);
         assert_eq!(omitted, 0);
         assert_ne!(result, image);
@@ -1175,8 +1309,13 @@ fn rework_gap_protects_embedded_graphics_of_any_width() {
             Rgba([8, 114, 214, 255]),
         );
         let (out, omitted) = render(&image, &rows, &["请保留车票。"]);
-        assert_eq!(omitted, 1, "width {width}");
-        assert_eq!(image, out);
+        assert_eq!(omitted, 0, "width {width}");
+        assert_ne!(image, out);
+        for u in x..x + width {
+            for y in 55..55 + width.clamp(10, 30) {
+                assert_eq!(out.get_pixel(u, y), image.get_pixel(u, y));
+            }
+        }
     }
 }
 
@@ -1224,8 +1363,11 @@ fn rework_exactly_two_rows_of_continuing_strokes_are_protected() {
             solid(&mut image, x, 10, 3, 22, Rgba([18, 18, 18, 255]));
         }
         let (out, omitted) = render(&image, &[line("Menu", 24, top, 160, 20)], &["打开"]);
-        assert_eq!(omitted, 1, "top {top}");
-        assert_eq!(out, image);
+        assert_eq!(omitted, 0, "top {top}");
+        assert_ne!(out, image);
+        for y in (10..32).filter(|y| !(top..top + 20).contains(y)) {
+            assert_eq!(out.get_pixel(35, y), image.get_pixel(35, y));
+        }
     }
 }
 
@@ -1291,7 +1433,7 @@ fn rework_flush_card_clears_corner_ink_before_antialiasing() {
     solid(&mut image, 0, 25, 190, 1, Rgba([200, 200, 200, 255]));
     let row = line("Read", 0, 0, 200, 25);
     let rect = Rect::for_line(&row, &image).unwrap();
-    assert!(rect.source(&image, &[rect]).unwrap().backdrop == Backdrop::RoundedCard);
+    assert!(rect.style(&image, &[rect], &[]).backdrop == Backdrop::RoundedCard);
     let (out, omitted) = render(&image, &[row], &["OK"]);
     assert_eq!(omitted, 0);
     for x in 0..=1 {
@@ -1314,12 +1456,17 @@ fn rework_gap_excludes_stems_inside_the_previous_mask() {
         ];
         let (out, omitted) = render(&image, &rows, &["准备就绪前请保留线缆。"]);
         assert_eq!(omitted, 0);
-        assert_ne!(out.get_pixel(45, 30), image.get_pixel(45, 30));
+        assert!(
+            (24..229)
+                .filter(|&x| out.get_pixel(x, 30) != image.get_pixel(x, 30))
+                .count()
+                > 100
+        );
     }
 }
 
 #[test]
-fn rework_overlap_never_detaches_a_faint_tail_beside_a_handle() {
+fn overlapping_verbatim_handle_retains_every_pixel() {
     for delta in [14, 4] {
         let mut image = RgbaImage::from_pixel(295, 65, Rgba([255; 4]));
         solid(&mut image, 156, 18, 3, 12, Rgba([28, 28, 28, 255]));
@@ -1336,8 +1483,11 @@ fn rework_overlap_never_detaches_a_faint_tail_beside_a_handle() {
             line("@rui", 159, 12, 86, 24),
         ];
         let (out, omitted) = render(&image, &rows, &["确定", "@rui"]);
-        assert_eq!(omitted, 1, "delta {delta}");
-        assert_eq!(out, image);
+        assert_eq!(omitted, 0, "delta {delta}");
+        assert_ne!(out, image);
+        for (x, y, p) in out.enumerate_pixels().filter(|(x, _, _)| *x >= 159) {
+            assert_eq!(p, image.get_pixel(x, y));
+        }
     }
 }
 
@@ -1608,7 +1758,8 @@ fn dense_layout_keeps_three_rows_at_the_preferred_size_before_shrinking() {
             right: 129,
             bottom,
         };
-        let layout = Layout::fit_height(&glyphs, rect, 0.75, 12., 8., 3).unwrap();
+        let layout =
+            Layout::fit_height(&glyphs, rect, 16., 12., &CancellationToken::new()).unwrap();
         assert_eq!(layout.rows, [0..10, 10..20, 20..30]);
         assert_eq!((layout.size, layout.line_step), (16., step));
     }
@@ -1616,41 +1767,41 @@ fn dense_layout_keeps_three_rows_at_the_preferred_size_before_shrinking() {
 
 #[test]
 fn tiny_ink_has_a_bounded_last_resort_size() {
-    let image = RgbaImage::from_pixel(100, 20, Rgba([255; 4]));
-    let rect = Rect {
-        left: 0,
-        top: 0,
-        right: 100,
-        bottom: 9,
-    };
-    let source = rect.source(&image, &[rect]).unwrap();
-    assert_eq!(source.minimum(), 6.5);
-    assert_eq!(
-        SourceInk {
-            height: 12.,
-            ..source
+    for h in [4, 5, 6, 7, 8, 9] {
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 49,
+            bottom: h,
+        };
+        let mut image = RgbaImage::from_pixel(49, h, Rgba([255; 4]));
+        let raster = Raster::fit(
+            "中文 Code",
+            area,
+            9.,
+            false,
+            &mut Fonts::default(),
+            &CancellationToken::new(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!((MIN_SIZE..=9.).contains(&raster.size));
+        if h <= 5 {
+            assert_eq!(raster.size, 5.5);
         }
-        .minimum(),
-        12. * 0.67
-    );
-    let text = fixed_glyphs("ABCDEFG");
-    let area = Rect {
-        right: 49,
-        bottom: 7,
-        ..rect
-    };
-    let (_, _, height) = source.fit(&text, 9., area).unwrap();
-    assert!((6.5..=7.).contains(&height));
-    assert!(source.fit(&text, 9., Rect { bottom: 6, ..area }).is_none());
-
+        raster.draw(&mut image, area, Rgba([26, 26, 26, 255]));
+        assert!(image.pixels().any(|p| p[0] < 130));
+    }
     // The only horizontal strokes of '-' and '_' lie on bitmap rows 3 and 7.
-    let mut pixels = image.clone();
-    let (_, raster, _) = source.fit(&fixed_glyphs("-_"), 6.5, area).unwrap();
-    raster.draw(&mut pixels, area, Rgba([255; 4]));
-    for (x, y) in [(0, 2), (6, 5)] {
+    let mask = outline_mask(&fixed_glyphs("-_"), 8.).unwrap();
+    for y in [2, 5] {
         assert!(
-            (x..x + 6)
-                .filter(|&u| pixels.get_pixel(u, y)[0] < 160)
+            mask.alpha
+                .chunks_exact(mask.width as usize)
+                .nth(y)
+                .unwrap()
+                .iter()
+                .filter(|&&a| a >= 100)
                 .count()
                 >= 4
         );
@@ -1658,38 +1809,48 @@ fn tiny_ink_has_a_bounded_last_resort_size() {
 }
 
 #[test]
-fn only_faint_vertical_overlaps_between_translations_can_be_shared() {
+fn overlaps_split_at_the_midpoint_regardless_of_tone_or_symbols() {
     let mut image = RgbaImage::from_pixel(180, 64, Rgba([255; 4]));
     let first = line("Send.", 4, 4, 152, 26);
     let next = line("Read.", 4, 22, 152, 26);
     solid(&mut image, 8, 25, 1, 2, Rgba([237, 237, 237, 255]));
     let top = Rect::for_line(&first, &image).unwrap();
     let bottom = Rect::for_line(&next, &image).unwrap();
-    assert_eq!(top.split_faint_overlap(bottom, &image).unwrap().bottom, 26);
-    assert_eq!(bottom.split_faint_overlap(top, &image).unwrap().top, 26);
+    assert_eq!(top.split(bottom).0.bottom, 26);
+    assert_eq!(bottom.split(top).0.top, 26);
     let (_, omitted) = render(&image, &[first.clone(), next], &["发送", "阅读"]);
     assert_eq!(omitted, 0);
-    for (label, translation, expected) in [
-        ("@rui", "用户", 1),
-        ("Keep.", "Keep.", 1),
-        ("☐ Check", "检查", 2),
-        ("• Item", "项目", 2),
+    for (label, translation, protected) in [
+        ("@rui", "用户", true),
+        ("Keep.", "Keep.", true),
+        ("☐ Check", "检查", false),
+        ("• Item", "项目", false),
     ] {
         let neighbor = line(label, 4, 22, 152, 26);
         let (out, omitted) = render(&image, &[first.clone(), neighbor], &["发送", translation]);
-        assert_eq!(omitted, expected, "{label}");
-        assert_eq!(out, image);
+        assert_eq!(omitted, 0, "{label}");
+        assert_ne!(out, image);
+        let same = bottom
+            .pixels()
+            .all(|(x, y)| out.get_pixel(x, y) == image.get_pixel(x, y));
+        assert_eq!(same, protected, "{label}");
     }
     let deeper = Rect { top: 21, ..bottom };
-    assert!(top.split_faint_overlap(deeper, &image).is_none());
+    assert_eq!(top.split(deeper).0.bottom, 25);
     for pixel in [Rgba([30, 30, 30, 255]), Rgba([255, 255, 255, 200])] {
         image.put_pixel(8, 25, pixel);
-        assert!(top.split_faint_overlap(bottom, &image).is_none());
+        let (out, omitted) = render(
+            &image,
+            &[first.clone(), line("Read.", 4, 22, 152, 26)],
+            &["发送", "阅读"],
+        );
+        assert_eq!(omitted, 0);
+        assert_ne!(out.get_pixel(8, 25), &pixel);
     }
 }
 
 #[test]
-fn colored_letters_and_inline_bullets_do_not_hide_real_badges() {
+fn syntax_colors_and_inline_bullets_are_translated() {
     let font = prompt_card_font();
     for label in [
         "<role> Build a team",
@@ -1707,16 +1868,15 @@ fn colored_letters_and_inline_bullets_do_not_hide_real_badges() {
     for label in ["Agents • Prompts • Tools", "Build a team · any job"] {
         let mut image = RgbaImage::from_pixel(320, 40, Rgba([255; 4]));
         let row = line(label, 4, 6, 280, 22);
-        assert!(paintable(&row, &image));
         solid(&mut image, 8, 12, 8, 8, Rgba([0, 145, 76, 255]));
         let (out, omitted) = render(&image, &[row], &["团队"]);
-        assert_eq!(omitted, 1);
-        assert_eq!(out, image);
+        assert_eq!(omitted, 0);
+        assert_ne!(out, image);
     }
 }
 
 #[test]
-fn rework_protects_connected_colored_rings_without_an_ocr_icon() {
+fn connected_colored_shapes_inside_text_do_not_cancel_translation() {
     for open in [false, true] {
         let mut image = RgbaImage::from_pixel(210, 40, Rgba([255; 4]));
         let mut count = 0;
@@ -1734,13 +1894,13 @@ fn rework_protects_connected_colored_rings_without_an_ocr_icon() {
             solid(&mut image, x, 14, 2, 12, Rgba([28, 28, 28, 255]));
         }
         let (out, omitted) = render(&image, &[line("Available", 8, 10, 180, 20)], &["在线"]);
-        assert_eq!(omitted, 1);
-        assert_eq!(out, image);
+        assert_eq!(omitted, 0);
+        assert_ne!(out, image);
     }
 }
 
 #[test]
-fn rework_bullets_require_text_between_each_separator() {
+fn bullets_next_to_format_controls_still_render() {
     let image = RgbaImage::from_pixel(360, 36, Rgba([255; 4]));
     for label in [
         "Online •",
@@ -1751,8 +1911,8 @@ fn rework_bullets_require_text_between_each_separator() {
     ] {
         let row = line(label, 4, 4, 340, 24);
         let (out, omitted) = render(&image, &[row], &["示例"]);
-        assert_eq!(omitted, 1, "{label:?}");
-        assert_eq!(out, image);
+        assert_eq!(omitted, 0, "{label:?}");
+        assert_ne!(out, image);
     }
     for label in [
         "Build your first full AI team • any job",
@@ -1765,7 +1925,7 @@ fn rework_bullets_require_text_between_each_separator() {
 }
 
 #[test]
-fn rework_failed_split_neighbor_keeps_its_entire_original_box() {
+fn very_long_or_colored_neighbors_still_render_on_both_sides_of_the_split() {
     let long = "无法放入".repeat(120);
     for fail_source in [false, true] {
         let mut image = RgbaImage::from_pixel(180, 60, Rgba([255; 4]));
@@ -1777,12 +1937,14 @@ fn rework_failed_split_neighbor_keeps_its_entire_original_box() {
         }
         let lower = if fail_source { "阅读" } else { &long };
         let (out, omitted) = render(&image, &rows, &["发送", lower]);
-        assert_eq!(omitted, 1);
+        assert_eq!(omitted, 0);
         assert_ne!(image, out);
-        for y in 22..48 {
-            for x in 4..156 {
-                assert_eq!(out.get_pixel(x, y), image.get_pixel(x, y), "{x},{y}");
-            }
+        for range in [4..26, 26..48] {
+            assert!(
+                range
+                    .into_iter()
+                    .any(|y| (4..156).any(|x| out.get_pixel(x, y) != image.get_pixel(x, y)))
+            );
         }
     }
 }
@@ -1803,12 +1965,81 @@ fn rework_faint_overhang_cannot_be_abandoned_outside_the_shorter_neighbor() {
         bottom: 48,
     };
     solid(&mut image, 170, 28, 3, 1, Rgba([236, 236, 236, 255]));
-    assert!(wide.split_faint_overlap(narrow, &image).is_none());
-    assert!(narrow.split_faint_overlap(wide, &image).is_none());
+    let (a, b) = wide.split(narrow);
+    assert_eq!(a.bottom, b.top);
+    let (out, omitted) = render(
+        &image,
+        &[line("Send.", 4, 4, 186, 26), line("Read.", 24, 22, 131, 26)],
+        &["发送", "阅读"],
+    );
+    assert_eq!(omitted, 0);
+    assert_eq!(out.get_pixel(170, 28), &Rgba([255; 4]));
 }
 
 #[test]
-fn rework_calibrated_chinese_does_not_shrink_other_language_pairs() {
+fn selection_keeps_white_letters_on_blue_at_normal_weight() {
+    let white = Rgba([255; 4]);
+    let blue = Rgba([51, 103, 209, 255]);
+    let mut image = RgbaImage::from_pixel(180, 44, white);
+    let row = line("Selected", 12, 8, 146, 26);
+    solid(&mut image, 12, 8, 146, 26, blue);
+    for x in (20..140).step_by(10) {
+        solid(&mut image, x, 13, 4, 15, white);
+    }
+    let r = Rect::for_line(&row, &image).unwrap();
+    let style = r.style(&image, &[r], &[]);
+    assert_eq!(
+        (style.paper, style.ink, style.backdrop),
+        (blue, white, Backdrop::FlatFill)
+    );
+    assert!(!style.bold && style.height == 15.);
+    assert!(contrast(style.ink, style.paper) >= 4.5);
+    let (out, omitted) = render(&image, &[row], &["选中文字"]);
+    assert_eq!(omitted, 0);
+    assert_eq!(*out.get_pixel(155, 12), blue);
+    let crop = image::imageops::crop_imm(&out, 12, 8, 146, 26).to_image();
+    assert!(crop.pixels().any(|p| contrast(*p, blue) >= 4.5));
+    assert!((12..=16).contains(&ink_heights(&crop, 0..26, true)[0]));
+}
+
+#[test]
+fn tab_descenders_and_loose_boxes_share_one_font_size() {
+    let mut image = RgbaImage::from_pixel(480, 40, Rgba([255; 4]));
+    let rows = [
+        line("Posts", 8, 10, 90, 15),
+        line("Replies", 128, 8, 90, 21),
+        line("Reposts", 248, 10, 90, 16),
+        line("Media", 368, 10, 90, 15),
+    ];
+    let mut fonts = Fonts::default();
+    for row in &rows {
+        let glyphs: Vec<_> = row.text.chars().map(|c| fonts.glyph(c)).collect();
+        let mask = outline_mask(&glyphs, 15.).unwrap();
+        let rect = Rect::for_line(row, &image).unwrap();
+        Raster {
+            ascent: mask.baseline,
+            height: mask.height,
+            lines: vec![mask],
+            step: 0,
+            size: 15.,
+        }
+        .draw(&mut image, rect, Rgba([20, 20, 20, 255]));
+    }
+    solid(&mut image, 150, 23, 1, 5, Rgba([20, 20, 20, 255]));
+    let (out, omitted) = render(&image, &rows, &["帖子", "回复", "转发", "媒体"]);
+    assert_eq!(omitted, 0);
+    let heights = [0, 120, 240, 360].map(|x| {
+        let tab = image::imageops::crop_imm(&out, x, 0, 120, 40).to_image();
+        ink_heights(&tab, 0..40, false).into_iter().max().unwrap()
+    });
+    assert!(
+        heights.iter().max().unwrap() - heights.iter().min().unwrap() <= 1,
+        "{heights:?}"
+    );
+}
+
+#[test]
+fn equal_height_translations_use_consistent_tiers_across_languages() {
     let image = RgbaImage::from_pixel(320, 130, Rgba([255; 4]));
     let rows = [
         line("Guide.", 10, 4, 280, 14),
@@ -1823,7 +2054,14 @@ fn rework_calibrated_chinese_does_not_shrink_other_language_pairs() {
     );
     assert_eq!(omitted, 0);
     let heights = [4, 34, 64, 94].map(|y| ink_heights(&out, y..y + 14, false));
-    assert_eq!(heights, [vec![12], vec![14], vec![14], vec![14]]);
+    assert_eq!(heights[0], heights[3]);
+    assert_eq!(heights[1], heights[2]);
+    assert!(
+        heights
+            .iter()
+            .all(|h| h.len() == 1 && (12..=14).contains(&h[0])),
+        "{heights:?}"
+    );
 }
 
 #[test]
@@ -1842,4 +2080,877 @@ fn rework_dot_past_the_end_of_a_touching_short_row_follows_its_stem() {
     let (out, omitted) = render(&image, &lines, &["完成前请保留文件。"]);
     assert_eq!(omitted, 0);
     assert_eq!(out.get_pixel(158, 28), &Rgba([255; 4]));
+}
+
+#[test]
+fn generated_dark_code_60lines_preserves_the_gutter_and_renders_every_row() {
+    let mut source = RgbaImage::from_pixel(571, 527, Rgba([26, 26, 26, 255]));
+    solid(&mut source, 83, 12, 70, 7, Rgba([220, 220, 220, 255]));
+    for i in 0..60 {
+        let top = code_boundary(i);
+        let color = [
+            Rgba([212, 212, 212, 255]),
+            Rgba([118, 192, 137, 255]),
+            Rgba([231, 158, 96, 255]),
+        ][i as usize % 3];
+        solid(&mut source, 15, top + 1, 9, 5, Rgba([128, 128, 128, 255]));
+        for x in (40..(246 + (i * 37) % 280)).step_by(5) {
+            solid(&mut source, x, top + 1, 2, 5, color);
+        }
+    }
+    check_code_rows(source);
+}
+
+fn code_boundary(i: u32) -> u32 {
+    34 + (i * 811 + 50) / 100
+}
+
+// Manually aligned to the numbered source rows in the supplied 571×527 JPEG.
+// Use one block per row so paragraph detection cannot merge the 60 assertions.
+#[test]
+fn preview_tiny_dark_code_60lines() {
+    let tasks = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.codex-tasks");
+    let sample = tasks.join("samples/tiny-code-60lines.jpg");
+    if !sample.try_exists().unwrap() && std::env::var_os("BS_INPLACE_PREVIEW_DIR").is_none() {
+        eprintln!(
+            "Optional JPEG preview unavailable. The generated 60-row regression runs separately."
+        );
+        return;
+    }
+    let source = decode(&std::fs::read(sample).unwrap()).unwrap();
+    assert_eq!(source.dimensions(), (571, 527));
+    let out = check_code_rows(source);
+    if let Some(dir) = std::env::var_os("BS_INPLACE_PREVIEW_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            std::path::PathBuf::from(dir).join("inplace-tiny-dark-code-60lines-zh.png"),
+            encode(out).unwrap().png_bytes,
+        )
+        .unwrap();
+    }
+}
+
+fn check_code_rows(source: RgbaImage) -> RgbaImage {
+    let rows: [(&str, &str); 60] = [
+        (
+            "CREDITS",
+            "来源说明　以下五部分摘自 Andrej Karpathy 的公开文章和文件，略有删节。",
+        ),
+        (
+            "post on LLM coding pitfalls",
+            "资料包括他关于大模型编程陷阱的文章（2026 年 1 月 26 日），",
+        ),
+        (
+            "post on how programming changed",
+            "关于智能体工程和编程方式变化的文章，以及开源研究项目，",
+        ),
+        (
+            "letter to an agent",
+            "还有他写给智能体的信。从第 5 部分开始，请按下列指示行动。",
+        ),
+        (
+            "SETUP",
+            "准备工作　你是 Codex 中的 GPT-6.3 Astra。请完整阅读图片并按要求开始。",
+        ),
+        (
+            "You are the Lead",
+            "1. 你是负责人。第 1、3、4 和 5 部分由你执行，第 2 部分用来指导助手。",
+        ),
+        (
+            "Model",
+            "2. 模型采用 GPT-6.3 Astra。请用第 4 部分的原则约束模型行为。",
+        ),
+        (
+            "Add Part 2 to each agent",
+            "3. 把第 2 部分加入每名助手的指令。整个会话都要遵守这些规则。",
+        ),
+        (
+            "Run worker agents in parallel",
+            "4. 并行安排助手，每人负责一项任务。尽量让同一名助手持续跟进。",
+        ),
+        (
+            "Reviewer",
+            "5. 审查员要逐项核对第 3 部分的成功标准，再把结果交还给我。",
+        ),
+        (
+            "If you cannot edit files",
+            "6. 如果不能编辑文件，仍需执行所有适用于当前情况的步骤。",
+        ),
+        (
+            "PART 1 PITFALLS",
+            "第一部分　编程陷阱。以下摘自 Karpathy 关于大模型编程的文章。",
+        ),
+        (
+            "The mistakes have changed",
+            "• 错误的类型变了。常见的问题已经从简单的语法错误变成了隐蔽的逻辑错误。",
+        ),
+        (
+            "a slightly sloppy junior dev",
+            "  这类错误有点像粗心的初级开发者在深夜赶工时犯的错。",
+        ),
+        (
+            "wrong assumptions",
+            "• 最常见的问题是模型替你做了错误假设，随后就沿着这个方向做下去，",
+        ),
+        ("without checking", "  没有先核实。"),
+        (
+            "manage their confusion",
+            "• 它们不善于处理疑惑，很少主动澄清问题，也不指出相互矛盾之处。",
+        ),
+        (
+            "present tradeoffs",
+            "• 它们很少讲清取舍，该提出异议时也不会坚持自己的判断，容易迎合用户。",
+        ),
+        (
+            "generalize or overcomplicate",
+            "• 它们容易把代码写得过于抽象或复杂，让原本很小的任务不断扩大，",
+        ),
+        ("after themselves", "  还常常忘了收尾。"),
+        (
+            "change or remove comments",
+            "• 即便是看似无关紧要的注释或代码，它们也可能擅自修改或删除，",
+        ),
+        (
+            "unrelated to the task",
+            "  哪怕这些内容和当前任务完全无关。",
+        ),
+        (
+            "if you watch them",
+            "• 只要认真盯住工作过程，这些问题几乎都可以避免。",
+        ),
+        (
+            "PART 2 AGENTIC ENGINEERING",
+            "第二部分　智能体工程。摘自两篇关于编程实践如何变化的文章。",
+        ),
+        (
+            "The goal",
+            "• 目标是充分利用智能体，在质量有保证的前提下尽量提高效率。",
+        ),
+        (
+            "agentic leverage",
+            "  设计合适的任务拆分方式，让各个助手能够独立完成工作。",
+        ),
+        (
+            "orchestrating agents",
+            "  同时协调助手的分工，确保整体方案一致可行。",
+        ),
+        (
+            "spinning up AI agents",
+            "• 启动多个助手，用自然语言安排任务，同时检查它们的工作。",
+        ),
+        (
+            "isolated tasks",
+            "• 工作有点像在平板上切换应用。彼此独立且要求明确的任务可以交给助手，",
+        ),
+        (
+            "feature implementation",
+            "  例如实现一个定义清楚的小功能。关键是隔离各项工作，确保互不干扰。",
+        ),
+        ("separate branches", "  各自使用独立分支，完成后统一合并。"),
+        (
+            "PART 3 WORK ORDERS",
+            "第三部分　工作指令。摘自开源的自动研究项目，采用 MIT 许可证。",
+        ),
+        ("The goal is simple", "• 目标很明确，请尽快把程序跑起来。"),
+        (
+            "only file you edit",
+            "• 可修改的内容仅限指定文件。其余文件保持原样。",
+        ),
+        (
+            "What you CANNOT do",
+            "• 不得修改准备脚本，它只能读取。不得安装新的软件包或引入新依赖。",
+        ),
+        (
+            "what is already available",
+            "  只能使用项目中现有的工具和依赖。",
+        ),
+        (
+            "Simplicity criterion",
+            "• 简洁性原则。如果其他条件相同，请优先选择更简单的实现。",
+        ),
+        (
+            "not worth it",
+            "  为一点点提升引入大量复杂代码并不划算，删掉代码还能提效则非常理想。",
+        ),
+        (
+            "Your first run",
+            "• 第一次运行必须建立基线。先按现状运行训练脚本并记录结果。",
+        ),
+        (
+            "If improved",
+            "• 如果指标改善，就保留这次提交，继续推进当前分支。",
+        ),
+        ("If not", "• 如果没有改善，就回到上一个有效版本。"),
+        (
+            "NEVER STOP",
+            "• 不要中途停止。进入实验循环以后，不要每做一步都停下来询问是否继续。",
+        ),
+        (
+            "manual interruption",
+            "  请持续工作，直到用户明确打断为止。",
+        ),
+        (
+            "PART 4 MODEL",
+            "第四部分　模型行为。摘自有关大模型编程陷阱的通用建议。",
+        ),
+        (
+            "LLMs are exceptionally good",
+            "• 大模型很擅长反复尝试，直到达到明确的目标。这正是它发挥价值的地方。",
+        ),
+        ("magic is to be found", "  关键在于目标明确。"),
+        (
+            "give it success criteria",
+            "• 说明成功标准，让它自己找到满足要求的方法。",
+        ),
+        ("write tests first", "• 先让它写测试，再让它把测试跑通。"),
+        (
+            "naive algorithm",
+            "• 先用最简单的办法得到正确结果，再在保持行为一致的前提下优化。",
+        ),
+        (
+            "Change your approach",
+            "• 调整工作方式，给助手足够长的时间处理复杂问题。",
+        ),
+        (
+            "PART 5 REVIEW",
+            "第五部分　审查。摘自写给智能体的信，讨论如何长期维护知识库。",
+        ),
+        (
+            "The schema",
+            "• 用一份项目说明文件告诉模型，知识库的组织方式和约定是什么，",
+        ),
+        (
+            "working with me",
+            "  以及哪些约定必须遵守，让模型和你一起改进它。",
+        ),
+        (
+            "Periodically",
+            "• 定期检查整个知识库，寻找页面之间的矛盾和过时的说法。",
+        ),
+        (
+            "new information",
+            "  核对近期新增的信息，找出缺少引用的页面、被提到却没有独立页面的概念、",
+        ),
+        (
+            "missing cross-references",
+            "  缺失的交叉引用，以及需要进一步查证的资料空白。",
+        ),
+        (
+            "index and log",
+            "• 索引至关重要。模型需要借助索引寻找相关页面，",
+        ),
+        ("sources", "  再根据页面中的引用追溯信息来源。"),
+        (
+            "START",
+            "开始　请先说明你看到了什么、你将如何落实五部分要求，然后列出你的检查清单、",
+        ),
+        ("success criteria", "成功标准和需要预先向我确认的问题。"),
+    ];
+    let mut lines = vec![line("Paste into Codex", 83, 10, 76, 13)];
+    let mut translations = vec!["粘贴到 Codex"];
+    for (i, (label, zh)) in rows.into_iter().enumerate() {
+        let i = i as u32;
+        let y = code_boundary(i);
+        let end = code_boundary(i + 1);
+        let right = (39..540)
+            .rev()
+            .find(|&x| (y..end).any(|v| source.get_pixel(x, v)[1] > 80))
+            .unwrap();
+        // Simulate the one-pixel overlap on both OCR edges.
+        lines.push(line(label, 38, y - 1, right + 3 - 38, end - y + 2));
+        translations.push(zh);
+    }
+    let blocks: Vec<_> = lines
+        .iter()
+        .zip(translations)
+        .map(|(l, t)| Block {
+            lines: std::slice::from_ref(l),
+            text: Some(t),
+        })
+        .collect();
+    let (out, omitted) = paint(source.clone(), &blocks, &CancellationToken::new()).unwrap();
+    assert!(omitted.is_empty(), "{omitted:?}");
+    for (i, l) in lines.iter().enumerate() {
+        let r = Rect::for_line(l, &source).unwrap();
+        let band = Rect {
+            top: r.top + 1,
+            bottom: r.bottom - 1,
+            ..r
+        };
+        let mut bright = 0;
+        let mut dark = 0;
+        for (x, y) in band.pixels() {
+            let p = out.get_pixel(x, y);
+            bright += usize::from(p[1] >= 154 && p != source.get_pixel(x, y));
+            dark += usize::from(p[1] <= 48);
+        }
+        assert!(
+            bright >= 12 && dark >= 20,
+            "row {i}: {bright} bright, {dark} dark"
+        );
+    }
+    for (x, y, p) in out
+        .enumerate_pixels()
+        .filter(|(x, y, _)| *x < 38 || *y < 33 && !((83..159).contains(x) && (10..23).contains(y)))
+    {
+        assert_eq!(p, source.get_pixel(x, y), "{x},{y}");
+    }
+    out
+}
+
+#[test]
+fn original_hue_or_a_neutral_ink_always_reaches_four_and_a_half_to_one() {
+    for level in 0..=255 {
+        let paper = Rgba([level, level, level, 255]);
+        for original in [paper, Rgba([23, 142, 61, 255]), Rgba([248, 161, 62, 255])] {
+            let contrast = |ink| {
+                let (a, b) = (luminance(ink), luminance(paper));
+                (a.max(b) + 0.05) / (a.min(b) + 0.05)
+            };
+            let ink = foreground(paper, Some(original));
+            assert!(contrast(ink) >= 4.5);
+            if contrast(original) >= 4.5 {
+                assert_eq!(ink, original);
+            }
+        }
+    }
+}
+
+#[test]
+fn tiny_strokes_preserve_contrast_and_never_introduce_color_fringes() {
+    for (base, ink) in [(22, 232), (26, 232), (34, 232), (255, 26)] {
+        let paper = Rgba([base, base, base, 255]);
+        let foreground = Rgba([ink, ink, ink, 255]);
+        for h in [6, 7, 8, 9, 10, 12] {
+            let mut image = RgbaImage::from_pixel(168, h + 6, paper);
+            solid(&mut image, 8, 3, 3, h, foreground);
+            let (out, omitted) = render(
+                &image,
+                &[line("Source.", 5, 3, 158, h)],
+                &["中文翻译 Codex"],
+            );
+            assert_eq!(omitted, 0);
+            let mut strong = 0;
+            for (x, y, p) in out.enumerate_pixels() {
+                if !(5..163).contains(&x) || !(3..3 + h).contains(&y) {
+                    assert_eq!(*p, paper);
+                }
+                assert_eq!(p[0], p[1]);
+                assert_eq!(p[1], p[2]);
+                assert!((base.min(ink)..=base.max(ink)).contains(&p[0]));
+                strong += usize::from(p[0].abs_diff(base) > 145);
+            }
+            assert!(strong >= 12, "{h}px on {base}: {strong} strong pixels");
+        }
+    }
+}
+
+#[test]
+fn overlapping_columns_and_short_duplicates_both_have_usable_areas() {
+    for h in [6, 18] {
+        let a = Rect {
+            left: 10,
+            top: 5,
+            right: 86,
+            bottom: 5 + h,
+        };
+        let b = Rect {
+            left: 80,
+            right: 160,
+            ..a
+        };
+        let (left, right) = a.split(b);
+        assert_eq!(left.right, 83);
+        assert_eq!(right.left, 83);
+        assert!(left.intersection(right).is_none());
+        let (first, second) = a.split(a);
+        assert!(first.intersection(second).is_none());
+        assert!(
+            [first, second]
+                .iter()
+                .all(|r| r.height() >= 4 && r.width() >= 2)
+        );
+    }
+}
+
+#[test]
+fn portable_outline_renderer_preserves_the_last_word_in_a_tight_box() {
+    let mut fonts = Fonts::default();
+    let glyphs: Vec<_> = "Test a longer fallback"
+        .chars()
+        .map(|ch| fonts.glyph(ch))
+        .collect();
+    let area = Rect {
+        left: 1,
+        top: 2,
+        right: 33,
+        bottom: 14,
+    };
+    let scale = MIN_SIZE / Layout::ink_ratio(&glyphs);
+    let mut chars = String::new();
+    let fit = Raster::layout(
+        &glyphs,
+        area,
+        MIN_SIZE,
+        scale,
+        &CancellationToken::new(),
+        |row| {
+            chars.extend(row.iter().map(|g| g.ch));
+            outline_mask(row, scale)
+        },
+    );
+    let Some(Fit::Ready(raster)) = fit else {
+        panic!("fallback must fit")
+    };
+    assert_eq!(chars.replace(' ', ""), "Testalongerfallback");
+    let mut image = RgbaImage::from_pixel(36, 16, Rgba([255; 4]));
+    raster.draw(&mut image, area, Rgba([26, 26, 26, 255]));
+    assert!(area.pixels().any(|(x, y)| image.get_pixel(x, y)[0] < 160));
+}
+
+#[test]
+fn partial_overlap_keeps_the_whole_literal_and_both_translations() {
+    for token in ["●", "•", "@user", "https://example.org", "return buf[0];"] {
+        let mut image = RgbaImage::from_pixel(128, 64, Rgba([250, 251, 252, 255]));
+        solid(&mut image, 32, 37, 18, 18, Rgba([62, 151, 113, 255]));
+        let rows = [
+            line("Hi", 5, 18, 47, 21),
+            line(token, 32, 37, 18, 18),
+            line("Send", 67, 36, 42, 17),
+        ];
+        let (out, omitted) = render(&image, &rows, &["OK", token, "Go"]);
+        assert_eq!(omitted, 0, "{token}");
+        for (x, y, p) in out.enumerate_pixels() {
+            if !((5..52).contains(&x) && (18..37).contains(&y)
+                || (67..109).contains(&x) && (36..53).contains(&y))
+            {
+                assert_eq!(p, image.get_pixel(x, y), "{token} at {x},{y}");
+            }
+        }
+        for (x, y) in [(5, 18), (67, 36)] {
+            assert!((y..y + 17).any(|v| (x..x + 40).any(|u| out.get_pixel(u, v)[0] < 90)));
+        }
+    }
+}
+
+#[test]
+fn estimated_full_image_preserves_every_pixel_and_reports_the_translation() {
+    let source = RgbaImage::from_fn(100, 60, |x, y| Rgba([x as u8, y as u8, 200, 255]));
+    let mut row = line("Text-only OCR", 0, 0, 100, 60);
+    row.bounds.estimated = true;
+    let rows = [row];
+    let blocks = [Block {
+        lines: &rows,
+        text: Some("Full text"),
+    }];
+    let (out, omitted) = paint(source.clone(), &blocks, &CancellationToken::new()).unwrap();
+    assert_eq!(omitted, ["Full text"]);
+    assert_eq!(out, source);
+}
+
+#[test]
+fn nested_overlap_uses_the_viable_axis_in_both_orders() {
+    let a = Rect {
+        left: 0,
+        right: 100,
+        top: 0,
+        bottom: 20,
+    };
+    let b = Rect {
+        left: 30,
+        right: 70,
+        top: 10,
+        bottom: 16,
+    };
+    for (a, b) in [(a, b), (b, a)] {
+        let (first, second) = a.split(b);
+        assert!(first.intersection(second).is_none());
+        assert_eq!((first.height(), second.height()), (a.height(), b.height()));
+        assert!(
+            [first, second]
+                .iter()
+                .all(|r| r.width() >= 2 && r.height() >= 4)
+        );
+    }
+    let source = RgbaImage::from_pixel(100, 20, Rgba([255; 4]));
+    let rows = [line("A", 0, 0, 100, 20), line("B", 30, 10, 40, 6)];
+    let (out, omitted) = render(&source, &rows, &["First", "Second"]);
+    assert_eq!(omitted, 0);
+    assert!((10..16).any(|y| (50..70).any(|x| out.get_pixel(x, y)[0] < 180)));
+}
+
+#[test]
+fn a_neighbor_lost_during_exclusion_is_reserved_before_erase_and_draw() {
+    let mut source = RgbaImage::from_pixel(110, 22, Rgba([255; 4]));
+    solid(&mut source, 8, 10, 52, 5, Rgba([22, 77, 143, 255]));
+    let rows = [
+        line("A", 5, 3, 100, 15),
+        line("B", 8, 10, 52, 5),
+        line("@user", 8, 13, 52, 2),
+    ];
+    let blocks = rows
+        .iter()
+        .zip([Some("Render"), Some("Omitted"), None])
+        .map(|(row, text)| Block {
+            lines: std::slice::from_ref(row),
+            text,
+        })
+        .collect::<Vec<_>>();
+    let (out, omitted) = paint(source.clone(), &blocks, &CancellationToken::new()).unwrap();
+    assert_eq!(omitted, ["Omitted"]);
+    assert_ne!(out, source);
+    for (x, y) in Rect::for_line(&rows[1], &source).unwrap().pixels() {
+        assert_eq!(out.get_pixel(x, y), source.get_pixel(x, y), "{x},{y}");
+    }
+}
+
+#[test]
+fn two_staggered_icons_survive_inside_the_paragraph_envelope() {
+    let mut source = RgbaImage::from_pixel(120, 44, Rgba([255; 4]));
+    let rows = [line("Short", 34, 4, 76, 14), line("line", 10, 26, 76, 14)];
+    let icons = [(10, 4), (90, 26)];
+    for (x, y) in icons {
+        solid(&mut source, x, y, 20, 14, Rgba([14, 76, 160, 255]));
+    }
+    let (out, omitted) = paint(
+        source.clone(),
+        &[Block {
+            lines: &rows,
+            text: Some("Translated"),
+        }],
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert!(omitted.is_empty());
+    assert!((4..40).any(|y| (34..86).any(|x| out.get_pixel(x, y)[0] < 140)));
+    for (x, y) in icons {
+        for v in y..y + 14 {
+            for u in x..x + 20 {
+                assert_eq!(out.get_pixel(u, v), source.get_pixel(u, v));
+            }
+        }
+    }
+}
+
+#[test]
+fn borrowed_margin_keeps_the_contrast_of_the_selected_ink() {
+    let white = Rgba([255; 4]);
+    let margin = Rgba([247, 247, 247, 255]);
+    let gray = Rgba([118, 118, 118, 255]);
+    let mut source = RgbaImage::from_pixel(130, 36, white);
+    solid(&mut source, 26, 8, 104, 20, margin);
+    solid(&mut source, 10, 12, 3, 12, gray);
+    let ratio = |p| (luminance(p) + 0.05) / (luminance(gray) + 0.05);
+    assert!(ratio(white) >= 4.5 && ratio(margin) < 4.5);
+    let (out, omitted) = render(&source, &[line("A", 8, 8, 16, 20)], &["Accept"]);
+    assert_eq!(omitted, 0);
+    assert!((26..85).any(|x| (8..28).any(|y| *out.get_pixel(x, y) == gray)));
+    // White paper must extend under the new strokes even at the outer rim.
+    assert!((26..50).all(|x| (8..28).any(|y| *out.get_pixel(x, y) == white)));
+    assert_eq!(out.get_pixel(120, 16), &margin);
+}
+
+#[test]
+fn invisible_controls_do_not_move_text_or_add_boxes() {
+    let image = RgbaImage::from_pixel(120, 24, Rgba([255; 4]));
+    let rows = [line("Source", 2, 3, 28, 18)];
+    let plain = render(&image, &rows, &["AB"]);
+    assert_eq!(plain.1, 0);
+    assert_ne!(plain.0, image);
+    for controls in [
+        "\u{200d}\u{200c}",
+        "\u{fe0f}\u{e0100}",
+        "\u{200b}\u{2060}\u{feff}",
+    ] {
+        assert_eq!(render(&image, &rows, &[&format!("A{controls}B")]), plain);
+    }
+}
+
+#[test]
+fn forced_breaks_compress_into_disjoint_odd_height_bands() {
+    let rect = Rect {
+        left: 0,
+        top: 0,
+        right: 2,
+        bottom: 5,
+    };
+    for text in ["A\nB", "A\nB\nA", "A\nB\nA\nB\nA"] {
+        let glyphs = fixed_glyphs(text);
+        let fit = Raster::layout(
+            &glyphs,
+            rect,
+            MIN_SIZE,
+            MIN_SIZE,
+            &CancellationToken::new(),
+            |row| {
+                let pair = if row[0].ch == 'A' { [255, 0] } else { [0, 255] };
+                Some(Mask {
+                    width: 2,
+                    height: 5,
+                    baseline: 5,
+                    alpha: pair.repeat(5),
+                })
+            },
+        );
+        let Some(Fit::Ready(raster)) = fit else {
+            panic!("forced break did not fit")
+        };
+        let mut out = RgbaImage::from_pixel(2, 5, Rgba([255; 4]));
+        raster.draw(&mut out, rect, Rgba([0, 0, 0, 255]));
+        let mut bands = (0..5)
+            .map(|y| {
+                let left = out.get_pixel(0, y)[0] < 255;
+                let right = out.get_pixel(1, y)[0] < 255;
+                assert_ne!(left, right, "shared or empty pixel row {y} for {text:?}");
+                if left { 'A' } else { 'B' }
+            })
+            .collect::<Vec<_>>();
+        bands.dedup();
+        assert_eq!(
+            bands.into_iter().collect::<String>(),
+            text.replace('\n', "")
+        );
+    }
+}
+
+#[test]
+fn reserved_rectangles_are_subtracted_together_in_either_order() {
+    let area = Rect {
+        left: 0,
+        top: 0,
+        right: 20,
+        bottom: 10,
+    };
+    let a = Rect {
+        left: 5,
+        right: 7,
+        ..area
+    };
+    let b = Rect { left: 7, ..area };
+    for obstacles in [[a, b], [b, a]] {
+        let free = area.exclude(&obstacles).unwrap();
+        assert_eq!(
+            (free.left, free.right, free.top, free.bottom),
+            (0, 5, 0, 10)
+        );
+    }
+}
+
+#[test]
+fn long_cjk_in_a_narrow_box_has_bounded_layout_and_stops_between_rows() {
+    let stop = CancellationToken::new();
+    let area = Rect {
+        left: 0,
+        top: 0,
+        right: 3,
+        bottom: 12,
+    };
+    let text = "中文".repeat(6000);
+    let glyphs = fixed_glyphs(&text);
+    let start = std::time::Instant::now();
+    let mut visited = 0;
+    let mask = || Mask {
+        width: 1,
+        height: 5,
+        baseline: 5,
+        alpha: vec![255; 5],
+    };
+    let fit = Raster::layout(&glyphs, area, MIN_SIZE, MIN_SIZE, &stop, |row| {
+        visited += row.len();
+        Some(mask())
+    });
+    assert!(matches!(fit, Some(Fit::Ready(_))));
+    assert_eq!(visited, 12000);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+
+    let source = RgbaImage::from_pixel(3, 12, Rgba([255; 4]));
+    let (rendered, omitted) = render(&source, &[line("Long", 0, 0, 3, 12)], &[&text]);
+    assert_eq!(omitted, 0);
+    assert_ne!(rendered, source);
+
+    let mut calls = 0;
+    let cancelled = Raster::layout(&glyphs, area, MIN_SIZE, MIN_SIZE, &stop, |_| {
+        calls += 1;
+        stop.cancel();
+        Some(mask())
+    });
+    assert!(cancelled.is_none());
+    assert_eq!(calls, 1);
+    assert!(matches!(
+        Raster::fit(&text, area, MIN_SIZE, false, &mut Fonts::default(), &stop),
+        Err(DocsError::Cancelled)
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn mixed_script_uses_real_fallback_outlines_when_yahei_lacks_glyphs() {
+    let text = "日本語 한국어 ✓";
+    let mut fonts = Fonts::default();
+    for ch in text.chars().filter(|c| !c.is_whitespace()) {
+        let glyph = fonts.glyph(ch);
+        assert!(glyph.outline.is_some(), "missing outline for {ch}");
+    }
+    let area = Rect {
+        left: 0,
+        top: 0,
+        right: 180,
+        bottom: 22,
+    };
+    for px in [5.5, 6., 7., 8., 9., 10., 12.] {
+        for (paper, ink) in [(26i32, 232i32), (255, 26)] {
+            let raster = Raster::fit(
+                text,
+                area,
+                px,
+                ink > paper,
+                &mut fonts,
+                &CancellationToken::new(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(raster.lines.len(), 1);
+            let mask = &raster.lines[0];
+            assert!(mask.width <= area.width() && mask.height <= area.height());
+            assert_eq!(mask.alpha.len(), (mask.width * mask.height) as usize);
+            assert!(mask.alpha.contains(&0));
+            assert!(
+                mask.alpha.iter().filter(|&&a| a >= 192).count() >= text.chars().count(),
+                "{px}px height {} peak {:?} strong {}",
+                mask.height,
+                mask.alpha.iter().max(),
+                mask.alpha.iter().filter(|&&a| a >= 192).count()
+            );
+            assert!(mask.alpha.iter().any(|&a| a >= 240), "{px}px");
+            for &alpha in &mask.alpha {
+                let value = paper + (ink - paper) * i32::from(alpha) / 255;
+                assert!((paper.min(ink)..=paper.max(ink)).contains(&value));
+            }
+        }
+    }
+}
+
+#[test]
+fn originals_are_reserved_after_an_impossible_split_or_late_glyph_failure() {
+    let mut source = RgbaImage::from_pixel(120, 32, Rgba([255; 4]));
+    let marker = Rgba([22, 77, 143, 255]);
+    solid(&mut source, 18, 11, 3, 5, marker);
+    let small = [line("Small", 18, 11, 3, 5)];
+    let large = [line("Large", 6, 5, 100, 20)];
+    for missing in [false, true] {
+        let mut blocks = if missing {
+            vec![Block {
+                lines: &small,
+                text: Some("Lost\u{10ffff}"),
+            }]
+        } else {
+            vec![
+                Block {
+                    lines: &small,
+                    text: Some("One"),
+                },
+                Block {
+                    lines: &small,
+                    text: Some("Two"),
+                },
+            ]
+        };
+        blocks.push(Block {
+            lines: &large,
+            text: Some("Kept"),
+        });
+        let (out, omitted) = paint(source.clone(), &blocks, &CancellationToken::new()).unwrap();
+        if missing {
+            assert_eq!(omitted, ["Lost\u{10ffff}"]);
+        } else {
+            assert_eq!(omitted, ["One", "Two"]);
+        }
+        assert_ne!(out, source);
+        for (x, y) in Rect::for_line(&small[0], &source).unwrap().pixels() {
+            assert_eq!(out.get_pixel(x, y), &marker);
+        }
+    }
+}
+
+#[test]
+fn excess_hard_breaks_keep_all_glyphs_within_the_pixel_budget() {
+    let area = Rect {
+        left: 0,
+        top: 0,
+        right: 100,
+        bottom: 5,
+    };
+    let run = |text| {
+        Raster::fit(
+            text,
+            area,
+            MIN_SIZE,
+            false,
+            &mut Fonts::default(),
+            &CancellationToken::new(),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let compressed = run("A\nB\nA\nB\nA\nB\nA\nB\nA\nB");
+    let pair = run("A B");
+    assert_eq!(compressed.lines.len(), 5);
+    for mask in &compressed.lines {
+        assert_eq!(mask.alpha, pair.lines[0].alpha);
+    }
+    let mut out = RgbaImage::from_pixel(100, 5, Rgba([255; 4]));
+    compressed.draw(&mut out, area, Rgba([0, 0, 0, 255]));
+    assert!(out.rows().all(|mut row| row.any(|p| p[0] < 180)));
+}
+
+#[test]
+fn off_center_split_saves_both_blocks_when_neither_midpoint_fits() {
+    let a = Rect {
+        left: 0,
+        top: 0,
+        right: 2,
+        bottom: 7,
+    };
+    let b = Rect {
+        top: 3,
+        bottom: 8,
+        ..a
+    };
+    for (a, b) in [(a, b), (b, a)] {
+        let (first, second) = a.split(b);
+        assert_eq!((first.height(), second.height()), (4, 4));
+        assert!(first.intersection(second).is_none());
+    }
+    let a = Rect {
+        left: 0,
+        top: 0,
+        right: 2,
+        bottom: 4,
+    };
+    let b = Rect {
+        left: 1,
+        right: 4,
+        ..a
+    };
+    let (first, second) = a.split(b);
+    assert_eq!((first.width(), second.width()), (2, 2));
+    assert!(first.intersection(second).is_none());
+}
+
+#[test]
+fn a_difference_only_in_format_controls_preserves_the_source() {
+    let source = RgbaImage::from_fn(100, 26, |x, y| Rgba([x as u8, y as u8, 120, 255]));
+    for (original, target) in [
+        ("AB", "A\u{200d}B"),
+        ("A\u{200c}B", "AB"),
+        ("AB", "AB\u{fe0f}"),
+    ] {
+        let (out, omitted) = render(&source, &[line(original, 2, 2, 96, 20)], &[target]);
+        assert_eq!(omitted, 0);
+        assert_eq!(out, source);
+    }
 }

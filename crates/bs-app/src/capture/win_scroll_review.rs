@@ -107,19 +107,24 @@ fn manual_idle_and_automatic_bottom_keep_the_session_open() {
         wheel::Action::Wheel(point, wheel::Method::Posted, -120)
     );
     cycle.observe(start + SAMPLE_INTERVAL, Sample::AlreadyCaptured);
-    for attempt in 1..=4 {
-        let now = start + WHEEL_INTERVAL * attempt;
-        cycle.observe(now, idle);
-        assert_eq!(
-            cycle.advance(now, 400, 400, false),
-            wheel::Action::Wheel(point, wheel::Method::Posted, -120)
-        );
-        cycle.observe(now + SAMPLE_INTERVAL, idle);
-    }
+    let confirmed = start + WHEEL_INTERVAL;
+    cycle.observe(confirmed, idle);
     assert_eq!(
-        cycle.advance(start + WHEEL_INTERVAL * 5, 400, 400, false),
-        wheel::Action::Bottom
+        cycle.advance(confirmed, 400, 400, false),
+        wheel::Action::Wheel(point, wheel::Method::Posted, -120)
     );
+    for ms in [150, 300, 450, 1000] {
+        let now = confirmed + Duration::from_millis(ms);
+        cycle.observe(now - SAMPLE_INTERVAL, idle);
+        assert_eq!(cycle.advance(now, 400, 400, false), wheel::Action::Wait);
+        cycle.observe(now, idle);
+        let expected = if ms == 1000 {
+            wheel::Action::Bottom
+        } else {
+            wheel::Action::Wheel(point, wheel::Method::Posted, -120)
+        };
+        assert_eq!(cycle.advance(now, 400, 400, false), expected);
+    }
     mode = Mode::Bottom;
     mode.accepted(idle, true);
     assert_eq!(mode, Mode::Bottom);
@@ -173,6 +178,7 @@ fn quiet_posts_probe_system_input_and_alternate_points_before_pausing() {
                 Action::Wait
             );
         }
+        cycle.observe(now, Sample::Unchanged);
         let dispatched = cycle.advance(now, 400, 400, false);
         assert_eq!(dispatched, action);
         if let Action::Wheel(park, Method::System, -120) = dispatched

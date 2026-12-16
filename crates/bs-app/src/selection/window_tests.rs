@@ -6,6 +6,20 @@ use slint::{
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 #[test]
+fn cold_or_replaced_popup_ignores_unpaired_blur_and_monitored_blur() {
+    for monitored in [true, false] {
+        let active = Cell::new(false);
+        assert!(!dismiss_on_focus_change(&active, false, monitored));
+        assert!(!dismiss_on_focus_change(&active, true, monitored));
+        assert_eq!(
+            dismiss_on_focus_change(&active, false, monitored),
+            !monitored
+        );
+        assert!(!dismiss_on_focus_change(&active, false, monitored));
+    }
+}
+
+#[test]
 fn hover_mouseactivate_delivers_the_click_without_activation() {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -350,6 +364,36 @@ fn cold_busy_done_before_hwnd_matches_reopened_popup() {
             );
         }
         assert_eq!(*first.get_or_insert(bounds), bounds);
+        if id == 2 {
+            // The foreground switch is valid when posted. Return to the popup
+            // before the window proc and the Slint dispatch get to run.
+            use crate::selection::popup_dismiss::test_events;
+            let hwnd = noactivate_hwnd(window).unwrap();
+            test_events::switch_to((hwnd + 1) as _);
+            test_events::switch_to(hwnd as _);
+            pump();
+            assert!(window.is_visible() && test_events::active());
+        }
+        if id == 3 {
+            // Queue an outside press on the old HWND, then replace the
+            // session before either native or Slint dispatch can run.
+            crate::selection::popup_dismiss::test_events::click(-32000, -32000);
+            windows.display(
+                &ui,
+                Display::Busy(
+                    4,
+                    anchor,
+                    "replacement".into(),
+                    "en".into(),
+                    Default::default(),
+                ),
+            );
+            pump();
+            let replacement = &windows.popup.as_ref().unwrap().component;
+            assert!(replacement.window().is_visible() && replacement.get_busy());
+            assert_eq!(replacement.get_source(), "replacement");
+            assert!(crate::selection::popup_dismiss::test_events::active());
+        }
         windows.display(&ui, Display::Close);
         assert!(!crate::selection::popup_dismiss::test_events::active());
     }

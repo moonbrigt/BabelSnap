@@ -621,10 +621,7 @@ async fn document_controller_cancels_one_ticket_and_completes_the_other() {
     let waiting = waiting.unwrap();
     assert_eq!(waiting.stage, DocumentStage::Queued);
     commands
-        .send(Command::Io(IoCommand::CancelDocument(
-            2,
-            Some(waiting.job_id),
-        )))
+        .send(Command::Io(IoCommand::CancelDocument(2)))
         .unwrap();
     next(&mut events, |event| {
         matches!(
@@ -651,6 +648,141 @@ async fn document_controller_cancels_one_ticket_and_completes_the_other() {
     assert_eq!(rows[0].content.source_kind, HistorySourceKind::IoDocument);
     commands.send(Command::Stop).unwrap();
     controller.await.unwrap();
+}
+
+#[tokio::test]
+async fn disabling_window_cancels_active_and_waiting_files_and_text_without_detaching_duplicates() {
+    let fixture = Fixture::new(false);
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    configure(
+        &fixture,
+        &format!("http://{}", server.local_addr().unwrap()),
+        true,
+    );
+    let input = fixture.paths.data_root.join("disable.docx");
+    word_file(&input);
+    let (bus, mut events, controller) = fixture.start();
+    let submit = |id| {
+        bus.send(Command::Io(IoCommand::SubmitDocument(
+            id,
+            input.clone(),
+            languages(),
+        )))
+        .unwrap()
+    };
+    submit(1);
+    let mut doc = accept_request(&server, "Hello document").await;
+    submit(1);
+    submit(2);
+    next(&mut events, |e| matches!(e, Event::Io(IoEvent::Document(2, Ok(job))) if job.stage == DocumentStage::Queued)).await;
+    bus.send(Command::Io(IoCommand::TranslateImage(
+        3,
+        ImageInput::File {
+            path: "preview.png".into(),
+            bytes: image(),
+        },
+        languages(),
+    )))
+    .unwrap();
+    let mut ocr = accept_request(&server, "data:image/png;base64").await;
+    bus.send(Command::Translate(4, request("window text")))
+        .unwrap();
+    let mut text = accept_request(&server, "window text").await;
+    bus.send(Command::Lab(MODULE, false)).unwrap();
+    let mut cancelled = Vec::new();
+    while cancelled.len() < 2 {
+        let event = next(
+            &mut events,
+            |e| matches!(e, Event::Io(IoEvent::Document(_, Ok(job))) if job.stage.is_terminal()),
+        )
+        .await;
+        let Event::Io(IoEvent::Document(id, Ok(job))) = event else {
+            unreachable!()
+        };
+        assert_eq!(job.stage, DocumentStage::Cancelled);
+        assert!(
+            !fixture
+                .paths
+                .data_root
+                .join("jobs")
+                .join(job.job_id)
+                .exists()
+        );
+        cancelled.push(id);
+    }
+    cancelled.sort_unstable();
+    assert_eq!(cancelled, [1, 2]);
+    for socket in [&mut doc, &mut ocr, &mut text] {
+        assert_disconnected(socket).await;
+    }
+    bus.send(Command::Stop).unwrap();
+    controller.await.unwrap();
+    assert!(
+        fixture
+            .service
+            .search_history(&HistoryQuery::default())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn image_provider_rejection_never_shows_the_raw_body_in_either_locale() {
+    let fixture = Fixture::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    configure(
+        &fixture,
+        &format!("http://{}", listener.local_addr().unwrap()),
+        true,
+    );
+    let stop = CancellationToken::new();
+    let request = languages();
+    let (result, ()) = tokio::join!(
+        fixture
+            .service
+            .translate_image_bytes(image(), &request, &stop),
+        async {
+            let socket = accept_request(&listener, "data:image/png;base64").await;
+            mock::respond(socket, mock::Response::Reject).await;
+        }
+    );
+    let Err(error) = result else {
+        panic!("OCR rejection should fail the job")
+    };
+    for en in [false, true] {
+        let message = crate::feedback::error(&error, en);
+        assert!(!message.is_empty() && !message.contains("private fixture"));
+        assert_eq!(message.is_ascii(), en);
+    }
+}
+
+#[tokio::test]
+async fn switching_the_window_model_or_language_closes_inflight_translation() {
+    let fixture = Fixture::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    configure_mock(&fixture, &listener);
+    let (bus, mut events, controller) = fixture.start();
+    next(&mut events, |e| matches!(e, Event::Snapshot(_))).await;
+    for change in [
+        BindingChange::Languages("ja".into(), "fr".into()),
+        BindingChange::Model(ModelKind::Translation, Some("bing-free".into())),
+    ] {
+        bus.send(Command::Translate(5, request("pending source")))
+            .unwrap();
+        let mut socket = accept_request(&listener, "pending source").await;
+        bus.send(Command::Bind(MODULE, change)).unwrap();
+        next(&mut events, |e| matches!(e, Event::Snapshot(_))).await;
+        assert_disconnected(&mut socket).await;
+    }
+    bus.send(Command::Stop).unwrap();
+    controller.await.unwrap();
+    assert!(
+        fixture
+            .service
+            .search_history(&HistoryQuery::default())
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

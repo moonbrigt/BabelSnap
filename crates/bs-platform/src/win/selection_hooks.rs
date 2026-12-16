@@ -115,7 +115,7 @@ impl Hook {
             // AutoOnSelect has no keyboard hook to notice Tab after mouse-up.
             // Capture only native identity here. Hit testing stays on the resolver.
             focus: if matches!(input, RawInput::Button(WM_LBUTTONUP, _)) {
-                SelectionFocus::at_release()
+                Some(SelectionFocus::at_release())
             } else {
                 None
             },
@@ -160,18 +160,14 @@ impl Context {
         pointer: Option<SelectionTarget>,
         down: [bool; 3],
         captured: Option<SelectionFocus>,
-        current: Option<SelectionFocus>,
+        press: u64,
     ) -> (SelectionInput, SelectionTarget) {
-        let verified = pointer.filter(|_| {
-            matches!((captured, current), (Some(a), Some(b)) if a.control == b.control && a.press == b.press)
-        });
+        let verified = pointer.filter(|_| captured.is_some_and(|focus| focus.press == press));
         self.endpoint(WM_LBUTTONUP, verified, down)
     }
 
     fn dispatch(&mut self, event: Event) {
-        self.resolve(event, Instant::now(), client_target, |foreground| {
-            SelectionFocus::capture(target(foreground as HWND), press_generation())
-        });
+        self.resolve(event, Instant::now(), client_target, press_generation);
     }
 
     fn resolve(
@@ -179,7 +175,7 @@ impl Context {
         event: Event,
         now: Instant,
         hit_test: impl FnOnce(IntPoint) -> Option<SelectionTarget>,
-        capture: impl FnOnce(isize) -> Option<SelectionFocus>,
+        press: impl FnOnce() -> u64,
     ) {
         let Event {
             input,
@@ -199,8 +195,21 @@ impl Context {
                     None
                 };
                 if message == WM_LBUTTONUP {
-                    let current = capture(foreground);
-                    self.release(pointer, down, focus, current)
+                    let press = press();
+                    let result = self.release(pointer, down, focus, press);
+                    if result.0 == SelectionInput::Interrupted {
+                        let reason = if now.saturating_duration_since(time) >= MAX_ENDPOINT_AGE {
+                            "stale"
+                        } else if pointer.is_none() {
+                            "target_unavailable"
+                        } else if focus.is_some_and(|f| f.press != press) {
+                            "superseded"
+                        } else {
+                            "interrupted"
+                        };
+                        crate::selection_diag::record("gesture", reason, time);
+                    }
+                    result
                 } else {
                     self.endpoint(message, pointer, down)
                 }
@@ -265,9 +274,6 @@ unsafe extern "system" fn keyboard(code: i32, msg: usize, data: isize) -> isize 
                 let Some(c) = ctx else { return };
                 let up = matches!(msg as u32, WM_KEYUP | WM_SYSKEYUP);
                 let key = ev.vkCode as u16;
-                if !up && matches!(key, VK_C | VK_INSERT | VK_X) && held(VK_CONTROL) {
-                    super::selection_clipboard::user_copy();
-                }
                 if !up && key == VK_TAB && c.mode == SelectionTriggerMode::HoldModifierDrag {
                     invalidate_drag();
                 }
@@ -452,7 +458,7 @@ mod tests {
                     },
                     time + Duration::from_millis(age),
                     |_| Some(frame),
-                    |_| Some(focus),
+                    || focus.press,
                 );
             };
             send(
@@ -492,38 +498,29 @@ mod tests {
     }
 
     #[test]
-    fn auto_selection_cannot_rebind_to_a_sibling_after_mouse_up() {
+    fn release_depends_on_press_generation_even_without_a_native_child() {
         let frame = SelectionTarget { window: 1, pid: 10 };
-        let focus = |window, press| SelectionFocus {
-            control: SelectionTarget {
-                window,
-                pid: frame.pid,
-            },
-            press,
-        };
         let mut c = Context {
             callback: Arc::new(|_| {}),
             modifier: HoldModifier::Ctrl,
             drag_target: None,
             modifier_down: [None; 3],
         };
-        let original = Some(focus(2, 7));
-        for (release, current) in [
-            (original, Some(focus(3, 7))), // Tab to another field, no new mouse press
-            (Some(focus(1, 7)), original), // root to child cannot prove identity
-            (original, Some(focus(2, 8))),
-            (original, None),
-            (None, original),
-            (None, None),
-        ] {
+        let original = Some(SelectionFocus {
+            press: 7,
+            ..Default::default()
+        });
+        for (release, press) in [(original, 8), (None, 7)] {
             c.button(WM_LBUTTONDOWN, frame, [false; 3]);
-            let (input, _) = c.release(Some(frame), [false; 3], release, current);
-            assert_eq!(input, SelectionInput::Interrupted);
+            assert_eq!(
+                c.release(Some(frame), [false; 3], release, press).0,
+                SelectionInput::Interrupted
+            );
             assert!(c.drag_target.is_none());
         }
         c.button(WM_LBUTTONDOWN, frame, [false; 3]);
         assert_eq!(
-            c.release(Some(frame), [false; 3], original, original),
+            c.release(Some(frame), [false; 3], original, 7),
             (SelectionInput::Up { held: false }, frame)
         );
     }

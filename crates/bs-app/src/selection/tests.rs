@@ -545,6 +545,107 @@ async fn all_selection_modes_reach_acquisition_with_mode_specific_feedback() {
 
 #[cfg(windows)]
 #[tokio::test]
+async fn short_hold_drags_and_double_click_supersede_queued_work_in_either_release_order() {
+    use SelectionInput::{Down, Modifier, Up};
+    let fixture = Fixture::new(false);
+    let service = &fixture.service;
+    let (tx, _) = mpsc::unbounded_channel();
+    let mut c = Coordinator::new(tx, false);
+    c.sync(service).unwrap();
+    let mut sample = request(None).sample;
+    sample.focus = Some(Default::default());
+    c.focus_current = |sample, mode| {
+        assert!(sample.focus.is_some());
+        assert_eq!(mode, SelectionTriggerMode::HoldModifierDrag);
+        true
+    };
+    let mut send = |c: &mut Coordinator, input, x| {
+        sample.time += Duration::from_millis(2);
+        sample.input = input;
+        sample.point = IntPoint::new(x, 10);
+        c.trigger(service, sample, request(None).app, || None, &|_| {
+            panic!("early display")
+        })
+        .unwrap();
+    };
+    let down = Down { held: true };
+    let release = Modifier {
+        key: HoldModifier::Ctrl,
+        pressed: false,
+    };
+    send(&mut c, down, 0);
+    send(&mut c, Up { held: true }, 8);
+    let first = c.queue.generation;
+    send(&mut c, release, 8);
+    assert_eq!(c.queue.generation, first);
+    assert_eq!(c.queue.request.as_ref().unwrap().sample.point.x, 8);
+
+    // A physical second press won the race with delivery of the first result.
+    c.focus_current = |_, _| false;
+    c.update(
+        Update::Acquired(first, "obsolete".into()),
+        service,
+        &|event| {
+            assert!(matches!(event, Display::WaitingForCtrl(id, None) if id == first));
+        },
+    )
+    .unwrap();
+    assert!(c.queue.request.is_none());
+    c.focus_current = |_, _| true;
+    send(&mut c, down, 12);
+    send(&mut c, release, 19);
+    send(&mut c, Up { held: false }, 20);
+    let second = c.queue.generation;
+    assert_ne!(first, second);
+    assert_eq!(c.queue.request.as_ref().unwrap().sample.point.x, 20);
+    let unexpected = |_| panic!("obsolete update reached the popup");
+    c.update(
+        Update::Acquired(first, "stale".into()),
+        service,
+        &unexpected,
+    )
+    .unwrap();
+    c.update(
+        Update::Acquired(second, "second".into()),
+        service,
+        &|event| {
+            assert!(matches!(event, Display::Busy(id, _, _, _, _) if id == second));
+        },
+    )
+    .unwrap();
+
+    // The first click alone must not launch a request or destroy retry state.
+    send(&mut c, down, 32);
+    send(&mut c, Up { held: true }, 32);
+    assert_eq!(c.queue.generation, second);
+    send(&mut c, down, 33);
+    send(&mut c, Up { held: true }, 33);
+    let last = c.queue.generation;
+    assert_ne!(second, last);
+    c.operation(Operation::Dismiss(second), service, &unexpected)
+        .unwrap();
+    c.operation(Operation::Cancel(second), service, &unexpected)
+        .unwrap();
+    c.update(
+        Update::Finished(second, Err(AppError::Message("selection-empty"))),
+        service,
+        &unexpected,
+    )
+    .unwrap();
+    c.update(Update::Acquired(last, "word".into()), service, &|event| {
+        assert!(matches!(event, Display::Busy(id, _, text, _, _) if id == last && text == "word"));
+    })
+    .unwrap();
+    assert_eq!(c.popup_session, Some(last));
+    assert_eq!(
+        c.queue.request.as_ref().unwrap().text.as_deref(),
+        Some("word")
+    );
+    c.shutdown().await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn next_press_cancels_queued_drag_before_a_second_release_or_modifier() {
     let fixture = Fixture::new(false);
     let service = &fixture.service;
@@ -1000,4 +1101,106 @@ async fn copy_miss_notifies_only_explicit_modes_and_retires_every_session() {
         })
         .unwrap();
     }
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn physical_repress_beats_every_pending_update_in_both_release_orders() {
+    use SelectionInput::{Down, Modifier, Up};
+    let fixture = Fixture::new(false);
+    let service = &fixture.service;
+    for mouse_first in [true, false] {
+        for kind in 0..3 {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut c = Coordinator::new(tx, false);
+            c.sync(service).unwrap();
+            let mut sample = request(None).sample;
+            sample.focus = Some(Default::default());
+            let release = Modifier {
+                key: HoldModifier::Ctrl,
+                pressed: false,
+            };
+            let up = Up { held: mouse_first };
+            let mut gesture = |c: &mut Coordinator| {
+                let order = if mouse_first {
+                    [up, release]
+                } else {
+                    [release, up]
+                };
+                for (input, x) in [(Down { held: true }, 0), (order[0], 8), (order[1], 8)] {
+                    sample.time += Duration::from_millis(2);
+                    sample.input = input;
+                    sample.point = IntPoint::new(x, 10);
+                    c.trigger(service, sample, request(None).app, || None, &|_| {
+                        panic!("early display")
+                    })
+                    .unwrap();
+                }
+                assert!(c.queue.request.as_ref().unwrap().sample.focus.is_some());
+                c.queue.generation
+            };
+            let old = gesture(&mut c);
+            c.focus_current = |s, mode| {
+                assert!(s.focus.is_some());
+                assert_eq!(mode, SelectionTriggerMode::HoldModifierDrag);
+                true
+            };
+            let events = RefCell::new(Vec::new());
+            let emit = |e| events.borrow_mut().push(e);
+            c.update(Update::WaitingForCtrl(old, true), service, &emit)
+                .unwrap();
+            assert!(
+                matches!(events.take().as_slice(),[Display::WaitingForCtrl(id,Some(_))] if *id==old)
+            );
+            c.focus_current = |s, mode| {
+                assert!(s.focus.is_some());
+                assert_eq!(mode, SelectionTriggerMode::HoldModifierDrag);
+                false
+            };
+            let late = match kind {
+                0 => Update::Acquired(old, "stale".into()),
+                1 => Update::Finished(old, Err(AppError::Message("selection-empty"))),
+                _ => Update::WaitingForCtrl(old, true),
+            };
+            c.update(late, service, &emit).unwrap();
+            assert!(
+                matches!(events.take().as_slice(),[Display::WaitingForCtrl(id,None)] if *id==old)
+            );
+            assert!(c.queue.request.is_none());
+            let new = gesture(&mut c);
+            assert_ne!(new, old);
+            c.focus_current = |_, _| true;
+            c.update(Update::Acquired(new, "new".into()), service, &emit)
+                .unwrap();
+            assert!(
+                matches!(events.take().as_slice(), [Display::Busy(id,_,text,_,_)] if *id==new && text=="new")
+            );
+            c.shutdown().await;
+        }
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn read_timeout_notifies_once_while_cleanup_keeps_the_worker_alive() {
+    let (tx, mut updates) = mpsc::unbounded_channel();
+    let (start, deadline) = tokio::sync::oneshot::channel();
+    let (unlock, cleanup) = tokio::sync::oneshot::channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let worker = tokio::spawn(async move {
+        cleanup.await.unwrap();
+        Err(AppError::Message("selection-copy-missed"))
+    });
+    start.send(Instant::now()).unwrap();
+    let wait = queue::await_acquisition(worker, deadline, &token, &tx, 19);
+    tokio::pin!(wait);
+    tokio::select! {
+        _ = &mut wait => panic!("lost the cleanup worker"),
+        event = updates.recv() => assert!(matches!(event, Some(Update::Finished(19, Err(AppError::Message("selection-copy-missed")))))),
+        _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("UI was held up by cleanup"),
+    }
+    assert!(token.is_cancelled());
+    unlock.send(()).unwrap();
+    assert!(wait.await.unwrap().is_err());
+    assert!(updates.try_recv().is_err());
 }
