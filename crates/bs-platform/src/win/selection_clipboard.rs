@@ -398,6 +398,11 @@ struct Copied<L> {
     words: Vec<u16>,
 }
 
+enum CopyMode<'a> {
+    Direct,
+    Injected(&'a dyn Fn() -> bool),
+}
+
 // Don't hold the clipboard while waiting. A browser may first publish
 // other formats, or still have the clipboard open when the sequence moves.
 fn wait_text<L>(
@@ -407,17 +412,47 @@ fn wait_text<L>(
     sequence: impl Fn() -> u32,
     mut open: impl FnMut() -> Option<L>,
     mut read: impl FnMut(&L) -> Attempt<Vec<u16>>,
-    stage: &'static str,
+    mode: CopyMode<'_>,
 ) -> Result<Option<Copied<L>>> {
+    let stage = match mode {
+        CopyMode::Direct => "clipboard_direct_sequence",
+        CopyMode::Injected(_) => "clipboard_copy_sequence",
+    };
     let timer = selection_diag::Timer::start();
     let mut reason = "timeout";
-    while current() {
+    let mut active = true;
+    let mut first_open = None;
+    loop {
+        // Cancellation is sticky. Only an injected copy needs cleanup, and
+        // only for the remainder of its original COPY_WAIT.
+        active = active && current();
+        if !active && (matches!(mode, CopyMode::Direct) || Instant::now() >= deadline) {
+            break;
+        }
         let seq = sequence();
         if seq != 0 && seq != before {
             reason = "busy_timeout";
             if let Some(lock) = open() {
+                // A busy writer can still be publishing several formats.
+                let expected = *first_open.get_or_insert(seq);
                 let committed = sequence();
-                if committed != 0 && committed != before && current() {
+                if !active || !current() {
+                    let CopyMode::Injected(from_target) = mode else {
+                        break;
+                    };
+                    // Under the lock, reject another application's copy or
+                    // a newer write that arrived while we were waiting.
+                    if committed != expected || !from_target() {
+                        break;
+                    }
+                    timer.finish(stage, "stale");
+                    return Ok(Some(Copied {
+                        sequence: committed,
+                        open: lock,
+                        words: Vec::new(),
+                    }));
+                }
+                if committed != 0 && committed != before {
                     match read(&lock) {
                         Ok(words) if words.first() == Some(&0) => reason = "empty_format",
                         Ok(words) => {
@@ -435,6 +470,9 @@ fn wait_text<L>(
         }
         let now = Instant::now();
         if now >= deadline {
+            if !active || !current() {
+                break;
+            }
             let failure = match reason {
                 "timeout" => stage,
                 "busy_timeout" => "clipboard_open",
@@ -472,7 +510,7 @@ pub(super) fn direct(
         sequence,
         || Open::try_once(null_mut()),
         copy_words,
-        "clipboard_direct_sequence",
+        CopyMode::Direct,
     )?
     else {
         return Ok(None);
@@ -572,7 +610,9 @@ pub(super) fn copy(
         sequence,
         || Open::try_once(owner.0),
         copy_words,
-        "clipboard_copy_sequence",
+        CopyMode::Injected(&|| {
+            super::selection_apps::target(unsafe { GetClipboardOwner() }).pid == t.pid
+        }),
     )?
     else {
         return Ok(None);
@@ -612,7 +652,7 @@ pub(super) fn simulated_copy() -> Result<Option<String>> {
             }
             Ok(content.get().encode_utf16().chain([0]).collect())
         },
-        "clipboard_copy_sequence",
+        CopyMode::Injected(&|| true),
     )?
     .unwrap();
     let result = complete_copy(
@@ -656,7 +696,7 @@ mod tests {
                 (opens == 2).then_some(())
             },
             |_| Ok(vec![65, 0]),
-            "clipboard_copy_sequence",
+            CopyMode::Injected(&|| true),
         )
         .unwrap()
         .unwrap();
@@ -679,7 +719,7 @@ mod tests {
                 || seq,
                 || -> Option<()> { panic!("unexpected open") },
                 |_| unreachable!(),
-                "clipboard_copy_sequence",
+                CopyMode::Direct,
             );
             if current {
                 assert!(matches!(
@@ -689,6 +729,71 @@ mod tests {
             } else {
                 assert!(result.unwrap().is_none());
             }
+        }
+    }
+
+    #[test]
+    fn cancelled_injected_copy_restores_pending_write_without_returning_text() {
+        let content = Cell::new("original");
+        let snapshot = content.get();
+        let current = Cell::new(true);
+        let seq = Cell::new(10);
+        assert!(inject_copy(|_| 4).unwrap());
+        let copy = wait_text(
+            10,
+            Instant::now() + COPY_WAIT,
+            &|| current.get(),
+            || {
+                if !current.replace(false) && seq.get() == 10 {
+                    content.set("selection");
+                    seq.set(11);
+                }
+                seq.get()
+            },
+            || {
+                // The target still holds the clipboard for a second format.
+                if seq.get() == 11 {
+                    seq.set(12);
+                    return None;
+                }
+                Some(())
+            },
+            |_| panic!("cancelled selection must not be read"),
+            CopyMode::Injected(&|| true),
+        )
+        .unwrap()
+        .expect("pending copy must still be restored");
+        let result = complete_copy(
+            copy,
+            || seq.get(),
+            |_| {
+                assert_eq!(content.replace(snapshot), "selection");
+                Ok(())
+            },
+            || current.get(),
+        );
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(content.get(), "original");
+    }
+
+    #[test]
+    fn cancelled_injected_copy_leaves_unrelated_or_superseding_writes_alone() {
+        for (from_target, committed) in [(false, 11), (true, 12)] {
+            let seq = Cell::new(11);
+            let copy = wait_text(
+                10,
+                Instant::now() + COPY_WAIT,
+                &|| false,
+                || seq.get(),
+                || {
+                    seq.set(committed);
+                    Some(())
+                },
+                |_| unreachable!(),
+                CopyMode::Injected(&|| from_target),
+            )
+            .unwrap();
+            assert!(copy.is_none());
         }
     }
 
