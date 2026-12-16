@@ -350,6 +350,9 @@ fn produce_frames(
         // off-region animations can otherwise bypass the entire DXGI timeout.
         if !changed {
             queue.pace(started, Duration::from_millis(timeout.into()));
+        } else if backend == "gdi" {
+            // Cancellable GDI reads use zero timeout even during motion.
+            queue.pace(started, SAMPLE_INTERVAL);
         }
     }
 }
@@ -1150,6 +1153,35 @@ mod tests {
         assert_eq!(queue.inbox.lock().unwrap().coalesced, 5);
         assert!(!queue.recv().unwrap().final_frame);
         assert!(queue.recv().unwrap().final_frame);
+    }
+
+    #[test]
+    fn changed_gdi_frames_are_paced_until_finish_requests_an_immediate_capture() {
+        let queue = Queue::new(IntRect::new(0, 0, 40, 40));
+        let mut ticks = Vec::new();
+        produce_frames(
+            &queue,
+            false,
+            SessionGuard::default(),
+            |timeout, final_frame| {
+                ticks.push(Instant::now());
+                if ticks.len() == 4 {
+                    queue.request_finish();
+                }
+                assert_eq!(final_frame, ticks.len() == 5);
+                assert_eq!(timeout, if final_frame { 0 } else { 16 });
+                let frame = Arc::new(CapturedFrame {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![ticks.len() as u8; 4],
+                });
+                Ok((StreamCaptureFrame::Changed(frame), Instant::now(), "gdi"))
+            },
+        )
+        .unwrap();
+        assert_eq!(ticks.len(), 5);
+        assert!(ticks[3] - ticks[0] >= Duration::from_millis(45));
+        assert!(queue.inbox.lock().unwrap().terminal.is_some());
     }
 
     #[test]
