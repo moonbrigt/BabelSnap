@@ -9,6 +9,7 @@ ab_glyph = "0.2.32"
 base64 = "0.22"
 bs-core.workspace = true
 bs-ocr.workspace = true
+bs-platform.workspace = true
 bs-providers.workspace = true
 bs-storage.workspace = true
 font8x8 = "0.3"

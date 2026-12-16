@@ -48,6 +48,12 @@ impl ImageInput {
 /// Read one bounded snapshot for both the initial preview and the OCR request.
 pub fn read_image_file(path: &Path) -> AppResult<Vec<u8>> {
     use std::io::Read;
+    if !matches!(
+        extension(path).as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "bmp"
+    ) {
+        return Err(CoreError::InvalidImageFormat.into());
+    }
     const MAX_BYTES: u64 = 20 * 1024 * 1024;
     let file = std::fs::File::open(path).map_err(DocsError::from)?;
     let meta = file.metadata().map_err(DocsError::from)?;
@@ -62,13 +68,33 @@ pub fn read_image_file(path: &Path) -> AppResult<Vec<u8>> {
     Ok(bytes)
 }
 
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+// Reject invalid drops before adding a row. The queue rechecks the file
+// and enforces the same bound while staging, even if it changes on disk.
+pub(crate) fn check_document(path: &Path) -> Result<(), DocsError> {
+    if !matches!(extension(path).as_str(), "docx" | "pptx" | "xlsx" | "pdf") {
+        return Err(DocsError::DocumentFormat);
+    }
+    let meta = path.metadata()?;
+    if !meta.is_file() || !(1..=50 * 1024 * 1024).contains(&meta.len()) {
+        return Err(DocsError::DocumentSize);
+    }
+    Ok(())
+}
+
 pub enum IoCommand {
     TranslateImage(i32, ImageInput, DocumentRequest),
     CancelImage,
     SaveImage(ImageExport),
     SaveOriginal(String, bs_platform::CapturedFrame),
     SubmitDocument(i32, PathBuf, DocumentRequest),
-    CancelDocument(i32, Option<String>),
+    CancelDocument(i32),
 }
 
 pub enum IoUpdate {
@@ -78,6 +104,7 @@ pub enum IoUpdate {
 }
 
 pub enum IoEvent {
+    LanguagesSaved(String, String, bool),
     Image(i32, AppResult<Box<ImageOutcome>>),
     Document(i32, AppResult<DocumentJobProgress>),
 }
@@ -193,6 +220,10 @@ impl IoWork {
                 }
             }
             IoCommand::SubmitDocument(ticket, path, request) => {
+                // A repeated submit must not detach a running task or replace its token.
+                if self.documents.contains_key(&ticket) {
+                    return;
+                }
                 if self.documents.len() >= MAX_DOCUMENT_JOBS {
                     let _ = completed
                         .send(IoUpdate::Document(ticket, Err(DocsError::QueueFull.into())));
@@ -235,10 +266,8 @@ impl IoWork {
                 self.documents
                     .insert(ticket, Running { ticket, stop, task });
             }
-            IoCommand::CancelDocument(ticket, id) => {
-                if let Some(id) = id {
-                    service.cancel_document(&id);
-                }
+            IoCommand::CancelDocument(ticket) => {
+                // Staging and the queue share this token throughout the attempt.
                 if let Some(running) = self.documents.get(&ticket) {
                     running.stop.cancel();
                 }
@@ -404,6 +433,7 @@ impl AppService {
             .await?)
     }
 
+    #[cfg(test)]
     pub fn cancel_document(&self, job: &str) {
         if let Some(queue) = self.documents.get() {
             queue.cancel(job);

@@ -1,10 +1,9 @@
-use super::selection_apps::{still_foreground, target};
+use super::selection_apps::{class_name, focused_hwnd};
 use crate::{
     PlatformError, SELECTION_CLIPBOARD_TOO_LARGE, SelectionSample, SelectionTarget, selection_diag,
 };
 use std::{
     ptr::{null, null_mut},
-    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -14,10 +13,12 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 type Result<T> = std::result::Result<T, PlatformError>;
-const FORMAT_LIMIT: usize = 16 * 1024 * 1024;
-const FORMAT_COUNT_LIMIT: usize = 128;
-const SNAPSHOT_LIMIT: usize = 32 * 1024 * 1024;
-const GMEM_INVALID_HANDLE: u32 = 0x8000;
+type Attempt<T> = std::result::Result<T, &'static str>;
+
+const SNAPSHOT_LIMIT: usize = 256 * 1024 * 1024;
+const BACKUP_BUDGET: Duration = Duration::from_millis(500);
+const COPY_WAIT: Duration = Duration::from_millis(320);
+const POLL: Duration = Duration::from_millis(4);
 
 fn failed() -> PlatformError {
     PlatformError::Unavailable("无法安全读取或恢复剪贴板")
@@ -27,18 +28,21 @@ impl Open {
     fn try_once(hwnd: HWND) -> Option<Self> {
         (unsafe { OpenClipboard(hwnd) } != 0).then(|| Self)
     }
-    fn new(hwnd: HWND) -> Result<Self> {
-        Self::retry(hwnd, Duration::from_millis(200))
-    }
-    fn retry(hwnd: HWND, budget: Duration) -> Result<Self> {
-        let deadline = Instant::now() + budget;
-        while Instant::now() < deadline {
+    fn new(hwnd: HWND, current: &dyn Fn() -> bool) -> Result<Option<Self>> {
+        let timer = selection_diag::Timer::start();
+        let deadline = Instant::now() + COPY_WAIT;
+        while current() {
             if let Some(open) = Self::try_once(hwnd) {
-                return Ok(open);
+                return Ok(Some(open));
             }
-            thread::sleep(Duration::from_millis(5));
+            if Instant::now() >= deadline {
+                timer.finish("clipboard_open", "busy_timeout");
+                return Err(failed());
+            }
+            thread::sleep(POLL);
         }
-        Err(failed())
+        timer.finish("clipboard_open", "stale");
+        Ok(None)
     }
 }
 impl Drop for Open {
@@ -81,66 +85,48 @@ impl Drop for Owner {
         }
     }
 }
-struct Format(u32, HGLOBAL);
+struct Format(u32, HGLOBAL, BackupFormat);
 impl Format {
     fn allocate(fmt: u32, bytes: usize) -> Result<Self> {
         let data = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes) };
         if data.is_null() {
             Err(failed())
         } else {
-            Ok(Self(fmt, data))
+            Ok(Self(fmt, data, BackupFormat::Data))
         }
     }
 
     // Only borrow the source handle while the clipboard is open. Duplicate all
     // bytes (including embedded NULs) before disturbing the original owner.
-    fn duplicate(
-        fmt: u32,
-        role: FormatRole,
-        source: HGLOBAL,
-        total: &mut usize,
-    ) -> Result<Option<Self>> {
-        // Only known markers may legitimately advertise no rendered bytes.
-        if source.is_null() && role == FormatRole::Marker {
-            return Ok(None);
-        }
-        if source.is_null() || unsafe { GlobalFlags(source) } == GMEM_INVALID_HANDLE {
-            return Err(failed());
+    fn duplicate(fmt: u32, source: HGLOBAL, remaining: &mut usize) -> Attempt<Self> {
+        if source.is_null() {
+            return Err("data_unavailable");
         }
         let size = unsafe { GlobalSize(source) };
-        if size == 0 && role == FormatRole::Marker {
-            return Ok(None);
+        if size == 0 {
+            return Err("empty_format");
         }
-        reserve_bytes(total, size)?;
-        let copy = Self::allocate(fmt, size)?;
+        if size > *remaining {
+            return Err("snapshot_too_large");
+        }
+        let copy = Self::allocate(fmt, size).map_err(|_| "allocation_failed")?;
         unsafe {
             let src = GlobalLock(source);
             if src.is_null() {
-                return Err(failed());
+                return Err("lock_failed");
             }
             let dst = GlobalLock(copy.1);
-            if !dst.is_null() {
-                std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst.cast::<u8>(), size);
-                GlobalUnlock(copy.1);
-            }
-            GlobalUnlock(source);
             if dst.is_null() {
-                return Err(failed());
+                GlobalUnlock(source);
+                return Err("lock_failed");
             }
+            std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst.cast::<u8>(), size);
+            GlobalUnlock(copy.1);
+            GlobalUnlock(source);
         }
-        Ok(Some(copy))
+        *remaining -= size;
+        Ok(copy)
     }
-}
-
-fn reserve_bytes(total: &mut usize, size: usize) -> Result<()> {
-    if size == 0 {
-        return Err(failed());
-    }
-    if size > FORMAT_LIMIT || size > SNAPSHOT_LIMIT.saturating_sub(*total) {
-        return Err(PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE));
-    }
-    *total += size;
-    Ok(())
 }
 impl Drop for Format {
     fn drop(&mut self) {
@@ -151,28 +137,6 @@ impl Drop for Format {
         }
     }
 }
-fn is_hglobal_format(fmt: u32) -> bool {
-    matches!(
-        u16::try_from(fmt).ok(),
-        Some(
-            CF_TEXT
-                | CF_OEMTEXT
-                | CF_DIB
-                | CF_UNICODETEXT
-                | CF_HDROP
-                | CF_LOCALE
-                | CF_DIBV5
-                | CF_SYLK
-                | CF_DIF
-                | CF_TIFF
-                | CF_PENDATA
-                | CF_RIFF
-                | CF_WAVE
-                | CF_DSPTEXT
-                | CF_GDIOBJFIRST..=CF_GDIOBJLAST
-        ) | Some(0xC000..=0xFFFF)
-    )
-}
 
 fn registered_name(fmt: u32) -> Option<String> {
     let mut name = [0; 256];
@@ -180,74 +144,39 @@ fn registered_name(fmt: u32) -> Option<String> {
     (len > 0).then(|| String::from_utf16_lossy(&name[..len as usize]))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FormatRole {
-    Payload,
-    RichPayload,
+// Request only known byte buffers. In particular, don't ask OLE owners to
+// render private objects, or try to treat bitmap and metafile handles as bytes.
+enum BackupFormat {
+    Data,
     Metadata,
-    Marker,
 }
 
-// None means the live owner cannot be reconstructed by copying its handles.
-fn registered_role(name: &str) -> Option<FormatRole> {
-    Some(match name.to_ascii_lowercase().as_str() {
-        "dataobject" | "ole private data" => return None,
-        "excludeclipboardcontentfrommonitorprocessing"
-        | "canincludeinclipboardhistory"
-        | "canuploadtocloudclipboard"
-        | "clipboard viewer ignore"
-        | "chromium web custom mime data format" => FormatRole::Marker,
-        "preferred dropeffect"
-        | "object descriptor"
-        | "link source descriptor"
-        | "embed source"
-        | "embedded object"
-        | "link source"
-        | "ownerlink" => FormatRole::Metadata,
-        "html format" | "rich text format" | "png" => FormatRole::RichPayload,
-        _ => FormatRole::Payload,
-    })
-}
-
-// Classify the complete offer without triggering delayed rendering. Every
-// payload in the resulting plan must be duplicated or the copy is cancelled.
-fn preflight(ids: &[u32], name: impl Fn(u32) -> Option<String>) -> Result<Vec<(u32, FormatRole)>> {
-    let has_dib = ids.contains(&u32::from(CF_DIB)) || ids.contains(&u32::from(CF_DIBV5));
-    let mut needs_rich_payload = false;
-    let mut plan = Vec::with_capacity(ids.len());
-    for &fmt in ids {
-        let role = match u16::try_from(fmt).map_err(|_| failed())? {
-            CF_BITMAP | CF_PALETTE if has_dib => continue,
-            CF_ENHMETAFILE | CF_METAFILEPICT => {
-                needs_rich_payload = true;
-                continue;
-            }
-            CF_DIB | CF_DIBV5 => FormatRole::RichPayload,
-            CF_LOCALE => FormatRole::Metadata,
-            0xc000..=0xffff => {
-                let Some(role) = registered_role(&name(fmt).ok_or_else(failed)?) else {
-                    continue;
-                };
-                role
-            }
-            _ if is_hglobal_format(fmt) => FormatRole::Payload,
-            _ => return Err(failed()),
-        };
-        plan.push((fmt, role));
+fn backup_format(fmt: u32, name: &impl Fn(u32) -> Option<String>) -> Option<BackupFormat> {
+    use BackupFormat::{Data, Metadata};
+    match u16::try_from(fmt).ok()? {
+        CF_LOCALE => Some(Metadata),
+        CF_UNICODETEXT | CF_TEXT | CF_OEMTEXT | CF_HDROP | CF_DIB | CF_DIBV5 | CF_TIFF
+        | CF_SYLK | CF_DIF | CF_RIFF | CF_WAVE | CF_DSPTEXT => Some(Data),
+        0xc000..=0xffff => match name(fmt)?.to_ascii_lowercase().as_str() {
+            "preferred dropeffect" => Some(Metadata),
+            "html format"
+            | "text/html"
+            | "rich text format"
+            | "rtf"
+            | "text/rtf"
+            | "png"
+            | "image/png"
+            | "jfif"
+            | "uniformresourcelocatorw" => Some(Data),
+            _ => None,
+        },
+        _ => None,
     }
-    if !ids.is_empty()
-        && !plan.iter().any(|&(_, role)| {
-            role == FormatRole::RichPayload || (!needs_rich_payload && role == FormatRole::Payload)
-        })
-    {
-        return Err(failed());
-    }
-    Ok(plan)
 }
 
 struct Snapshot(Vec<Format>);
 impl Snapshot {
-    fn capture(_open: &Open) -> Result<Self> {
+    fn capture(_open: &Open) -> Attempt<Self> {
         let mut fmt = 0;
         let offered = std::iter::from_fn(|| unsafe {
             SetLastError(0);
@@ -255,65 +184,75 @@ impl Snapshot {
             if fmt != 0 {
                 Some(Ok(fmt))
             } else {
-                (GetLastError() != 0).then(|| Err(failed()))
+                (GetLastError() != 0).then_some(Err("enumeration_failed"))
             }
         });
         let start = Instant::now();
-        let mut snapshot = Self::collect(offered, registered_name, |fmt| {
-            if start.elapsed() >= Duration::from_millis(200) {
-                return Err(failed());
-            }
-            Ok(unsafe { GetClipboardData(fmt) })
-        })?;
-        if start.elapsed() >= Duration::from_millis(200) {
-            return Err(failed());
-        }
-        snapshot.exclude_history(|| unsafe {
-            RegisterClipboardFormatW(windows_sys::core::w!(
-                "ExcludeClipboardContentFromMonitorProcessing"
-            ))
-        })?;
-        Ok(snapshot)
+        Self::collect(
+            offered,
+            registered_name,
+            |id| unsafe { GetClipboardData(id) },
+            || start.elapsed(),
+            || unsafe {
+                RegisterClipboardFormatW(windows_sys::core::w!(
+                    "ExcludeClipboardContentFromMonitorProcessing"
+                ))
+            },
+        )
     }
 
-    // Only mark our own restore, never a direct user copy or an OCR write.
-    // Preallocate before SendInput and keep an originally empty clipboard empty.
-    fn exclude_history(&mut self, register: impl FnOnce() -> u32) -> Result<()> {
-        if !self.0.is_empty() {
-            let marker = register();
-            if marker == 0 {
-                return Err(failed());
-            }
-            if !self.0.iter().any(|f| f.0 == marker) {
-                self.0.push(Format::allocate(marker, size_of::<u32>())?);
-            }
-        }
-        Ok(())
-    }
     fn collect(
-        offered: impl IntoIterator<Item = Result<u32>>,
+        offered: impl IntoIterator<Item = Attempt<u32>>,
         name: impl Fn(u32) -> Option<String>,
-        mut data: impl FnMut(u32) -> Result<HGLOBAL>,
-    ) -> Result<Self> {
-        // Count every offered ID before asking the owner to render anything.
-        let mut ids = Vec::new();
+        mut data: impl FnMut(u32) -> HGLOBAL,
+        elapsed: impl Fn() -> Duration,
+        marker: impl FnOnce() -> u32,
+    ) -> Attempt<Self> {
+        let mut formats = Vec::new();
+        let mut remaining = SNAPSHOT_LIMIT;
+        let mut has_data = false;
+        let mut missing = None;
         for item in offered {
-            if ids.len() == FORMAT_COUNT_LIMIT {
-                return Err(PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE));
+            let fmt = item?;
+            missing.get_or_insert("no_payload");
+            let Some(kind) = backup_format(fmt, &name) else {
+                continue;
+            };
+            // A slow delayed renderer must not invalidate an existing backup.
+            if has_data && elapsed() >= BACKUP_BUDGET {
+                break;
             }
-            ids.push(item?);
+            match Format::duplicate(fmt, data(fmt), &mut remaining) {
+                Ok(mut copy) => {
+                    has_data |= matches!(kind, BackupFormat::Data);
+                    copy.2 = kind;
+                    formats.push(copy);
+                }
+                Err(reason @ ("snapshot_too_large" | "allocation_failed")) => return Err(reason),
+                Err(reason) => missing = Some(reason),
+            }
         }
-        let plan = preflight(&ids, name)?;
-        let mut formats = Vec::with_capacity(plan.len());
-        let mut bytes = 0;
-        for (fmt, role) in plan {
-            if let Some(copy) = Format::duplicate(fmt, role, data(fmt)?, &mut bytes)? {
-                formats.push(copy);
+        // Don't restore a nonempty clipboard as empty or metadata alone.
+        if has_data {
+            let id = marker();
+            if id == 0 {
+                return Err("marker_registration_failed");
             }
+            let mut marker =
+                Format::allocate(id, size_of::<u32>()).map_err(|_| "allocation_failed")?;
+            marker.2 = BackupFormat::Metadata;
+            formats.push(marker);
+        } else if let Some(reason) = missing {
+            return Err(reason);
         }
         Ok(Self(formats))
     }
-    fn restore(self, _open: &Open) -> Result<()> {
+
+    fn restore(self, open: &Open) -> Result<()> {
+        self.write(open).map_err(|_| failed())
+    }
+
+    fn write(self, _open: &Open) -> Attempt<()> {
         self.publish(
             || unsafe { EmptyClipboard() != 0 },
             |f| unsafe {
@@ -330,17 +269,26 @@ impl Snapshot {
         mut self,
         empty: impl FnOnce() -> bool,
         mut set: impl FnMut(&mut Format) -> bool,
-    ) -> Result<()> {
+    ) -> Attempt<()> {
         if !empty() {
-            return Err(failed());
+            return Err("empty_failed");
         }
         // SetClipboardData isn't transactional. Still publish every remaining
         // format on failure. Drop frees only the handles we didn't transfer.
-        let mut ok = true;
+        let mut restored = false;
+        let mut failed = false;
         for format in &mut self.0 {
-            ok &= set(format);
+            if set(format) {
+                restored |= matches!(format.2, BackupFormat::Data);
+            } else {
+                failed = true;
+            }
         }
-        if ok { Ok(()) } else { Err(failed()) }
+        match (failed, restored) {
+            (false, _) => Ok(()),
+            (true, true) => Err("partial"),
+            (true, false) => Err("set_data_failed"),
+        }
     }
 }
 pub fn sequence() -> u32 {
@@ -375,26 +323,17 @@ pub fn write_clipboard_if_unchanged(expected: u32, text: &str) -> Result<bool> {
     Ok(true)
 }
 
-fn owner_matches(_open: &Open, source: SelectionTarget) -> bool {
-    let owner = unsafe { GetClipboardOwner() };
-    let frame = unsafe { GetAncestor(owner, GA_ROOT) };
-    let visible = !frame.is_null() && unsafe { IsWindowVisible(frame) } != 0;
-    owned_by_source(source, target(owner).pid, visible.then_some(frame as isize))
-}
-
-fn owned_by_source(source: SelectionTarget, pid: u32, visible_frame: Option<isize>) -> bool {
-    // Hidden clipboard helpers are common. A visible sibling document, even
-    // within the same process, is never a valid source for this gesture.
-    source.pid != 0
-        && source.pid == pid
-        && visible_frame.is_none_or(|window| window == source.window)
-}
-
-// Observe competing physical copy shortcuts when the keyboard hook is active.
-// Do not install a hook in modes which do not use one.
-static USER_COPY: AtomicU64 = AtomicU64::new(0);
-pub(super) fn user_copy() {
-    USER_COPY.fetch_add(1, Ordering::SeqCst);
+fn key(vk: u16, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                ..Default::default()
+            },
+        },
+    }
 }
 
 fn inject_copy(mut send: impl FnMut(&[INPUT]) -> u32) -> Result<bool> {
@@ -422,219 +361,271 @@ fn inject_copy(mut send: impl FnMut(&[INPUT]) -> u32) -> Result<bool> {
         _ => Err(PlatformError::Unavailable(crate::SELECTION_COPY_MISSED)),
     }
 }
-fn read_text(_open: &Open) -> Option<String> {
+
+fn copy_words(_open: &Open) -> Attempt<Vec<u16>> {
     unsafe {
         let data = GetClipboardData(u32::from(CF_UNICODETEXT));
         if data.is_null() {
-            return None;
+            return Err("data_unavailable");
         }
         let n = GlobalSize(data) / 2;
-        if n == 0 || n > 8 * 1024 * 1024 {
-            return None;
+        if n == 0 {
+            return Err("empty_format");
+        }
+        if n > 8 * 1024 * 1024 {
+            return Err("text_too_large");
         }
         let ptr = GlobalLock(data);
         if ptr.is_null() {
-            return None;
+            return Err("lock_failed");
         }
-        let wide = std::slice::from_raw_parts(ptr.cast::<u16>(), n);
-        let text = wide
-            .iter()
-            .position(|&c| c == 0)
-            .and_then(|end| String::from_utf16(&wide[..end]).ok());
+        let words = std::slice::from_raw_parts(ptr.cast::<u16>(), n).to_vec();
         GlobalUnlock(data);
-        text.filter(|s| !s.trim().is_empty())
+        Ok(words)
     }
 }
-fn wait_change(
-    owner: HWND,
+
+fn decode_text(words: Vec<u16>) -> Option<String> {
+    let end = words.iter().position(|&c| c == 0)?;
+    String::from_utf16(&words[..end])
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
+struct Copied<L> {
+    sequence: u32,
+    open: L,
+    words: Vec<u16>,
+}
+
+// Don't hold the clipboard while waiting. A browser may first publish
+// other formats, or still have the clipboard open when the sequence moves.
+fn wait_text<L>(
     before: u32,
     deadline: Instant,
-    stopped: impl Fn() -> Option<&'static str>,
-) -> std::result::Result<(u32, Open), &'static str> {
-    while Instant::now() < deadline {
-        if let Some(reason) = stopped() {
-            return Err(reason);
-        }
-        if let Some(open) = Open::try_once(owner) {
-            // Observe the committed sequence. A writer can advance it several times
-            // while publishing its text, HTML and other formats under one lock.
-            let seq = sequence();
-            if seq != 0 && seq != before {
-                return Ok((seq, open));
-            }
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-    Err("timeout")
-}
-pub(super) fn direct_sequence(
-    sample: SelectionSample,
-    cancelled: &dyn Fn() -> bool,
-) -> Option<u32> {
+    current: &dyn Fn() -> bool,
+    sequence: impl Fn() -> u32,
+    mut open: impl FnMut() -> Option<L>,
+    mut read: impl FnMut(&L) -> Attempt<Vec<u16>>,
+    stage: &'static str,
+) -> Result<Option<Copied<L>>> {
     let timer = selection_diag::Timer::start();
-    if sample.clipboard_sequence == 0 {
-        timer.finish("clipboard_direct_sequence", "missing_sequence");
-        return None;
-    }
-    let change = wait_change(
-        null_mut(),
-        sample.clipboard_sequence,
-        sample.time + Duration::from_millis(350),
-        || {
-            if cancelled() {
-                Some("cancelled")
-            } else if !still_foreground(sample.target) {
-                Some("target_changed")
-            } else {
-                None
+    let mut reason = "timeout";
+    while current() {
+        let seq = sequence();
+        if seq != 0 && seq != before {
+            reason = "busy_timeout";
+            if let Some(lock) = open() {
+                let committed = sequence();
+                if committed != 0 && committed != before && current() {
+                    match read(&lock) {
+                        Ok(words) if words.first() == Some(&0) => reason = "empty_format",
+                        Ok(words) => {
+                            timer.finish(stage, "changed");
+                            return Ok(Some(Copied {
+                                sequence: committed,
+                                open: lock,
+                                words,
+                            }));
+                        }
+                        Err(error) => reason = error,
+                    }
+                }
             }
-        },
-    )
-    .map(|(seq, _)| seq);
-    timer.finish(
-        "clipboard_direct_sequence",
-        change.as_ref().map_or_else(|reason| *reason, |_| "changed"),
-    );
-    change.ok()
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let failure = match reason {
+                "timeout" => stage,
+                "busy_timeout" => "clipboard_open",
+                _ => "clipboard_read",
+            };
+            timer.finish(failure, reason);
+            return Err(PlatformError::Unavailable(crate::SELECTION_COPY_MISSED));
+        }
+        thread::sleep(POLL.min(deadline - now));
+    }
+    timer.finish(stage, "stale");
+    Ok(None)
 }
+
+fn skip<T>(stage: &'static str, reason: &'static str) -> Result<Option<T>> {
+    selection_diag::Timer::start().finish(stage, reason);
+    Ok(None)
+}
+
 pub(super) fn direct(
-    target: SelectionTarget,
-    seq: u32,
-    safe: &dyn Fn() -> Result<bool>,
+    sample: SelectionSample,
+    current: &dyn Fn() -> bool,
 ) -> Result<Option<String>> {
-    if !safe()? {
-        return Ok(None);
+    let deadline = sample.time + Duration::from_millis(350);
+    if sample.clipboard_sequence == 0 {
+        return skip("clipboard_direct_sequence", "missing_sequence");
     }
-    let open = Open::new(null_mut())?;
-    if sequence() != seq || !owner_matches(&open, target) || !safe()? {
-        selection_diag::Timer::start()
-            .finish("clipboard_direct_skip", "stale_or_unowned_or_unsafe");
-        return Ok(None);
+    if Instant::now() > deadline {
+        return skip("clipboard_direct_sequence", "timeout");
     }
-    let text = read_text(&open);
-    if sequence() != seq || !owner_matches(&open, target) {
-        return Ok(None);
-    }
-    drop(open);
-    if text.is_some() && !safe()? {
-        return Ok(None);
-    }
-    Ok(text)
-}
-fn key(vk: u16, up: bool) -> INPUT {
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
-                ..Default::default()
-            },
-        },
-    }
-}
-// Opening may have retried for long enough to outlive the request. Check
-// eligibility under the lock before even enumerating a delayed format.
-fn prepare_copy<L>(
-    open: impl FnOnce() -> Result<L>,
-    safe: impl FnOnce() -> Result<bool>,
-    sequence: impl FnOnce() -> u32,
-    capture: impl FnOnce(&L) -> Result<Snapshot>,
-) -> Result<Option<(Snapshot, u32)>> {
-    let lock = open()?;
-    if !safe()? {
-        return Ok(None);
-    }
-    let before = sequence();
-    if before == 0 {
-        return Ok(None);
-    }
-    Ok(Some((capture(&lock)?, before)))
-}
-
-fn complete_copy(
-    before: u32,
-    expected: u32,
-    current: impl Fn() -> (u32, bool),
-    foreground: impl Fn() -> bool,
-    read: impl FnOnce() -> Result<Option<String>>,
-    restore: impl FnOnce() -> Result<()>,
-) -> Result<Option<String>> {
-    if before == 0 || expected == 0 || expected == before || current() != (expected, true) {
-        return Ok(None);
-    }
-    // Losing focus revokes permission to read, not responsibility for
-    // restoring the clipboard while this exact copy is still current.
-    let text = if foreground() { read() } else { Ok(None) };
-    // A delayed renderer can change the sequence even under OpenClipboard.
-    // Recheck immediately before EmptyClipboard, including on cancellation.
-    if current() != (expected, true) {
-        return Ok(None);
-    }
-    restore()?;
-    text
-}
-
-pub(super) fn copy(t: SelectionTarget, safe: &dyn Fn() -> Result<bool>) -> Result<Option<String>> {
-    let owner = Owner::new()?;
-    let Some((snapshot, before)) =
-        prepare_copy(|| Open::new(owner.0), safe, sequence, Snapshot::capture)?
+    let Some(copy) = wait_text(
+        sample.clipboard_sequence,
+        deadline,
+        current,
+        sequence,
+        || Open::try_once(null_mut()),
+        copy_words,
+        "clipboard_direct_sequence",
+    )?
     else {
         return Ok(None);
     };
-    let user_copy = USER_COPY.load(Ordering::SeqCst);
-    if !safe()? || super::selection_text::conflicting_keys() || before != sequence() {
-        selection_diag::Timer::start().finish(
-            "clipboard_copy_skip",
-            "unsafe_or_sequence_changed_or_keys_down",
-        );
-        return Ok(None);
+    if !current() {
+        return skip("clipboard_direct_skip", "stale");
     }
-    let complete = inject_copy(|keys| unsafe {
-        SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as _)
-    })?;
-    // After injection, finish the transaction even if this request has been superseded.
-    let wait = selection_diag::Timer::start();
-    let (seq, open) = if let Ok(copy) = wait_change(
-        owner.0,
-        before,
-        Instant::now() + Duration::from_millis(500),
-        || None,
-    ) {
-        wait.finish("clipboard_copy_sequence", "changed");
-        copy
-    } else {
-        let seq = sequence();
-        if seq == 0 || seq == before {
-            wait.finish("clipboard_copy_sequence", "timeout");
-            return Err(PlatformError::Unavailable(crate::SELECTION_COPY_MISSED));
-        }
-        // Give a busy clipboard time to unlock while keeping the observed sequence.
-        wait.finish("clipboard_copy_sequence", "changed_while_busy");
-        (seq, Open::retry(owner.0, Duration::from_millis(1500))?)
-    };
-    if USER_COPY.load(Ordering::SeqCst) != user_copy {
-        return Err(PlatformError::Unavailable(crate::SELECTION_COPY_MISSED));
-    }
-    let text = complete_copy(
-        before,
-        seq,
-        || (sequence(), owner_matches(&open, t)),
-        || still_foreground(t),
-        || {
-            if complete && safe()? {
-                Ok(read_text(&open))
-            } else {
-                Ok(None)
-            }
-        },
-        || snapshot.restore(&open),
-    )?;
-    drop(open);
-    if text.is_some() && !safe()? {
-        return Ok(None);
+    drop(copy.open);
+    decode_selection(copy.words)
+}
+
+fn decode_selection(words: Vec<u16>) -> Result<Option<String>> {
+    let timer = selection_diag::Timer::start();
+    let text = decode_text(words);
+    if text.is_none() {
+        timer.finish("clipboard_read", "invalid_or_empty");
     }
     Ok(text)
+}
+
+fn complete_copy<L>(
+    copy: Copied<L>,
+    sequence: impl FnOnce() -> u32,
+    restore: impl FnOnce(&L) -> Attempt<()>,
+    current: impl FnOnce() -> bool,
+) -> Result<Option<String>> {
+    // Keep the same lock from GetClipboardData through EmptyClipboard.
+    // Delayed rendering can advance the sequence even under this lock.
+    let timer = selection_diag::Timer::start();
+    if sequence() == copy.sequence {
+        let result = restore(&copy.open);
+        timer.finish("clipboard_restore", result.err().unwrap_or("ok"));
+        if !matches!(result, Ok(()) | Err("partial")) {
+            return Err(failed());
+        }
+    } else {
+        timer.finish("clipboard_restore", "sequence_changed");
+    }
+    drop(copy.open);
+    if !current() {
+        return skip("clipboard_read", "stale");
+    }
+    decode_selection(copy.words)
+}
+
+pub(super) fn copy(
+    t: SelectionTarget,
+    current: impl Fn() -> bool,
+    started: impl FnOnce(Instant),
+) -> Result<Option<String>> {
+    let timer = selection_diag::Timer::start();
+    let owner = Owner::new().inspect_err(|_| timer.finish("clipboard_owner", "create_failed"))?;
+    let Some(open) = Open::new(owner.0, &current)? else {
+        return Ok(None);
+    };
+    if !current() {
+        return skip("clipboard_backup", "stale");
+    }
+    let timer = selection_diag::Timer::start();
+    let snapshot = Snapshot::capture(&open).map_err(|reason| {
+        timer.finish("clipboard_backup", reason);
+        if reason == "snapshot_too_large" {
+            PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE)
+        } else {
+            failed()
+        }
+    })?;
+    // Rendering the previous clipboard can itself advance its sequence.
+    let before = sequence();
+    drop(open);
+    timer.finish("clipboard_backup", "ok");
+    if super::selection_text::conflicting_keys() {
+        return skip("clipboard_copy_skip", "keys_down");
+    }
+    if super::selection_text::terminal_class(&class_name(focused_hwnd(t))) {
+        return skip("clipboard_copy_skip", "terminal");
+    }
+    if !current() {
+        return skip("clipboard_copy_skip", "stale");
+    }
+    if before == 0 || sequence() != before {
+        return skip("clipboard_copy_skip", "sequence_changed");
+    }
+
+    let timer = selection_diag::Timer::start();
+    let complete = inject_copy(|keys| unsafe {
+        SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as _)
+    })
+    .inspect_err(|_| timer.finish("clipboard_inject", "copy_missed"))?;
+    timer.finish("clipboard_inject", if complete { "ok" } else { "partial" });
+    let deadline = Instant::now() + COPY_WAIT;
+    started(deadline);
+    let Some(copy) = wait_text(
+        before,
+        deadline,
+        &current,
+        sequence,
+        || Open::try_once(owner.0),
+        copy_words,
+        "clipboard_copy_sequence",
+    )?
+    else {
+        return Ok(None);
+    };
+    complete_copy(
+        copy,
+        sequence,
+        |open| snapshot.write(open),
+        || complete && current(),
+    )
+}
+
+// Exercise the same key batch, sequence polling, read and restore without
+// sending keyboard events or opening the system clipboard.
+#[cfg(test)]
+pub(super) fn simulated_copy() -> Result<Option<String>> {
+    use std::cell::Cell;
+    let content = Cell::new("original");
+    let seq = Cell::new(41);
+    assert!(inject_copy(|keys| {
+        assert_eq!(keys.len(), 4);
+        assert_eq!(unsafe { keys[1].Anonymous.ki.wVk }, VK_C);
+        seq.set(42);
+        4
+    })?);
+    let copy = wait_text(
+        41,
+        Instant::now() + COPY_WAIT,
+        &|| true,
+        || seq.get(),
+        || Some(()),
+        |_| {
+            if seq.get() == 42 {
+                seq.set(45);
+                content.set("tweet");
+                return Err("data_unavailable");
+            }
+            Ok(content.get().encode_utf16().chain([0]).collect())
+        },
+        "clipboard_copy_sequence",
+    )?
+    .unwrap();
+    let result = complete_copy(
+        copy,
+        || seq.get(),
+        |_| {
+            content.set("original");
+            Ok(())
+        },
+        || true,
+    )?;
+    assert_eq!(content.get(), "original");
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -643,19 +634,90 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
-    fn snapshot_formats_include_rich_text_and_skip_non_hglobal_formats() {
-        for fmt in [CF_UNICODETEXT, CF_HDROP, CF_DIBV5, 0xC000, 0xFFFF] {
-            assert!(is_hglobal_format(u32::from(fmt)), "{fmt:#x}");
+    fn decode_only_terminated_nonempty_utf16_after_unlocking() {
+        assert_eq!(decode_text(vec![65, 0, 66]).as_deref(), Some("A"));
+        for words in [vec![65], vec![32, 0], vec![0xd800, 0], vec![0]] {
+            assert_eq!(decode_text(words), None);
         }
-        for fmt in [
-            CF_BITMAP,
-            CF_METAFILEPICT,
-            CF_PALETTE,
-            CF_ENHMETAFILE,
-            0x0080,
-            0xBFFF,
+    }
+
+    #[test]
+    fn busy_writer_can_finish_several_updates_before_read() {
+        let seq = Cell::new(11);
+        let mut opens = 0;
+        let copy = wait_text(
+            10,
+            Instant::now() + COPY_WAIT,
+            &|| true,
+            || seq.get(),
+            || {
+                opens += 1;
+                seq.set(seq.get() + 1);
+                (opens == 2).then_some(())
+            },
+            |_| Ok(vec![65, 0]),
+            "clipboard_copy_sequence",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(copy.sequence, 13);
+        assert_eq!(
+            complete_copy(copy, || 13, |_| Ok(()), || true)
+                .unwrap()
+                .as_deref(),
+            Some("A")
+        );
+    }
+
+    #[test]
+    fn unchanged_or_cancelled_request_does_not_open_clipboard() {
+        for (current, seq) in [(true, 10), (false, 11)] {
+            let result = wait_text(
+                10,
+                Instant::now(),
+                &|| current,
+                || seq,
+                || -> Option<()> { panic!("unexpected open") },
+                |_| unreachable!(),
+                "clipboard_copy_sequence",
+            );
+            if current {
+                assert!(matches!(
+                    result,
+                    Err(PlatformError::Unavailable(crate::SELECTION_COPY_MISSED))
+                ));
+            } else {
+                assert!(result.unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn restore_only_the_sequence_read_even_if_request_has_since_been_cancelled() {
+        for (seq, current, restore) in [
+            (3, true, true),
+            (3, false, true),
+            (4, true, false),
+            (4, false, false),
         ] {
-            assert!(!is_hglobal_format(u32::from(fmt)), "{fmt:#x}");
+            let restored = Cell::new(false);
+            let copy = Copied {
+                sequence: 3,
+                open: (),
+                words: vec![65, 0],
+            };
+            let result = complete_copy(
+                copy,
+                || seq,
+                |_| {
+                    restored.set(true);
+                    Ok(())
+                },
+                || current,
+            )
+            .unwrap();
+            assert_eq!(restored.get(), restore);
+            assert_eq!(result.as_deref(), current.then_some("A"));
         }
     }
 
@@ -696,239 +758,10 @@ mod tests {
         )
     }
 
-    fn offered(ids: &[u16]) -> impl Iterator<Item = Result<u32>> {
+    fn offered(ids: &[u16]) -> impl Iterator<Item = Attempt<u32>> {
         ids.iter().map(|&id| Ok(u32::from(id)))
     }
 
-    #[test]
-    fn exotic_or_metadata_only_clipboards_cannot_be_replaced() {
-        let metadata = Format::allocate(0, 4).unwrap();
-        for ids in [
-            &[CF_ENHMETAFILE][..],
-            &[CF_ENHMETAFILE, CF_METAFILEPICT],
-            &[CF_BITMAP, CF_PALETTE],
-            &[DATA_OBJECT, OLE_PRIVATE],
-            &[CF_LOCALE],
-            &[DATA_OBJECT, OLE_PRIVATE, CF_LOCALE],
-            &[EXCLUDE, DROP_EFFECT, DELAYED],
-            &[CF_ENHMETAFILE, HISTORY, SYNC],
-            &[DELAYED],
-        ] {
-            let result = Snapshot::collect(offered(ids), mock_name, |fmt| match fmt as u16 {
-                CF_LOCALE | EXCLUDE | DROP_EFFECT | HISTORY | SYNC => Ok(metadata.1),
-                DELAYED => Ok(null_mut()),
-                _ => panic!("requested an owner-dependent format"),
-            });
-            assert!(
-                matches!(result, Err(PlatformError::Unavailable(_))),
-                "{ids:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn invalid_offers_are_rejected_before_requesting_any_delayed_rendering() {
-        for ids in [
-            &[CF_UNICODETEXT, CF_OWNERDISPLAY][..],
-            &[CF_UNICODETEXT, CF_PRIVATEFIRST],
-            &[CF_UNICODETEXT, CF_BITMAP],
-            &[PNG, CF_PALETTE],
-            &[CF_BITMAP, HTML],
-            &[CF_ENHMETAFILE, CF_UNICODETEXT],
-            &[CF_UNICODETEXT, CF_METAFILEPICT],
-            &[DATA_OBJECT, OLE_PRIVATE, DESCRIPTOR, CF_ENHMETAFILE],
-        ] {
-            let mut requests = 0;
-            let result = Snapshot::collect(offered(ids), mock_name, |_| {
-                requests += 1;
-                Ok(null_mut())
-            });
-            assert!(result.is_err(), "{ids:?}");
-            assert_eq!(requests, 0, "{ids:?}");
-        }
-        assert!(
-            Snapshot::collect(offered(&[CF_TEXT, CUSTOM]), |_| None, |_| unreachable!()).is_err()
-        );
-    }
-
-    #[test]
-    fn ole_descriptors_are_not_standalone_payloads() {
-        for name in [
-            "Object Descriptor",
-            "Link Source Descriptor",
-            "Embed Source",
-            "Embedded Object",
-            "Link Source",
-            "OwnerLink",
-        ] {
-            let result = Snapshot::collect(
-                offered(&[CF_LOCALE, DESCRIPTOR]),
-                |_| Some(name.into()),
-                |_| panic!("no independent payload for {name}"),
-            );
-            assert!(result.is_err(), "{name}");
-        }
-    }
-
-    #[test]
-    fn registered_payloads_are_required_even_with_plain_text_available() {
-        let text = Format::allocate(u32::from(CF_UNICODETEXT), 4).unwrap();
-        let empty = Format::allocate(0, 0).unwrap();
-        for id in [HTML, MIME_HTML, RTF, PNG, CUSTOM, DROP_EFFECT, DESCRIPTOR] {
-            for missing in [null_mut(), empty.1] {
-                let result = Snapshot::collect(offered(&[CF_UNICODETEXT, id]), mock_name, |fmt| {
-                    Ok(if fmt == text.0 { text.1 } else { missing })
-                });
-                assert!(result.is_err(), "missing format {id:#x}");
-            }
-        }
-    }
-
-    #[test]
-    fn missing_standard_data_or_enumeration_error_aborts_even_with_a_text_preview() {
-        let text = Format::allocate(0, 4).unwrap();
-        for id in [CF_DIB, CF_HDROP, CF_UNICODETEXT] {
-            let result = Snapshot::collect(offered(&[CF_TEXT, id]), mock_name, |fmt| {
-                Ok(if fmt == u32::from(CF_TEXT) {
-                    text.1
-                } else {
-                    null_mut()
-                })
-            });
-            assert!(result.is_err());
-        }
-        assert!(
-            Snapshot::collect(
-                [Ok(u32::from(CF_TEXT)), Err(failed())],
-                mock_name,
-                |_| unreachable!()
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn empty_registered_markers_can_be_skipped_only_with_a_real_payload() {
-        let marker = Format::allocate(u32::from(DELAYED), 0).unwrap();
-        let text = Format::allocate(u32::from(CF_UNICODETEXT), 4).unwrap();
-        for handle in [null_mut(), marker.1] {
-            let data = |fmt| Ok(if fmt == text.0 { text.1 } else { handle });
-            for id in [DELAYED, HISTORY, SYNC, EXCLUDE, CHROMIUM_MARKER] {
-                for ids in [
-                    [DATA_OBJECT, id, CF_UNICODETEXT],
-                    [CF_UNICODETEXT, id, OLE_PRIVATE],
-                ] {
-                    let snapshot = Snapshot::collect(offered(&ids), mock_name, data).unwrap();
-                    assert_eq!(snapshot.0.len(), 1);
-                    assert_eq!(snapshot.0[0].0, text.0);
-                }
-                assert!(Snapshot::collect(offered(&[id]), mock_name, data).is_err());
-            }
-        }
-    }
-
-    #[test]
-    fn cancelled_while_opening_never_inspects_the_clipboard() {
-        let active = Cell::new(true);
-        let result = prepare_copy(
-            || {
-                active.set(false);
-                Ok(())
-            },
-            || Ok(active.get()),
-            || panic!("queried clipboard after cancellation"),
-            |_| panic!("triggered delayed rendering after cancellation"),
-        );
-        assert!(result.unwrap().is_none());
-        assert!(matches!(
-            prepare_copy(
-                || Ok(()),
-                || Err(PlatformError::SelectionProtected),
-                || panic!("queried protected clipboard"),
-                |_| panic!("read protected clipboard"),
-            ),
-            Err(PlatformError::SelectionProtected)
-        ));
-    }
-
-    #[test]
-    fn foreground_switch_after_copy_restores_snapshot_without_reading_text() {
-        let clipboard = Cell::new("original");
-        let snapshot = clipboard.replace("temporary selection");
-        let result = complete_copy(
-            41,
-            42,
-            || (42, true),
-            || false,
-            || panic!("read from a background selection"),
-            || {
-                clipboard.set(snapshot);
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert!(result.is_none());
-        assert_eq!(clipboard.get(), "original");
-    }
-
-    #[test]
-    fn clipboard_restores_the_same_copy_even_when_reading_is_blocked() {
-        for read in [
-            Ok(Some("selection".into())),
-            Ok(None),
-            Err(PlatformError::SelectionProtected),
-        ] {
-            let restored = Cell::new(false);
-            let expected = read.is_ok();
-            let result = complete_copy(
-                41,
-                42,
-                || (42, true),
-                || true,
-                || read,
-                || {
-                    restored.set(true);
-                    Ok(())
-                },
-            );
-            assert!(restored.get());
-            assert_eq!(result.is_ok(), expected);
-        }
-    }
-
-    #[test]
-    fn clipboard_preserves_newer_sequence_without_reading_or_restoring() {
-        assert!(
-            complete_copy(
-                41,
-                42,
-                || (43, true),
-                || true,
-                || panic!("read another copy"),
-                || panic!("overwrote another copy")
-            )
-            .unwrap()
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn clipboard_leaves_a_different_owners_copy_unread_and_untouched() {
-        assert!(
-            complete_copy(
-                41,
-                42,
-                || (42, false),
-                || true,
-                || panic!("read another process's clipboard text"),
-                || panic!("overwrote another process's clipboard text")
-            )
-            .unwrap()
-            .is_none()
-        );
-    }
-
-    // Local allocations and mock publication only. Never open the system clipboard.
     fn round_trip(ids: &[u16], entries: &[(u16, &[u8])]) {
         let sources: Vec<_> = entries
             .iter()
@@ -943,17 +776,24 @@ mod tests {
                 source
             })
             .collect();
-        let mut snapshot = Snapshot::collect(offered(ids), mock_name, |fmt| {
-            Ok(sources
-                .iter()
-                .find(|source| source.0 == fmt)
-                .expect("must not request a GDI or live OLE handle")
-                .1)
-        })
+        let snapshot = Snapshot::collect(
+            offered(ids),
+            mock_name,
+            |fmt| {
+                if fmt == u32::from(MIME_HTML) {
+                    return null_mut(); // unreadable auxiliary representation
+                }
+                sources
+                    .iter()
+                    .find(|source| source.0 == fmt)
+                    .expect("must not request a GDI, OLE or unknown format")
+                    .1
+            },
+            || Duration::from_millis(222),
+            || u32::from(EXCLUDE),
+        )
         .unwrap();
         drop(sources);
-        snapshot.exclude_history(|| u32::from(EXCLUDE)).unwrap();
-        snapshot.exclude_history(|| u32::from(EXCLUDE)).unwrap();
         let empty = Cell::new(false);
         let mut expected = entries.iter().copied().chain([(EXCLUDE, &[0u8; 4][..])]);
         snapshot
@@ -1020,22 +860,23 @@ mod tests {
     }
 
     #[test]
-    fn vector_views_require_a_preserved_rich_document_or_image() {
-        for rich in [HTML, RTF, PNG, CF_DIB, CF_DIBV5] {
-            round_trip(
-                &[CF_ENHMETAFILE, CF_UNICODETEXT, rich, CF_METAFILEPICT],
-                &[(CF_UNICODETEXT, b"A\0\0\0"), (rich, b"rich\0payload")],
-            );
-        }
-    }
-
-    #[test]
     fn explorer_copy_restores_paths_and_drop_effect() {
         round_trip(
             &[DATA_OBJECT, CF_HDROP, DROP_EFFECT, OLE_PRIVATE],
             &[
                 (CF_HDROP, b"\x14\0\0\0a\0\0\0b\0\0\0\0\0"),
                 (DROP_EFFECT, b"\x01\0\0\0"),
+            ],
+        );
+    }
+
+    #[test]
+    fn explorer_cut_restores_move_intent_with_the_file_list() {
+        round_trip(
+            &[CF_HDROP, DROP_EFFECT],
+            &[
+                (CF_HDROP, b"\x14\0\0\0a\0\0\0\0\0"),
+                (DROP_EFFECT, &2u32.to_le_bytes()),
             ],
         );
     }
@@ -1052,6 +893,9 @@ mod tests {
                 RTF,
                 PNG,
                 CUSTOM,
+                MIME_HTML,
+                CHROMIUM_MARKER,
+                EXCLUDE,
                 CF_ENHMETAFILE,
             ],
             &[
@@ -1061,100 +905,110 @@ mod tests {
                 (CF_DIB, b"\x28\0\0\0\x80\xff"),
                 (RTF, b"{\\rtf1 AB}\0"),
                 (PNG, b"\x89PNG\r\n\x1a\n"),
-                (CUSTOM, b"\0\xff\0\xfe"),
             ],
         );
     }
 
     #[test]
-    fn empty_clipboard_stays_empty_without_a_history_marker() {
-        let empty = Cell::new(true);
-        let mut snapshot = Snapshot::collect([], mock_name, |_| unreachable!()).unwrap();
-        snapshot
-            .exclude_history(|| panic!("empty must stay empty"))
-            .unwrap();
-        assert!(
-            snapshot
-                .publish(|| empty.replace(false), |_| unreachable!())
-                .is_ok()
-        );
-        assert!(!empty.get());
+    fn soft_budget_keeps_slow_first_image_and_stops_further_rendering() {
+        let source = Format::allocate(CF_DIB.into(), 8).unwrap();
+        let saved = Snapshot::collect(
+            offered(&[CF_DIB, PNG]),
+            mock_name,
+            |fmt| {
+                assert_eq!(fmt, u32::from(CF_DIB));
+                source.1
+            },
+            || BACKUP_BUDGET,
+            || u32::from(EXCLUDE),
+        )
+        .unwrap();
+        assert_eq!(saved.0.len(), 2);
     }
 
     #[test]
-    fn snapshot_limits_are_checked_before_allocating_or_injecting() {
-        let mut total = 0;
-        for size in [0, FORMAT_LIMIT + 1, usize::MAX] {
-            assert!(reserve_bytes(&mut total, size).is_err());
-            assert_eq!(total, 0);
-        }
-        reserve_bytes(&mut total, FORMAT_LIMIT).unwrap();
-        reserve_bytes(&mut total, SNAPSHOT_LIMIT - FORMAT_LIMIT).unwrap();
-        assert!(reserve_bytes(&mut total, 1).is_err());
-        let many = (0..=FORMAT_COUNT_LIMIT).map(|_| Ok(u32::from(CF_BITMAP)));
-        assert!(matches!(
-            Snapshot::collect(many, mock_name, |_| unreachable!()),
-            Err(PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE))
-        ));
+    fn empty_clipboard_needs_no_history_marker() {
+        let saved = Snapshot::collect(
+            offered(&[]),
+            mock_name,
+            |_| unreachable!(),
+            || Duration::ZERO,
+            || unreachable!(),
+        )
+        .unwrap();
+        assert!(saved.0.is_empty());
     }
 
     #[test]
-    fn oversized_dib_or_aggregate_is_never_treated_as_an_optional_format() {
-        let large = Format::allocate(0, FORMAT_LIMIT + 1).unwrap();
-        let full = Format::allocate(0, FORMAT_LIMIT).unwrap();
-        let text = Format::allocate(0, 4).unwrap();
-        for (ids, image) in [
-            (&[CF_TEXT, CF_BITMAP, CF_DIB][..], large.1),
-            (&[CF_TEXT, 0xc103], large.1),
-            (&[CF_TEXT, CF_DIB, CF_DIBV5], full.1),
-        ] {
-            let result = Snapshot::collect(offered(ids), mock_name, |fmt| {
-                Ok(if fmt == u32::from(CF_TEXT) {
-                    text.1
+    fn metadata_alone_cannot_replace_an_unreadable_payload() {
+        let metadata = Format::allocate(CF_LOCALE.into(), 4).unwrap();
+        let saved = Snapshot::collect(
+            offered(&[CF_LOCALE, CF_UNICODETEXT, OLE_PRIVATE]),
+            mock_name,
+            |id| {
+                if id == u32::from(CF_LOCALE) {
+                    metadata.1
                 } else {
-                    image
-                })
-            });
-            assert!(matches!(
-                result,
-                Err(PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE))
-            ));
-        }
+                    null_mut()
+                }
+            },
+            || BACKUP_BUDGET,
+            || unreachable!(),
+        );
+        assert!(matches!(saved, Err("data_unavailable")));
     }
 
     #[test]
-    fn blocked_copy_and_late_render_never_publish_stale_text_or_overwrite_a_new_copy() {
-        for (before, expected) in [(42, 42), (0, 42), (42, 0)] {
-            assert!(
-                complete_copy(
-                    before,
-                    expected,
-                    || (expected, true),
-                    || true,
-                    || panic!("read pre-existing text"),
-                    || panic!("restored without a copy")
-                )
-                .unwrap()
-                .is_none()
+    fn huge_buffers_are_rejected_before_allocation() {
+        const { assert!(SNAPSHOT_LIMIT >= 2 * 3840 * 2160 * 4 + 32 * 1024 * 1024) };
+        let source = Format::allocate(CF_DIB.into(), 16).unwrap();
+        let mut left = 8;
+        assert!(matches!(
+            Format::duplicate(CF_DIB.into(), source.1, &mut left),
+            Err("snapshot_too_large")
+        ));
+        assert_eq!(left, 8);
+    }
+
+    #[test]
+    fn auxiliary_restore_failure_does_not_discard_text_or_skip_the_marker() {
+        for text_restored in [true, false] {
+            let mut marker = Format::allocate(EXCLUDE.into(), 4).unwrap();
+            marker.2 = BackupFormat::Metadata;
+            let snapshot = Snapshot(vec![
+                Format::allocate(CF_UNICODETEXT.into(), 4).unwrap(),
+                Format::allocate(HTML.into(), 4).unwrap(),
+                marker,
+            ]);
+            let mut attempted = Vec::new();
+            let result = complete_copy(
+                Copied {
+                    sequence: 42,
+                    open: (),
+                    words: vec![65, 0],
+                },
+                || 42,
+                |_| {
+                    snapshot.publish(
+                        || true,
+                        |f| {
+                            attempted.push(f.0 as u16);
+                            match f.0 as u16 {
+                                CF_UNICODETEXT => text_restored,
+                                EXCLUDE => true,
+                                _ => false,
+                            }
+                        },
+                    )
+                },
+                || true,
             );
-        }
-        for replacement in [(43, true), (42, false)] {
-            let current = Cell::new((42, true));
-            assert!(
-                complete_copy(
-                    41,
-                    42,
-                    || current.get(),
-                    || true,
-                    || {
-                        current.set(replacement);
-                        Ok(Some("stale".into()))
-                    },
-                    || panic!("lost concurrent edit")
-                )
-                .unwrap()
-                .is_none()
-            );
+            assert_eq!(attempted, [CF_UNICODETEXT, HTML, EXCLUDE]);
+            if text_restored {
+                assert_eq!(result.unwrap().as_deref(), Some("A"));
+            } else {
+                assert!(result.is_err());
+            }
         }
     }
 
@@ -1163,6 +1017,7 @@ mod tests {
         for sent in 0..=4 {
             let mut batches = Vec::new();
             let result = inject_copy(|keys| {
+                assert!(keys.iter().all(|key| unsafe { key.Anonymous.ki.time == 0 }));
                 batches.push(keys.len());
                 if batches.len() == 1 {
                     sent
@@ -1187,13 +1042,5 @@ mod tests {
                 _ => assert!(result.unwrap()),
             }
         }
-        let source = SelectionTarget {
-            window: 12,
-            pid: 56,
-        };
-        assert!(owned_by_source(source, 56, Some(12)));
-        assert!(owned_by_source(source, 56, None));
-        assert!(!owned_by_source(source, 56, Some(13)));
-        assert!(!owned_by_source(source, 57, None));
     }
 }

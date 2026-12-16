@@ -1,5 +1,7 @@
 #[path = "scroll_anchors.rs"]
 mod anchors;
+#[path = "scroll_video.rs"]
+mod video;
 #[path = "scroll_viewport.rs"]
 mod viewport;
 use super::IntRect;
@@ -44,7 +46,7 @@ impl<'a> FrameView<'a> {
     pub(super) fn rows(self) -> impl Iterator<Item = &'a [u8]> {
         (0..self.height as usize).map(move |y| self.row(y))
     }
-    fn row(self, y: usize) -> &'a [u8] {
+    pub(super) fn row(self, y: usize) -> &'a [u8] {
         &self.pixels[y * self.stride..y * self.stride + self.width as usize * 4]
     }
     fn subview(self, rect: IntRect) -> Self {
@@ -64,12 +66,6 @@ impl<'a> FrameView<'a> {
         };
         let gray = (77 * u32::from(r) + 150 * u32::from(p[1]) + 29 * u32::from(b) + 128) >> 8;
         ((gray * u32::from(p[3]) + 127) / 255) as u8
-    }
-    fn luminance(self) -> Vec<u8> {
-        self.rows()
-            .flat_map(|row| row.as_chunks::<4>().0)
-            .map(|p| self.gray(p))
-            .collect()
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -145,14 +141,71 @@ impl Score {
 const MIN_OVERLAP: usize = 16;
 const SHORT_OVERLAP_END: usize = 24;
 
-struct Pair {
-    a: Vec<u8>,
-    b: Vec<u8>,
+// Only the locked live viewport reuses these buffers. Recovery anchors
+// and wider candidate viewports always have private scratch space.
+type Projection = Vec<[i32; 6]>;
+
+#[derive(Debug, Default)]
+pub(super) struct LumaCache {
+    pixels: [Vec<u8>; 2],
+    projections: [Vec<Projection>; 2],
+    exact_excluded: bool,
+}
+
+impl LumaCache {
+    pub(super) fn begin(&mut self, exact_excluded: bool) {
+        self.exact_excluded = exact_excluded;
+        self.pixels[1].clear();
+        self.projections[1].clear();
+    }
+
+    pub(super) fn next_anchor(&mut self) {
+        self.pixels[0].clear();
+        self.projections[0].clear();
+    }
+
+    pub(super) fn accepted(&mut self, same_viewport: bool) {
+        if !same_viewport {
+            self.begin(false);
+        }
+        self.pixels.swap(0, 1);
+        self.projections.swap(0, 1);
+    }
+
+    fn pair(
+        &mut self,
+        previous: FrameView<'_>,
+        next: FrameView<'_>,
+        span: Range<usize>,
+    ) -> Pair<'_> {
+        for (frame, pixels) in [previous, next].into_iter().zip(&mut self.pixels) {
+            if pixels.is_empty() {
+                pixels.reserve(frame.width as usize * frame.height as usize);
+                for row in frame.rows() {
+                    pixels.extend(row.as_chunks::<4>().0.iter().map(|p| frame.gray(p)));
+                }
+            }
+        }
+        Pair {
+            a: &self.pixels[0],
+            b: &self.pixels[1],
+            w: previous.width as usize,
+            h: previous.height as usize,
+            span,
+            projections: &mut self.projections,
+        }
+    }
+}
+
+struct Pair<'a> {
+    a: &'a [u8],
+    b: &'a [u8],
+    projections: &'a mut [Vec<Projection>; 2],
     w: usize,
     h: usize,
     span: Range<usize>,
 }
-impl Pair {
+impl Pair<'_> {
     fn bands(&self) -> impl Iterator<Item = Range<usize>> + '_ {
         let w = self.span.len();
         let count = match w {
@@ -184,6 +237,47 @@ impl Pair {
             }
         }
         true
+    }
+
+    // A playing tile can defeat exact hashes and a whole-frame comparison.
+    // Demand detailed zero-shift matches around a single localized change.
+    fn stationary_surround(&self, body: &Range<usize>) -> bool {
+        if self.span.len() < 128 || body.len() < 96 {
+            return false;
+        }
+        let cell = |r: &Range<usize>, i| r.start + r.len() * i / 4..r.start + r.len() * (i + 1) / 4;
+        let (mut left, mut right, mut top) = (4, 0, 4);
+        let mut stable = 0;
+        for y in 0..4 {
+            for x in 0..4 {
+                let (cols, rows) = (cell(&self.span, x), cell(body, y));
+                let score = self.score(&cols, &rows, 0, 0, (24, 24));
+                if score.is_some_and(|s| {
+                    !s.smooth && s.correlation >= 0.985 && s.error <= 8. && s.inliers >= 0.95
+                }) {
+                    stable += 1;
+                    continue;
+                }
+                // Flat cells cannot vote. A newly blank region still counts as damage.
+                if score.is_none()
+                    && rows.step_by(4).all(|row| {
+                        cols.clone().step_by(4).all(|col| {
+                            let i = row * self.w + col;
+                            self.a[i].abs_diff(self.b[i]) <= 8
+                        })
+                    })
+                {
+                    continue;
+                }
+                left = left.min(x);
+                right = right.max(x);
+                top = top.min(y);
+                if right - left > 1 || y - top > 1 {
+                    return false;
+                }
+            }
+        }
+        stable >= 8
     }
 
     fn verifies_overlap(&self, body: &Range<usize>, dy: i32) -> bool {
@@ -263,29 +357,30 @@ impl Pair {
         }
         range
     }
-    fn project(&self, data: &[u8], band: &Range<usize>, body: &Range<usize>) -> Vec<[i32; 6]> {
-        body.clone()
-            .map(|y| {
-                let mut row = [0; 6];
-                for cell in 0..3 {
-                    let start = band.start + band.len() * cell / 3;
-                    let end = band.start + band.len() * (cell + 1) / 3;
-                    let taps = (end - start).min(48);
-                    for j in 0..taps {
-                        let x = start + sample(j, taps, end - start);
-                        let v = i32::from(data[y * self.w + x]);
-                        row[cell * 2] += v;
-                        row[cell * 2 + 1] += 2
-                            * (i32::from(data[(y + 1).min(body.end - 1) * self.w + x]) - v).abs()
-                            + (i32::from(data[y * self.w + (x + 1).min(end - 1)]) - v).abs();
-                    }
-                    for value in &mut row[cell * 2..cell * 2 + 2] {
-                        *value = *value * 4 / taps.max(1) as i32;
-                    }
+    fn project(w: usize, data: &[u8], band: &Range<usize>, body: &Range<usize>) -> Projection {
+        let mut rows = vec![[0; 6]; body.len()];
+        for cell in 0..3 {
+            let start = band.start + band.len() * cell / 3;
+            let end = band.start + band.len() * (cell + 1) / 3;
+            let taps = (end - start).min(32);
+            let cols: Vec<_> = (0..taps)
+                .map(|j| start + sample(j, taps, end - start))
+                .collect();
+            for (y, row) in body.clone().zip(&mut rows) {
+                let line = &data[y * w..][..w];
+                let below = &data[(y + 1).min(body.end - 1) * w..][..w];
+                let (mut sum, mut edges) = (0, 0);
+                for &x in &cols {
+                    let v = line[x];
+                    sum += i32::from(v);
+                    edges += 2 * i32::from(below[x].abs_diff(v))
+                        + i32::from(line[(x + 1).min(end - 1)].abs_diff(v));
                 }
-                row
-            })
-            .collect()
+                row[cell * 2] = sum * 4 / taps.max(1) as i32;
+                row[cell * 2 + 1] = edges * 4 / taps.max(1) as i32;
+            }
+        }
+        rows
     }
     fn score(
         &self,
@@ -344,38 +439,71 @@ impl Pair {
     }
     fn band_peak(
         &self,
+        index: usize,
         band: &Range<usize>,
         body: &Range<usize>,
         max: i32,
     ) -> Option<(i32, Score)> {
-        let a = self.project(&self.a, band, body);
-        let b = self.project(&self.b, band, body);
-        let mut coarse: Vec<_> = (-max..=max)
-            .map(|dy| {
-                let rows = body.len() - dy.unsigned_abs() as usize - 1;
-                let samples = rows.min(48);
-                let (mut intensity, mut edges) = (Totals::default(), Totals::default());
-                let (start_a, start_b) = (dy.max(0) as usize, (-dy).max(0) as usize);
-                let (mut varied_a, mut varied_b) = (false, false);
-                for i in 0..samples {
-                    let y = sample(i, samples, rows);
-                    let p = a[y + start_a];
-                    let q = b[y + start_b];
-                    varied_a |= p != a[start_a];
-                    varied_b |= q != b[start_b];
-                    for j in (0..6).step_by(2) {
-                        intensity.add(p[j], q[j]);
-                        edges.add(p[j + 1], q[j + 1]);
-                    }
+        let a = &self.projections[0][index];
+        let b = &self.projections[1][index];
+        let correlation = |dy: i32| {
+            let rows = body.len() - dy.unsigned_abs() as usize - 1;
+            let samples = rows.min(48);
+            let (mut intensity, mut edges) = (Totals::default(), Totals::default());
+            let (start_a, start_b) = (dy.max(0) as usize, (-dy).max(0) as usize);
+            let (mut varied_a, mut varied_b) = (false, false);
+            for i in 0..samples {
+                let y = sample(i, samples, rows);
+                let p = a[y + start_a];
+                let q = b[y + start_b];
+                varied_a |= p != a[start_a];
+                varied_b |= q != b[start_b];
+                for j in (0..6).step_by(2) {
+                    intensity.add(p[j], q[j]);
+                    edges.add(p[j + 1], q[j + 1]);
                 }
-                // Vertical stripes can score 1 at every offset that excludes
-                // the moving rows, exhausting all refinement slots.
-                if !varied_a || !varied_b {
-                    return f64::NEG_INFINITY;
+            }
+            // Vertical stripes can score 1 at every offset that excludes
+            // the moving rows, exhausting all refinement slots.
+            if !varied_a || !varied_b {
+                return f64::NEG_INFINITY;
+            }
+            0.7 * edges.correlation() + 0.3 * intensity.correlation()
+        };
+        // Rank four-pixel intervals cheaply, retaining every phase so that
+        // even isolated one-row features can nominate an integer offset.
+        let mut coarse = vec![f64::NEG_INFINITY; 2 * max as usize + 1];
+        if max > 256 {
+            let mut candidates = Vec::new();
+            for start in (-max..=max).step_by(4) {
+                let cost = (start..=(start + 3).min(max))
+                    .map(|dy| {
+                        let rows = body.len() - dy.unsigned_abs() as usize - 1;
+                        let (i, j) = (dy.max(0) as usize, (-dy).max(0) as usize);
+                        (0..12)
+                            .map(|k| {
+                                let y = sample(k, 12, rows);
+                                let (p, q) = (&a[i + y], &b[j + y]);
+                                (0..6).map(|j| p[j].abs_diff(q[j])).sum::<u32>()
+                            })
+                            .sum::<u32>()
+                    })
+                    .min()
+                    .unwrap();
+                candidates.push((cost, start));
+            }
+            // A repeated pattern must not tie-break by scroll direction.
+            let limit = candidates.select_nth_unstable(15).1.0;
+            for (_, start) in candidates.into_iter().filter(|(cost, _)| *cost <= limit) {
+                for dy in (start - 2).max(-max)..=(start + 5).min(max) {
+                    coarse[(dy + max) as usize] = correlation(dy);
                 }
-                0.7 * edges.correlation() + 0.3 * intensity.correlation()
-            })
-            .collect();
+            }
+        } else {
+            for dy in -max..=max {
+                coarse[(dy + max) as usize] = correlation(dy);
+            }
+        }
         let mut refined = Vec::new();
         for _ in 0..8 {
             let (peak, &v) = coarse
@@ -394,6 +522,10 @@ impl Pair {
             {
                 let dy = j as i32 - max;
                 if score.is_finite()
+                    && (max <= 256
+                        || !self
+                            .score(band, body, dy, 0, (16, 12))
+                            .is_some_and(|s| s.correlation < 0.3 && s.error > 16.))
                     && let Some(s) = self.score(band, body, dy, 0, (72, 48))
                 {
                     refined.push((dy, s))
@@ -406,6 +538,30 @@ impl Pair {
         if !best.reliable() {
             return None;
         }
+        // A uniform brightness shift preserves all edges. Periodic pages can
+        // have more tied peaks than the shortlist holds, so require a unique
+        // pixel-level match before resolving such a tie.
+        if max > 256 && best.correlation >= 0.9999 && best.error <= 8. {
+            let mut exact = (-max..=max).filter(|&d| {
+                let (i, j) = (d.max(0) as usize, (-d).max(0) as usize);
+                let len = body.len() - i - j;
+                if !(0..8).all(|k| {
+                    let y = sample(k, 8, len - 1);
+                    [1, 3, 5].into_iter().all(|x| a[i + y][x] == b[j + y][x])
+                }) {
+                    return false;
+                }
+                let delta =
+                    |x| i16::from(self.a[x + i * self.w]) - i16::from(self.b[x + j * self.w]);
+                let tint = delta(body.start * self.w + band.start);
+                tint.abs() <= 8
+                    && (body.start..body.start + len)
+                        .all(|y| band.clone().all(|x| delta(y * self.w + x) == tint))
+            });
+            if let Some(winner) = exact.next() {
+                return (winner == dy && exact.next().is_none()).then_some((dy, best));
+            }
+        }
         if let Some((_, r)) = refined.iter().find(|(other, _)| dy.abs_diff(*other) > 1)
             && r.reliable()
             && best.quality() - r.quality() < 0.04
@@ -415,24 +571,35 @@ impl Pair {
         }
         Some((dy, best))
     }
-    fn displacement(&self, body: &Range<usize>) -> Option<(i32, f32)> {
+    fn displacement(&mut self, body: &Range<usize>) -> Option<(i32, f32)> {
         let minimum = (body.len() / 6).clamp(MIN_OVERLAP, 96);
         let max = body.len().checked_sub(minimum)? as i32;
-        let bands: Vec<_> = self
-            .bands()
-            .filter(|band| {
+        let bands: Vec<_> = self.bands().collect();
+        for (data, projected) in [self.a, self.b].into_iter().zip(&mut *self.projections) {
+            if projected.is_empty() {
+                projected.extend(
+                    bands
+                        .iter()
+                        .map(|band| Self::project(self.w, data, band, body)),
+                );
+            }
+        }
+        let bands: Vec<_> = bands
+            .into_iter()
+            .enumerate()
+            .filter(|(_, band)| {
                 let varies = |data: &[u8]| {
                     let row = |y: usize| &data[y * self.w + band.start..y * self.w + band.end];
                     body.clone().any(|y| row(y) != row(body.start))
                 };
-                varies(&self.a) && varies(&self.b)
+                varies(self.a) && varies(self.b)
             })
             .collect();
         let needed = votes(bands.len());
         let mut peaks = Vec::new();
         let mut remaining = bands.into_iter();
-        while let Some(band) = remaining.next() {
-            if let Some((dy, s)) = self.band_peak(&band, body, max) {
+        while let Some((index, band)) = remaining.next() {
+            if let Some((dy, s)) = self.band_peak(index, &band, body, max) {
                 peaks.push((dy, s, band))
             }
             if peaks.len() + remaining.len() < needed {
@@ -455,9 +622,6 @@ impl Pair {
             let (nb, sb) = rank(b);
             na.cmp(&nb).then_with(|| sa.total_cmp(&sb))
         })?;
-        if dy == 0 {
-            return None;
-        }
         let (mut verified, mut shifted, mut sum) = (0, 0, 0.);
         for (other, _, band) in peaks {
             if dy.abs_diff(other) > 1 {
@@ -541,7 +705,7 @@ impl Pair {
             })
         };
         let (a, b) = (dy.max(0) as usize, (-dy).max(0) as usize);
-        matches(&self.a, &self.b, a, b) || matches(&self.b, &self.a, b, a)
+        matches(self.a, self.b, a, b) || matches(self.b, self.a, b, a)
     }
 
     // A sharper 16–23 row peak cannot rule out a longer, softer rollback.
@@ -577,8 +741,205 @@ pub(super) enum AnchorConflict {
 }
 type Alignment<T> = Result<(ScrollMatchOutcome, Option<T>), AnchorConflict>;
 
+#[derive(Debug, Default)]
+pub(super) struct SignatureCache {
+    rect: Option<IntRect>,
+    previous: anchors::Signatures,
+    current: anchors::Signatures,
+}
+
+impl SignatureCache {
+    pub(super) fn accepted(&mut self, rect: IntRect, frame: FrameView<'_>) {
+        if self.rect == Some(rect) && frame.format == PixelFormat::Rgba {
+            std::mem::swap(&mut self.previous, &mut self.current);
+        } else {
+            self.rect = None;
+        }
+    }
+}
+
+pub(super) enum FastMatch {
+    Aligned(ScrollMatchOutcome, Option<IntRect>),
+    Distant,
+    Fallback,
+}
+
 pub struct ScrollMatcher;
 impl ScrollMatcher {
+    // A sparse projection can propose the first dense pane. Inspect every
+    // excluded row and rail before using it. Sparse pages fall back to the
+    // original projection, including its one-pixel margin recovery.
+    fn dense_viewport(a: FrameView<'_>, b: FrameView<'_>) -> Option<IntRect> {
+        let (w, h) = (a.width as usize, a.height as usize);
+        if w < 144 || h < 96 || a.format != b.format {
+            return None;
+        }
+        let mut counts = vec![0u8; w];
+        for j in 0..32 {
+            let y = sample(j, 32, h);
+            let p = a.row(y).as_chunks::<4>().0;
+            let q = b.row(y).as_chunks::<4>().0;
+            for ((v, l), r) in counts.iter_mut().zip(p).zip(q) {
+                *v += u8::from(l != r);
+            }
+        }
+        let active = |&v: &u8| v >= 8;
+        let left = counts.iter().position(active)?;
+        let right = counts.iter().rposition(active)? + 1;
+        if right - left < 144 || counts[left..right].iter().any(|&v| v < 4) {
+            return None;
+        }
+        let bytes = left * 4..right * 4;
+        let changed = |&y: &usize| a.row(y)[bytes.clone()] != b.row(y)[bytes.clone()];
+        let top = (0..h).find(changed)?;
+        let bottom = (0..h).rfind(changed)? + 1;
+        if bottom - top < 96 {
+            return None;
+        }
+        // Do not swallow a sparse moving margin as a rail. The only
+        // permitted changes here are isolated solid, inset badges.
+        for range in [0..left, right..w] {
+            if range.is_empty() {
+                continue;
+            }
+            let mut damage = 0;
+            let bytes = range.start * 4..range.end * 4;
+            for y in top..bottom {
+                let p = &a.row(y)[bytes.clone()];
+                let q = &b.row(y)[bytes.clone()];
+                if p == q {
+                    continue;
+                }
+                damage += 1;
+                if damage * 10 > bottom - top || !anchors::inset_badge(p, q) {
+                    return None;
+                }
+            }
+        }
+        Some(viewport::rect(left..right, top..bottom))
+    }
+
+    // A column with >5% contradictory shifted pixels cannot be promoted
+    // by extend_motion or extend_top. Stop once every column is excluded.
+    fn fixed_rails(above: FrameView<'_>, below: FrameView<'_>, r: IntRect, dy: usize) -> bool {
+        let top = r.y as usize;
+        let overlap = r.height as usize - dy;
+        for range in [0..r.x as usize, r.right() as usize..above.width as usize] {
+            if range.is_empty() {
+                continue;
+            }
+            let needed = overlap / 20 + 1;
+            let mut counts = vec![0usize; range.len()];
+            for y in top..top + (needed * 2).min(overlap) {
+                let p = &above.row(y + dy).as_chunks::<4>().0[range.clone()];
+                let q = &below.row(y).as_chunks::<4>().0[range.clone()];
+                for ((n, a), b) in counts.iter_mut().zip(p).zip(q) {
+                    *n += usize::from(above.gray(a).abs_diff(below.gray(b)) > 2);
+                }
+            }
+            if counts.iter().any(|&n| n < needed) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn cropped_reverse(above: FrameView<'_>, below: FrameView<'_>, rect: IntRect) -> bool {
+        if rect.height == above.height as i32 || above.format != below.format {
+            return false;
+        }
+        let full = IntRect::new(rect.x, 0, rect.width, above.height as i32);
+        anchors::reverse_overlap(above.subview(full), below.subview(full))
+    }
+
+    pub(super) fn fast_match(
+        previous: FrameView<'_>,
+        next: FrameView<'_>,
+        known: Option<IntRect>,
+        cache: &mut SignatureCache,
+    ) -> FastMatch {
+        if previous.format != next.format {
+            return FastMatch::Fallback;
+        }
+        let Some(r) = known.or_else(|| Self::dense_viewport(previous, next)) else {
+            return FastMatch::Fallback;
+        };
+        let (a, b) = (previous.subview(r), next.subview(r));
+        if a.rows().eq(b.rows()) {
+            return FastMatch::Aligned(ScrollMatchOutcome::Stationary, None);
+        }
+        if cache.rect != Some(r) {
+            cache.previous.read(a);
+            cache.rect = Some(r);
+        }
+        cache.current.read(b);
+        let result = match anchors::probe(a, b, &cache.previous, &cache.current) {
+            anchors::Probe::Found(outcome) => outcome,
+            anchors::Probe::Distant if known.is_some() => {
+                return if anchors::idle_decorations(a, b) {
+                    FastMatch::Aligned(ScrollMatchOutcome::Stationary, None)
+                } else {
+                    FastMatch::Distant
+                };
+            }
+            _ => return FastMatch::Fallback,
+        };
+        let ScrollMatchOutcome::Matched {
+            shift_px,
+            seam_in_prev,
+            seam_in_next,
+            ..
+        } = result
+        else {
+            return FastMatch::Fallback;
+        };
+        let (above, below) = if seam_in_prev > seam_in_next {
+            (previous, next)
+        } else {
+            (next, previous)
+        };
+        let dy = shift_px as usize;
+        let mut rect = r;
+        if known.is_none() {
+            // Quiet or low-contrast margins can hide the opposite direction.
+            // Use the full restoration check unless both edges contradict it.
+            let cols = r.x as usize * 4..r.right() as usize * 4;
+            let boundary = |y: usize| {
+                let p = &above.row(y + dy)[cols.clone()];
+                let q = &below.row(y)[cols.clone()];
+                p.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(q.as_chunks::<4>().0)
+                    .filter(|(l, r)| above.gray(l).abs_diff(below.gray(r)) > 2)
+                    .take(2)
+                    .count()
+                    >= 2
+            };
+            if Self::cropped_reverse(above, below, r)
+                || (r.y > 0 && !boundary(r.y as usize - 1))
+                || (r.bottom() < previous.height as i32 && !boundary(r.bottom() as usize - dy))
+            {
+                return FastMatch::Fallback;
+            }
+        }
+        if !Self::fixed_rails(above, below, r, dy) {
+            rect = if known.is_some() {
+                viewport::extend_motion(above, below, r, dy)
+            } else {
+                viewport::extend(above, below, r, dy)
+            };
+            if seam_in_prev < seam_in_next {
+                rect = Self::extend_top(above, below, rect, dy);
+            }
+            if known.is_none() && rect != r {
+                return FastMatch::Fallback;
+            }
+        }
+        let (outcome, viewport) = Self::translate(result, r.y as u32, rect);
+        FastMatch::Aligned(outcome, viewport)
+    }
+
     // Mirror the downward clear-corner check at the committed top. Require a
     // solid old rectangle, matching borders and newly revealed texture.
     pub(super) fn cleared_top_corner(
@@ -638,6 +999,12 @@ impl ScrollMatcher {
         None
     }
 
+    pub(super) fn edge_badge(a: &[u8], b: &[u8]) -> bool {
+        anchors::edge_badge(a, b)
+    }
+    pub(super) fn detailed_view(frame: FrameView<'_>, r: IntRect) -> bool {
+        anchors::has_detail(frame.subview(r).rows())
+    }
     pub(super) fn only_indicator_changed(
         previous: FrameView<'_>,
         next: FrameView<'_>,
@@ -647,12 +1014,23 @@ impl ScrollMatcher {
     }
 
     pub fn match_frames(previous: FrameView<'_>, next: FrameView<'_>) -> ScrollMatchOutcome {
-        Self::match_regions(previous, next, None).map_or(ScrollMatchOutcome::NoOverlap, |m| m.0)
+        if previous.width == next.width
+            && previous.height == next.height
+            && previous.is_valid()
+            && next.is_valid()
+            && let FastMatch::Aligned(result, _) =
+                Self::fast_match(previous, next, None, &mut SignatureCache::default())
+        {
+            return result;
+        }
+        Self::match_regions(previous, next, None, &mut LumaCache::default())
+            .map_or(ScrollMatchOutcome::NoOverlap, |m| m.0)
     }
     pub(super) fn match_regions(
         previous: FrameView<'_>,
         next: FrameView<'_>,
         known: Option<IntRect>,
+        cache: &mut LumaCache,
     ) -> Alignment<IntRect> {
         use ScrollMatchOutcome::*;
         if previous.width != next.width
@@ -672,10 +1050,25 @@ impl ScrollMatcher {
         } else {
             (w / 25).clamp(4, 8)..w - (w / 8).clamp(16, 26)
         };
+        // Before inferring chrome from motion, check the entire selection.
+        // At rest the player itself can be the only "moving viewport".
+        let r = known.unwrap_or(IntRect::new(0, 0, w as i32, h as i32));
+        let (a, b) = (previous.subview(r), next.subview(r));
+        if let Some(result) = video::align(a, b) {
+            return Ok(Self::translate(result, r.y as u32, r));
+        }
         if let Some(r) = known {
-            let result = match Self::match_viewport(previous, next, r, true) {
+            let inner = if r.width as usize == w {
+                span.clone()
+            } else {
+                0..r.width as usize
+            };
+            if video::unrelated(a, b, &inner) {
+                return Ok((NoOverlap, None));
+            }
+            let result = match Self::match_viewport(previous, next, r, Some(cache)) {
                 Err(AnchorConflict::DisputedColumns) if r.width as usize == w => {
-                    return Self::upward_scrollbar_match(previous, next, r);
+                    return Self::scrollbar_match(previous, next, r);
                 }
                 other => other?,
             };
@@ -690,6 +1083,7 @@ impl ScrollMatcher {
                     next.subview(r),
                     span,
                     Some(0..r.height as usize),
+                    &mut LumaCache::default(),
                 )?;
                 return Ok(Self::translate(result, r.y as u32, r));
             }
@@ -703,7 +1097,7 @@ impl ScrollMatcher {
                         previous,
                         next,
                         IntRect::new(left, r.y, right - left, r.height),
-                        true,
+                        Some(&mut LumaCache::default()),
                     );
                 }
             }
@@ -714,12 +1108,13 @@ impl ScrollMatcher {
                 || (r.right() as usize) < span.end
                 || (r.height as usize) < h)
         {
-            let result = Self::match_viewport(previous, next, r, false)?;
+            let result = Self::match_viewport(previous, next, r, None)?;
             if matches!(result.0, Matched { .. }) {
                 return Ok(result);
             }
         }
-        let (result, body) = Self::match_band(previous, next, span, None)?;
+        let (result, body) =
+            Self::match_band(previous, next, span, None, &mut LumaCache::default())?;
         Ok((result, body.map(|body| viewport::rect(0..w, body))))
     }
 
@@ -753,7 +1148,7 @@ impl ScrollMatcher {
         Some((track, thumb, start..end))
     }
 
-    fn upward_scrollbar_match(
+    fn scrollbar_match(
         previous: FrameView<'_>,
         next: FrameView<'_>,
         r: IntRect,
@@ -770,27 +1165,12 @@ impl ScrollMatcher {
         let Some((next_track, next_thumb, new)) = Self::scrollbar(b, right) else {
             return Err(conflict);
         };
-        if track != next_track
-            || thumb != next_thumb
-            || old.len() != new.len()
-            || new.start > old.start
-        {
+        if track != next_track || thumb != next_thumb || old.len() != new.len() {
             return Err(conflict);
         }
-        // A document marker can look exactly like a thumb. If the adjacent
-        // body and marker together support downward motion, do not strip it.
-        if let Some((
-            ScrollMatchOutcome::Matched {
-                seam_in_prev,
-                seam_in_next,
-                ..
-            },
-            _,
-        )) = anchors::exact(a, b, &(w / 2..w), Some(&(0..h)))?
-            && seam_in_prev > seam_in_next
-        {
-            return Err(conflict);
-        }
+        // A document marker can look exactly like a thumb. Never strip
+        // evidence of a competing displacement, in either direction.
+        let marker = anchors::exact(a, b, &(w / 2..w), Some(&(0..h)))?;
         let Some((
             outcome @ ScrollMatchOutcome::Matched {
                 seam_in_prev,
@@ -804,12 +1184,18 @@ impl ScrollMatcher {
             return Err(conflict);
         };
         let dy = shift_px as usize;
-        if seam_in_prev >= seam_in_next || h - dy < SHORT_OVERLAP_END || old.start - new.start >= dy
+        let down = seam_in_prev > seam_in_next;
+        if h - dy < SHORT_OVERLAP_END
+            || old.start.abs_diff(new.start) >= dy
+            || (old.start != new.start && (new.start > old.start) != down)
+            || matches!(marker,Some((ScrollMatchOutcome::Matched{seam_in_prev:p,seam_in_next:q,..},_))
+                if p as i32-q as i32!=seam_in_prev as i32-seam_in_next as i32)
         {
             return Err(conflict);
         }
+        let (upper, lower) = if down { (a, b) } else { (b, a) };
         let mut changed = 0;
-        for (old, new) in a.rows().zip(b.rows().skip(dy)) {
+        for (old, new) in upper.rows().skip(dy).zip(lower.rows()) {
             if old != new {
                 changed += 1;
                 if changed * 4 > h - dy || old[..right * 4] != new[..right * 4] {
@@ -885,14 +1271,16 @@ impl ScrollMatcher {
         previous: FrameView<'_>,
         next: FrameView<'_>,
         rect: IntRect,
-        locked: bool,
+        cache: Option<&mut LumaCache>,
     ) -> Alignment<IntRect> {
         use ScrollMatchOutcome::*;
+        let locked = cache.is_some();
         let (result, _) = Self::match_band(
             previous.subview(rect),
             next.subview(rect),
             0..rect.width as usize,
             Some(0..rect.height as usize),
+            cache.unwrap_or(&mut LumaCache::default()),
         )?;
         let Matched {
             shift_px,
@@ -908,6 +1296,10 @@ impl ScrollMatcher {
         } else {
             (next, previous)
         };
+        // The full matcher can independently propose the same cropped pane.
+        if !locked && Self::cropped_reverse(above, below, rect) {
+            return Err(AnchorConflict::MultipleOffsets);
+        }
         let mut viewport = if locked {
             viewport::extend_motion(above, below, rect, shift_px as usize)
         } else {
@@ -915,6 +1307,29 @@ impl ScrollMatcher {
         };
         if seam_in_prev < seam_in_next {
             viewport = Self::extend_top(above, below, viewport, shift_px as usize);
+        }
+        if !locked && viewport.height > rect.height {
+            // A textured fixed bar may coincide with the incoming page
+            // on the very first wheel. Only restore quiet margins here.
+            let bytes = rect.x as usize * 4..rect.right() as usize * 4;
+            let fixed = |rows: Range<i32>| {
+                rows.len() >= 4
+                    && rows.into_iter().all(|y| {
+                        let line = &previous.row(y as usize)[bytes.clone()];
+                        line == &next.row(y as usize)[bytes.clone()] && anchors::detailed(line)
+                    })
+            };
+            let top = if fixed(viewport.y..rect.y) {
+                rect.y
+            } else {
+                viewport.y
+            };
+            let bottom = if fixed(rect.bottom()..viewport.bottom()) {
+                rect.bottom()
+            } else {
+                viewport.bottom()
+            };
+            viewport = IntRect::new(viewport.x, top, viewport.width, bottom - top);
         }
         if !locked && viewport != rect {
             // A cropped search may have excluded an entire reverse overlap.
@@ -924,6 +1339,7 @@ impl ScrollMatcher {
                 next.subview(viewport),
                 0..viewport.width as usize,
                 Some(0..viewport.height as usize),
+                &mut LumaCache::default(),
             )?;
             if !matches!(verified, Matched { seam_in_prev: a, seam_in_next: b, .. }
                 if a as i64 - b as i64 == seam_in_prev as i64 - seam_in_next as i64)
@@ -966,16 +1382,14 @@ impl ScrollMatcher {
         next: FrameView<'_>,
         span: Range<usize>,
         known: Option<Range<usize>>,
+        cache: &mut LumaCache,
     ) -> Alignment<Range<usize>> {
         use ScrollMatchOutcome::*;
-        let luminance_pair = || Pair {
-            a: previous.luminance(),
-            b: next.luminance(),
-            w: previous.width as usize,
-            h: previous.height as usize,
-            span: span.clone(),
-        };
-        if let Some(result) = anchors::exact(previous, next, &span, known.as_ref())? {
+        // Distant means shortlist ruled out every complete exact band on
+        // this locked viewport, for both signs down to MIN_OVERLAP.
+        if !cache.exact_excluded
+            && let Some(result) = anchors::exact(previous, next, &span, known.as_ref())?
+        {
             // Exact row hashes cannot disprove a longer, antialiased match.
             // Keep the normal exact path free of luminance allocations.
             if let (
@@ -988,7 +1402,8 @@ impl ScrollMatcher {
                 Some(body),
             ) = &result
                 && body.len() - (*shift_px as usize) < SHORT_OVERLAP_END
-                && luminance_pair()
+                && cache
+                    .pair(previous, next, span)
                     .competing_overlap(body, *seam_in_prev as i32 - *seam_in_next as i32)
             {
                 return Err(AnchorConflict::MultipleOffsets);
@@ -998,14 +1413,25 @@ impl ScrollMatcher {
                 _ => Ok(result),
             };
         }
-        let mut pair = luminance_pair();
-        if pair.stationary(known.as_ref().unwrap_or(&(0..pair.h))) {
+        let mut pair = cache.pair(previous, next, span);
+        let region = known.clone().unwrap_or(0..pair.h);
+        if pair.stationary(&region) || pair.stationary_surround(&region) {
             return Ok((Stationary, None));
         }
         let mut body = known.clone().unwrap_or_else(|| pair.body());
         let Some((displacement, score)) = pair.displacement(&body) else {
             return Ok((NoOverlap, None));
         };
+        if displacement == 0 {
+            return Ok((
+                if score >= 0.95 && pair.verifies_overlap(&body, 0) {
+                    Stationary
+                } else {
+                    NoOverlap
+                },
+                None,
+            ));
+        }
         let dy = displacement.unsigned_abs() as usize;
         if displacement < 0 {
             std::mem::swap(&mut pair.a, &mut pair.b);

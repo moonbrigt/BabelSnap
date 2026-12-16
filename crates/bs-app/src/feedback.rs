@@ -62,10 +62,6 @@ pub(crate) fn notice(code: &str, english: bool) -> &'static str {
             "未取得可翻译的选区，请重新划选",
             "No readable text was selected. Select the text again.",
         ),
-        "selection-protected" => (
-            "密码输入框中的选区受到保护",
-            "Selections in password fields are protected.",
-        ),
         "selection-clipboard-too-large" => (
             bs_platform::SELECTION_CLIPBOARD_TOO_LARGE,
             "The clipboard contents are too large. Your clipboard was preserved.",

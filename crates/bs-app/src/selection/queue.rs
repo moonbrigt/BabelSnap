@@ -113,6 +113,7 @@ impl Queue {
         let queued = selection_diag::Timer::start();
         tokio::spawn(async move {
             let Ok(_permit) = serial.acquire().await else {
+                queued.finish("worker_queue", "closed");
                 return;
             };
             if token.is_cancelled() {
@@ -128,13 +129,42 @@ impl Queue {
                 run(service, request, &tx, generation, &cancel, trace, submitted).await
             })
             .await
-            .unwrap_or(Err(AppError::Message("selection-service-failed")));
+            .unwrap_or_else(|_| {
+                queued.finish("worker_queue", "failed");
+                Err(AppError::Message("selection-service-failed"))
+            });
             if !token.is_cancelled() {
                 let _ = updates.send(Update::Finished(generation, result));
             }
         });
     }
 }
+// End the UI request at the read deadline. Keep the worker and its serial
+// permit alive through restoration, including during cancellation and shutdown.
+#[cfg(windows)]
+pub(super) async fn await_acquisition(
+    mut worker: tokio::task::JoinHandle<AppResult<String>>,
+    deadline: tokio::sync::oneshot::Receiver<std::time::Instant>,
+    token: &CancellationToken,
+    updates: &UnboundedSender<Update>,
+    generation: u64,
+) -> Result<AppResult<String>, tokio::task::JoinError> {
+    if let Ok(when) = deadline.await {
+        tokio::select! {
+            biased;
+            result = &mut worker => return result,
+            _ = tokio::time::sleep_until(when.into()) => {
+                if !token.is_cancelled() {
+                    selection_diag::Timer::start().finish("clipboard_deadline", "timeout");
+                    token.cancel();
+                    let _ = updates.send(Update::Finished(generation, Err(AppError::Message("selection-copy-missed"))));
+                }
+            }
+        }
+    }
+    worker.await
+}
+
 async fn run(
     service: Arc<AppService>,
     request: Request,
@@ -144,8 +174,17 @@ async fn run(
     trace: Trace,
     submitted: AppResult<(bs_core::ModelAsset, String)>,
 ) -> AppResult<NewHistoryEntry> {
-    let settings = service.settings.selection()?;
-    if !request.app.allowed(&settings) || !service.settings.labs()?.is_enabled(MODULE) {
+    let failed = |_: &bs_storage::StorageError| {
+        selection_diag::record("acquire", "settings_failed", request.sample.time)
+    };
+    let settings = service.settings.selection().inspect_err(failed)?;
+    if !request.app.allowed(&settings)
+        || !service
+            .settings
+            .labs()
+            .inspect_err(failed)?
+            .is_enabled(MODULE)
+    {
         selection_diag::record("acquire", "paused_or_blocked", request.sample.time);
         return Err(AppError::Message("selection-paused"));
     }
@@ -156,8 +195,14 @@ async fn run(
             let sample = request.sample;
             #[cfg(windows)]
             let progress = updates.clone();
-            tokio::task::spawn_blocking(move || {
+            #[cfg(windows)]
+            let (started, deadline) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
                 let check = selection_diag::Timer::start();
+                if sample.target.pid == std::process::id() {
+                    check.finish("acquire_target", "self_window");
+                    return Err(AppError::Message("selection-target"));
+                }
                 let Some(app) = bs_platform::app_info(sample.target) else {
                     check.finish("acquire_target", "target_unavailable");
                     return Err(AppError::Message("selection-target"));
@@ -168,19 +213,23 @@ async fn run(
                 }
                 check.finish("acquire_target", "allowed");
                 #[cfg(windows)]
-                let result = bs_platform::acquire_selected_text_with_progress(
+                let source = if cfg!(test) {
+                    // Native integration tests must never touch the user's clipboard.
+                    bs_platform::SelectionSource::UiaOnly
+                } else {
+                    bs_platform::SelectionSource::for_gesture(request.direct)
+                };
+                #[cfg(windows)]
+                let result = source.acquire_with_progress(
                     sample,
-                    if cfg!(test) {
-                        // Native integration tests must never touch the user's clipboard.
-                        bs_platform::SelectionSource::UiaOnly
-                    } else {
-                        bs_platform::SelectionSource::for_gesture(request.direct)
-                    },
                     settings.mode,
                     &|| cancel.is_cancelled(),
                     trace,
                     |show| {
                         let _ = progress.send(Update::WaitingForCtrl(generation, show));
+                    },
+                    |when| {
+                        let _ = started.send(when);
                     },
                 );
                 #[cfg(not(windows))]
@@ -189,12 +238,12 @@ async fn run(
                 });
                 let text = result
                     .map_err(|error| {
+                        check.finish("acquire", "failed");
                         AppError::Message(match error {
                             #[cfg(windows)]
                             PlatformError::Unavailable(bs_platform::SELECTION_COPY_MISSED) => {
                                 "selection-copy-missed"
                             }
-                            PlatformError::SelectionProtected => "selection-protected",
                             PlatformError::SelectionKeysHeld => "selection-release",
                             PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE) => {
                                 "selection-clipboard-too-large"
@@ -202,25 +251,43 @@ async fn run(
                             _ => "selection-clipboard",
                         })
                     })?
-                    .ok_or(AppError::Message("selection-empty"))?;
+                    .ok_or_else(|| {
+                        check.finish("acquire", "empty");
+                        AppError::Message("selection-empty")
+                    })?;
                 // UIA or a modifier release can take long enough for the user
                 // to switch documents in the same window. Re-read its title.
-                if !bs_platform::app_info(sample.target).is_some_and(|info| info.allowed(&settings))
-                    || !bs_platform::foreground_sample().is_some_and(|s| s.target == sample.target)
-                {
+                let reason = match bs_platform::app_info(sample.target) {
+                    None => Some("target_unavailable"),
+                    Some(info) if !info.allowed(&settings) => Some("blocked"),
+                    _ if !bs_platform::foreground_sample()
+                        .is_some_and(|s| s.target == sample.target) =>
+                    {
+                        Some("foreground_changed")
+                    }
+                    #[cfg(windows)]
+                    _ if !sample.selection_focus_current(settings.mode) => Some("superseded"),
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    check.finish("acquire_result", reason);
                     return Err(AppError::Message("selection-target"));
                 }
-                #[cfg(windows)]
-                if !sample.selection_focus_current(settings.mode) {
-                    return Err(AppError::Message("selection-target"));
-                }
+                check.finish("acquire_result", "acquired");
                 Ok(text)
-            })
-            .await
-            .map_err(|_| AppError::Message("selection-clipboard"))??
+            });
+            #[cfg(windows)]
+            let result = await_acquisition(worker, deadline, token, updates, generation).await;
+            #[cfg(not(windows))]
+            let result = worker.await;
+            result.map_err(|_| {
+                selection_diag::record("acquire", "worker_failed", sample.time);
+                AppError::Message("selection-clipboard")
+            })??
         }
     };
     if token.is_cancelled() {
+        selection_diag::record("acquire", "cancelled", request.sample.time);
         return Err(AppError::Message("selection-paused"));
     }
     trace.step(Stage::SelectionAcquired);
@@ -230,7 +297,9 @@ async fn run(
         text,
         request.app.process_name,
         request.target,
-        submitted?,
+        submitted.inspect_err(|_| {
+            selection_diag::record("translation", "settings_failed", request.sample.time)
+        })?,
         trace,
     );
     let timing = selection_diag::Timer::start();

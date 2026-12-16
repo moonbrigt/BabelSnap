@@ -1,6 +1,6 @@
 //! Classic EDIT does not always expose a UIA TextPattern. Its indices count
 //! UTF-16 units. Never retrieve an entire document to translate a short range.
-use super::{Focus, HWND, SelectionRead};
+use super::{HWND, SelectionRead};
 use std::{
     ops::Range,
     time::{Duration, Instant},
@@ -81,7 +81,7 @@ fn text(hwnd: HWND, selection: Range<usize>, current: &dyn Fn() -> bool) -> Opti
 }
 
 pub(super) fn read(hwnd: HWND, current: &dyn Fn() -> bool) -> SelectionRead {
-    if !current() || Focus::editable_password(hwnd) != Some(false) {
+    if !current() {
         return SelectionRead::Stale;
     }
     let Some(selected) = range(hwnd) else {
@@ -91,8 +91,11 @@ pub(super) fn read(hwnd: HWND, current: &dyn Fn() -> bool) -> SelectionRead {
         return SelectionRead::Empty;
     }
     let result = text(hwnd, selected.clone(), current);
-    if !current() || range(hwnd).as_ref() != Some(&selected) {
+    if !current() {
         return SelectionRead::Stale;
+    }
+    if range(hwnd).as_ref() != Some(&selected) {
+        return SelectionRead::RangeChanged;
     }
     result.map_or(SelectionRead::Unavailable, SelectionRead::from_text)
 }
@@ -146,7 +149,7 @@ mod tests {
             }
             true
         });
-        assert_eq!(changed, SelectionRead::Stale);
+        assert_eq!(changed, SelectionRead::RangeChanged);
         unsafe {
             DestroyWindow(hwnd);
         }

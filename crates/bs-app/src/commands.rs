@@ -739,6 +739,14 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             )
         });
         let result = service.select_module_binding_confirming(binding, confirm);
+        // Commit a pending text swap before the new snapshot clears the old result.
+        if let Some((source, target)) = &languages {
+            (self.publish)(Event::Io(IoEvent::LanguagesSaved(
+                source.clone(),
+                target.clone(),
+                result.is_ok(),
+            )));
+        }
         self.refresh();
         if result.is_err()
             && let Some((source, target)) = languages

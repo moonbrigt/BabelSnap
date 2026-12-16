@@ -49,6 +49,41 @@ fn key(window: &Window, text: impl Into<slint::SharedString>) {
 }
 
 #[test]
+fn workbench_ctrl_enter_is_opt_in() {
+    slint::slint! {
+        #[edition = "1.19"]
+        import { WorkbenchText } from "ui/theme.slint";
+        export component EditorSample inherits Window {
+            out property <string> text: editor.text;
+            out property <int> submissions;
+            editor := WorkbenchText {
+                submit => { root.submissions += 1; }
+            }
+        }
+    }
+    platform::set_platform(Box::new(PreviewPlatform)).unwrap();
+    let ui = EditorSample::new().unwrap();
+    ui.show().unwrap();
+    let window = ui.window();
+    window.set_size(LogicalSize::new(320., 180.));
+    window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+    window.take_snapshot().unwrap();
+    pointer(window, 24., 24., 20.);
+    key(window, "draft");
+    assert_eq!(ui.get_text(), "draft");
+    window.dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    key(window, Key::Return);
+    window.dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    assert_eq!(ui.get_submissions(), 0);
+    key(window, Key::Return);
+    assert!(ui.get_text().ends_with('\n'));
+}
+
+#[test]
 fn switch_drag_and_disabled_actions() {
     let ui = show();
     let window = ui.window();

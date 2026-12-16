@@ -2,8 +2,9 @@
 //! events and opportunistically draws a preview when the stitcher is idle.
 use super::{
     CapturedFrame, HWND, IntRect, PlatformBundle, PostMessageW, Result, Sample, ScrollError,
-    ScrollMatchOutcome, ScrollSession, SessionGuard, WM_NULL, view,
+    ScrollMatchOutcome, ScrollSession, SessionGuard, WM_NULL,
 };
+use bs_platform::StreamCaptureFrame;
 use std::{
     collections::VecDeque,
     sync::{Arc, Condvar, Mutex, MutexGuard, mpsc},
@@ -12,10 +13,13 @@ use std::{
 };
 
 pub(super) const SAMPLE_INTERVAL: Duration = Duration::from_millis(16);
-const BUFFER_BYTES: usize = 32_000_000;
+const BUFFER_BYTES: usize = 48_000_000;
 
 struct Frame {
-    at: Instant,
+    present_at: Instant,
+    captured_at: Instant,
+    capture_us: u64,
+    dxgi: bool,
     pixels: Option<Arc<CapturedFrame>>,
     final_frame: bool,
 }
@@ -24,7 +28,7 @@ struct Inbox {
     frames: VecDeque<Frame>,
     capacity: usize,
     closed: bool,
-    finishing: bool,
+    finishing: Option<Instant>,
     terminal: Option<Frame>,
     compacted: u32,
     coalesced: u32,
@@ -33,9 +37,9 @@ impl Inbox {
     fn new(frame_bytes: usize) -> Self {
         Self {
             frames: VecDeque::new(),
-            capacity: (BUFFER_BYTES / frame_bytes.max(1)).clamp(1, 8),
+            capacity: (BUFFER_BYTES / frame_bytes.max(1)).clamp(1, 12),
             closed: false,
-            finishing: false,
+            finishing: None,
             terminal: None,
             compacted: 0,
             coalesced: 0,
@@ -46,10 +50,17 @@ impl Inbox {
         // Serialize the start of a capture with the UI's request. A frame
         // already in flight can never acknowledge a later Finish action.
         (!self.closed && self.terminal.is_none()).then(|| Frame {
-            at: Instant::now(),
+            present_at: Instant::now(),
+            captured_at: Instant::now(),
+            capture_us: 0,
+            dxgi: false,
             pixels: None,
-            final_frame: self.finishing,
+            final_frame: self.finishing.is_some(),
         })
+    }
+
+    fn full_of_changes(&self) -> bool {
+        self.frames.len() == self.capacity && self.frames.back().is_some_and(|f| f.pixels.is_some())
     }
 
     fn empty(&self) -> bool {
@@ -81,8 +92,11 @@ impl Inbox {
             // in-flight match and the most recent screen under sustained load.
             let index = (1..self.frames.len())
                 .min_by_key(|&i| {
-                    let end = self.frames.get(i + 1).map_or(frame.at, |f| f.at);
-                    end.saturating_duration_since(self.frames[i - 1].at)
+                    let end = self
+                        .frames
+                        .get(i + 1)
+                        .map_or(frame.captured_at, |f| f.captured_at);
+                    end.saturating_duration_since(self.frames[i - 1].captured_at)
                 })
                 .unwrap_or(0);
             self.frames.remove(index);
@@ -98,7 +112,12 @@ struct Queue {
 }
 impl Queue {
     fn new(region: IntRect) -> Self {
-        let bytes = region.width as usize * region.height as usize * 4;
+        // An oversized frame may occupy the queue alone. Overflow must
+        // never wrap around to a small size and admit a burst of giant frames.
+        let bytes = (region.width as usize)
+            .checked_mul(region.height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .unwrap_or(usize::MAX);
         Self {
             inbox: Mutex::new(Inbox::new(bytes)),
             ready: Condvar::new(),
@@ -113,30 +132,66 @@ impl Queue {
         self.ready.notify_all();
     }
 
-    // The producer already owns this capture. Keep it in flight until the
-    // stitcher takes a bridge, without allocating another frame. A one- or
-    // two-slot queue has no interior frame that can safely be thinned.
-    fn submit(&self, frame: Frame) -> MutexGuard<'_, Inbox> {
+    fn request_finish(&self) {
+        self.inbox
+            .lock()
+            .expect("capture queue")
+            .finishing
+            .get_or_insert_with(Instant::now);
+        self.ready.notify_all();
+    }
+
+    fn pace(&self, started: Instant, interval: Duration) {
+        if let Some(remaining) = interval.checked_sub(started.elapsed()) {
+            let inbox = self.inbox.lock().expect("capture queue");
+            drop(
+                self.ready
+                    .wait_timeout_while(inbox, remaining, |q| !q.closed && q.finishing.is_none())
+                    .expect("capture queue"),
+            );
+        }
+    }
+
+    // On Finish the producer keeps its in-flight bridge and takes the cutoff
+    // immediately. Neither a full queue nor compaction may discard that bridge.
+    fn submit(&self, frame: Frame) -> Option<Frame> {
         let mut inbox = self.inbox.lock().expect("capture queue");
-        if !frame.final_frame && frame.pixels.is_some() {
-            let full = |q: &mut Inbox| {
-                !q.closed
-                    && q.frames.len() == q.capacity
-                    && q.frames.back().is_some_and(|f| f.pixels.is_some())
-            };
+        if frame.pixels.is_some() {
+            let full = |q: &mut Inbox| !q.closed && q.finishing.is_none() && q.full_of_changes();
             inbox = if inbox.capacity <= 2 {
                 self.ready.wait_while(inbox, full).expect("capture queue")
             } else {
-                // Absorb a brief scheduling stall before compacting a burst.
                 self.ready
                     .wait_timeout_while(inbox, SAMPLE_INTERVAL, full)
                     .expect("capture queue")
                     .0
             };
+            if !inbox.closed && inbox.finishing.is_some() && inbox.full_of_changes() {
+                return Some(frame);
+            }
         }
         inbox.enqueue(frame);
         self.ready.notify_one();
-        inbox
+        None
+    }
+
+    fn submit_cutoff(&self, bridge: Option<Frame>, last: Frame) {
+        // Only delivery can block now. Charge both pixel buffers to the same
+        // queue budget and retain the terminal marker even for a duplicate.
+        for frame in bridge.into_iter().chain([last]) {
+            let inbox = self.inbox.lock().expect("capture queue");
+            let mut inbox = self
+                .ready
+                .wait_while(inbox, |q| {
+                    !q.closed && frame.pixels.is_some() && q.full_of_changes()
+                })
+                .expect("capture queue");
+            if inbox.closed {
+                return;
+            }
+            inbox.enqueue(frame);
+            self.ready.notify_one();
+        }
     }
 
     fn recv(&self) -> Option<Frame> {
@@ -159,10 +214,12 @@ impl Queue {
 
 #[derive(Clone, Copy)]
 pub(super) struct Observation {
-    pub at: Instant,
+    pub present_at: Instant,
+    pub captured_at: Instant,
     pub final_frame: bool,
     pub sample: Sample,
     pub height: u32,
+    pub position: u32,
     pub viewport: Option<IntRect>,
     pub revision: u64,
 }
@@ -201,25 +258,54 @@ fn start_worker(
         .map_err(|e| e.to_string())
 }
 
-fn interval(idle: u32, queued: usize) -> Duration {
-    if idle > 60 {
-        Duration::from_millis(25)
+fn wait_ms(idle: u32, final_frame: bool) -> u32 {
+    if final_frame {
+        0
     } else if idle > 12 {
-        Duration::from_millis(22)
-    } else if queued >= 3 {
-        Duration::from_millis(20)
+        25
     } else {
-        SAMPLE_INTERVAL
+        SAMPLE_INTERVAL.as_millis() as u32
     }
 }
 
 fn produce(region: IntRect, queue: &Queue, debug: bool, guard: SessionGuard) -> Result<()> {
     let mut capture = PlatformBundle
-        .region_capturer(region)
+        .stream_region_capturer(region)
         .map_err(|e| e.to_string())?;
-    let mut last = None::<Arc<CapturedFrame>>;
+    let log_start = |fallback| {
+        super::ScrollEvent::Start {
+            fallback,
+            w: region.width,
+            h: region.height,
+        }
+        .record()
+    };
+    log_start(capture.fallback_reason());
+    let cancelled = || !guard.is_current() || queue.inbox.lock().expect("capture queue").closed;
+    produce_frames(queue, debug, guard, |timeout, final_frame| {
+        let was_dxgi = capture.fallback_reason().is_none();
+        let result = if final_frame {
+            capture.capture_final_frame(cancelled)
+        } else {
+            capture.next_frame_cancellable(timeout, cancelled)
+        };
+        if was_dxgi && let Some(reason) = capture.fallback_reason() {
+            log_start(Some(reason));
+        }
+        let result = result.map_err(|e| e.to_string())?;
+        Ok((result, capture.present_at(), capture.backend_name()))
+    })
+}
+
+fn produce_frames(
+    queue: &Queue,
+    debug: bool,
+    guard: SessionGuard,
+    mut capture: impl FnMut(u32, bool) -> Result<(StreamCaptureFrame, Instant, &'static str)>,
+) -> Result<()> {
     let mut idle = 0u32;
     let mut previous = None;
+    let mut bridge = None;
     loop {
         let Some(mut pending) = queue.inbox.lock().expect("capture queue").begin() else {
             return Ok(());
@@ -228,44 +314,50 @@ fn produce(region: IntRect, queue: &Queue, debug: bool, guard: SessionGuard) -> 
             queue.close();
             return Ok(());
         }
-        let at = pending.at;
-        let final_frame = pending.final_frame;
-        let frame = capture().map_err(|e| e.to_string())?;
-        let changed = last.as_ref().is_none_or(|p| p.rgba != frame.rgba);
-        pending.pixels = if changed {
-            idle = 0;
-            last = Some(Arc::new(frame));
-            last.clone()
-        } else {
-            idle = idle.saturating_add(1);
-            None
-        };
-        let inbox = queue.submit(pending);
-        if inbox.closed {
+        let started = Instant::now();
+        let timeout = wait_ms(idle, pending.final_frame);
+        let (sample, present_at, backend) = capture(timeout, pending.final_frame)?;
+        pending.captured_at = Instant::now();
+        pending.capture_us = pending.captured_at.duration_since(started).as_micros() as u64;
+        pending.dxgi = backend == "dxgi";
+        pending.present_at = present_at;
+        match sample {
+            StreamCaptureFrame::Changed(frame) => {
+                idle = 0;
+                pending.pixels = Some(frame);
+            }
+            StreamCaptureFrame::Unchanged => idle = idle.saturating_add(1),
+        }
+        if pending.final_frame {
+            queue.submit_cutoff(bridge, pending);
             return Ok(());
         }
-        let depth = inbox.frames.len();
-        if debug && let Some(started) = previous.replace(at) {
+        let changed = pending.pixels.is_some();
+        bridge = queue.submit(pending);
+        if debug && let Some(last) = previous.replace(started) {
+            let inbox = queue.inbox.lock().expect("capture queue");
             eprintln!(
-                "sample_interval_us={} capture_us={} queue={depth}/{} compacted={} coalesced={} changed={changed}",
-                at.duration_since(started).as_micros(),
-                at.elapsed().as_micros(),
+                "backend={backend} sample_interval_us={} capture_us={} queue={}/{} compacted={} coalesced={} changed={changed}",
+                started.duration_since(last).as_micros(),
+                started.elapsed().as_micros(),
+                inbox.frames.len(),
                 inbox.capacity,
                 inbox.compacted,
                 inbox.coalesced,
             );
         }
-        drop(inbox);
-        if final_frame {
-            return Ok(());
+        // Acquisition time counts toward the interval. Cursor-only wakes and
+        // off-region animations can otherwise bypass the entire DXGI timeout.
+        if !changed {
+            queue.pace(started, Duration::from_millis(timeout.into()));
         }
-        let wait = interval(idle, depth).saturating_sub(at.elapsed());
-        // On Windows a short channel timeout can round up to an entire
-        // scheduler tick. Rust sleep uses a precise timer without changing
-        // system timer resolution. Recheck cancellation before every capture.
-        if !wait.is_zero() {
-            thread::sleep(wait);
-        }
+    }
+}
+
+struct SharedCapture(Arc<CapturedFrame>);
+impl AsRef<[u8]> for SharedCapture {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.rgba
     }
 }
 
@@ -275,7 +367,11 @@ fn append(session: &mut ScrollSession, frame: &Frame) -> Result<Sample> {
     };
     let before = session.total_height();
     let position = session.position();
-    match session.append_frame(view(frame)) {
+    match session.append_shared_rgba(
+        frame.width,
+        frame.height,
+        Arc::new(SharedCapture(frame.clone())),
+    ) {
         Ok(_) if session.at_limit() => Ok(Sample::Limit),
         // Recovery seams are relative to a historical anchor. Compare with
         // the last live view, including prepends that rebase both origins to 0.
@@ -305,31 +401,48 @@ fn consume(
     bar: usize,
     debug: bool,
 ) -> Result<()> {
+    let mut stats = super::ScrollStats::default();
     while let Some(frame) = queue.recv() {
-        let tick = Instant::now();
         let mut state = session.lock().map_err(|_| "长截图拼接线程已停止")?;
+        let tick = Instant::now();
         let sample = append(&mut state, &frame)?;
+        let match_us = tick.elapsed().as_micros() as u64;
         let observation = Observation {
-            at: frame.at,
+            present_at: frame.present_at,
+            captured_at: frame.captured_at,
             final_frame: frame.final_frame,
             sample,
             height: state.total_height(),
+            position: state.position(),
             viewport: state.active_viewport(),
             revision: state.content_revision(),
         };
         drop(state);
+        if bs_platform::diagnostics::enabled() {
+            let inbox = queue.inbox.lock().expect("capture queue");
+            stats.compacted = inbox.compacted;
+            let depth = inbox.frames.len();
+            drop(inbox);
+            stats.dxgi = frame.dxgi;
+            stats.height = observation.height;
+            stats.observe(sample, frame.capture_us, match_us, depth);
+        }
         if debug && frame.pixels.is_some() {
             eprintln!(
                 "match_us={} age_us={} height={} result={sample:?}",
-                tick.elapsed().as_micros(),
-                frame.at.elapsed().as_micros(),
+                match_us,
+                frame.captured_at.elapsed().as_micros(),
                 observation.height
             );
         }
         if results.send(Ok(observation)).is_err() {
             return Ok(());
         }
-        unsafe { PostMessageW(bar as HWND, WM_NULL, 0, 0) };
+        // The UI also wakes on its short timer. Idle liveness ticks need no
+        // separate window message, even if the cursor moves continuously.
+        if frame.pixels.is_some() || frame.final_frame {
+            unsafe { PostMessageW(bar as HWND, WM_NULL, 0, 0) };
+        }
         if matches!(sample, Sample::Limit) {
             queue.close();
             break;
@@ -403,9 +516,8 @@ impl Sampling {
     }
 
     pub fn preview(&self) -> Option<MutexGuard<'_, ScrollSession>> {
-        if !self.queue.inbox.try_lock().ok()?.empty() {
-            return None;
-        }
+        // At high refresh rates the queue need never be empty. Take the
+        // latest committed image between matches without waiting on either.
         self.session.as_ref()?.try_lock().ok()
     }
 
@@ -415,7 +527,7 @@ impl Sampling {
     }
 
     pub fn request_finish(&self) {
-        self.queue.inbox.lock().expect("capture queue").finishing = true;
+        self.queue.request_finish();
     }
 
     fn stop(&mut self) -> bool {
@@ -445,6 +557,7 @@ impl Drop for Sampling {
 
 #[cfg(test)]
 mod tests {
+    use super::super::view;
     use super::*;
 
     #[test]
@@ -467,7 +580,10 @@ mod tests {
             append(
                 &mut state,
                 &Frame {
-                    at: Instant::now(),
+                    present_at: Instant::now(),
+                    captured_at: Instant::now(),
+                    capture_us: 0,
+                    dxgi: false,
                     pixels: Some(Arc::new(CapturedFrame {
                         width: 80,
                         height: 100,
@@ -495,6 +611,116 @@ mod tests {
     }
 
     #[test]
+    fn manual_up_then_manual_or_automatic_down_traverses_and_extends_both_ends() {
+        use super::super::{
+            IntPoint, Mode, OverlayPainter, ScrollPreviewCache, WHEEL_INTERVAL, WheelCycle,
+            wheel::Action,
+        };
+        let page: Vec<_> = (0..1700u32)
+            .flat_map(|y| {
+                (0..160u32).flat_map(move |x| {
+                    let n = y.wrapping_mul(0x9e3779b9) ^ x.wrapping_mul(0x85ebca6b);
+                    [n as u8, (n >> 8) as u8, (n >> 16) as u8, 255]
+                })
+            })
+            .collect();
+        let frame = |y: usize| Frame {
+            present_at: Instant::now(),
+            captured_at: Instant::now(),
+            capture_us: 0,
+            dxgi: false,
+            final_frame: false,
+            pixels: Some(Arc::new(CapturedFrame {
+                width: 160,
+                height: 160,
+                rgba: page[y * 640..(y + 160) * 640].to_vec(),
+            })),
+        };
+        for auto in [false, true] {
+            let mut state =
+                ScrollSession::new(view(frame(960).pixels.as_ref().unwrap()), 2000, false).unwrap();
+            let mut mode = Mode::Bottom;
+            let mut painter = OverlayPainter::default();
+            let cache = || {
+                ScrollPreviewCache::new(
+                    IntRect::new(300, 200, 160, 160),
+                    IntRect::new(0, 0, 1280, 720),
+                    IntRect::new(256, 372, 240, 48),
+                    1.,
+                )
+            };
+            let mut preview = cache();
+            let mut check = |state: &ScrollSession| {
+                let (_, image) = preview.render(&mut painter, state, None, false).unwrap();
+                let (_, fresh) = cache().render(&mut painter, state, None, false).unwrap();
+                assert!(image.data() == fresh.data());
+            };
+            for y in (160..960).step_by(80).rev() {
+                let sample = append(&mut state, &frame(y)).unwrap();
+                assert!(matches!(sample, Sample::Reverse));
+                mode.accepted(sample, true);
+                assert_eq!(mode, Mode::Manual);
+            }
+            check(&state);
+            let mut now = Instant::now();
+            let mut cycle = WheelCycle::new(vec![IntPoint::new(60, 60)]);
+            if auto {
+                mode.toggle();
+            }
+            for y in (240..=1200).step_by(80) {
+                if auto {
+                    assert!(
+                        matches!(cycle.advance(now,state.position(),160,false),Action::Wheel(_,_,d) if d<0)
+                    );
+                }
+                let sample = append(&mut state, &frame(y)).unwrap();
+                if y <= 960 {
+                    assert!(matches!(sample, Sample::AlreadyCaptured));
+                } else {
+                    assert!(matches!(
+                        sample,
+                        Sample::Frame(ScrollMatchOutcome::Matched { .. })
+                    ));
+                }
+                if auto {
+                    cycle.observe(now + Duration::from_millis(10), sample);
+                    cycle.observe(now + WHEEL_INTERVAL, Sample::Unchanged);
+                }
+                mode.accepted(sample, true);
+                assert_eq!(
+                    mode,
+                    if auto {
+                        Mode::Automatic { gap: false }
+                    } else {
+                        Mode::Manual
+                    }
+                );
+                now += WHEEL_INTERVAL;
+            }
+            assert!(!state.last_growth_at_head());
+            check(&state);
+            if auto {
+                mode.toggle();
+            }
+            for y in [560, 160, 80] {
+                let sample = append(&mut state, &frame(y)).unwrap();
+                assert!(matches!(sample, Sample::Reverse));
+                mode.accepted(sample, true);
+                assert!(!mode.partial());
+            }
+            assert!(state.last_growth_at_head());
+            check(&state);
+            assert!(
+                state
+                    .strips()
+                    .iter()
+                    .flat_map(|s| s.pixels_rgba.iter())
+                    .eq(&page[80 * 640..1360 * 640])
+            );
+        }
+    }
+
+    #[test]
     fn upward_growth_reports_progress_but_hands_automatic_wheels_to_manual() {
         use super::super::{IntPoint, Mode, WheelCycle, wheel::Action};
         let page: Vec<_> = (0..240u8)
@@ -503,7 +729,10 @@ mod tests {
             })
             .collect();
         let frame = |y: usize| Frame {
-            at: Instant::now(),
+            present_at: Instant::now(),
+            captured_at: Instant::now(),
+            capture_us: 0,
+            dxgi: false,
             pixels: Some(Arc::new(CapturedFrame {
                 width: 96,
                 height: 80,
@@ -534,7 +763,7 @@ mod tests {
         let mut mode = Mode::Automatic { gap: true };
         mode.accepted(sample, true);
         assert_eq!(mode, Mode::Automatic { gap: false });
-        wheel.observe(up.at, sample);
+        wheel.observe(up.present_at, sample);
         assert_eq!(
             wheel.advance(Instant::now(), 128, 80, false),
             Action::Manual
@@ -595,21 +824,24 @@ mod tests {
         let queue = Queue::new(IntRect::new(0, 0, 8, 8));
         let start = Instant::now();
         let mut inbox = queue.inbox.lock().unwrap();
-        let frame = Arc::new(CapturedFrame {
+        let frame = CapturedFrame {
             width: 1,
             height: 1,
             rgba: vec![0; 4],
-        });
+        };
         for i in 0..3 {
             inbox.enqueue(Frame {
-                at: start + SAMPLE_INTERVAL * i,
+                present_at: start + SAMPLE_INTERVAL * i,
+                captured_at: start + SAMPLE_INTERVAL * i,
+                capture_us: 0,
+                dxgi: false,
                 final_frame: i >= 1,
-                pixels: Some(frame.clone()),
+                pixels: Some(Arc::new(frame.clone())),
             });
         }
         drop(inbox);
-        assert_eq!(queue.recv().unwrap().at, start);
-        assert_eq!(queue.recv().unwrap().at, start + SAMPLE_INTERVAL);
+        assert_eq!(queue.recv().unwrap().captured_at, start);
+        assert_eq!(queue.recv().unwrap().captured_at, start + SAMPLE_INTERVAL);
         assert!(queue.recv().is_none());
     }
 
@@ -618,14 +850,20 @@ mod tests {
         let queue = Queue::new(IntRect::new(0, 0, 8, 8));
         let start = Instant::now();
         let mut inbox = queue.inbox.lock().unwrap();
-        inbox.finishing = true;
+        inbox.finishing = Some(Instant::now());
         inbox.enqueue(Frame {
-            at: start,
+            present_at: start,
+            captured_at: start,
+            capture_us: 0,
+            dxgi: false,
             pixels: None,
             final_frame: true,
         });
         inbox.enqueue(Frame {
-            at: start + SAMPLE_INTERVAL,
+            present_at: start + SAMPLE_INTERVAL,
+            captured_at: start + SAMPLE_INTERVAL,
+            capture_us: 0,
+            dxgi: false,
             final_frame: true,
             pixels: Some(Arc::new(CapturedFrame {
                 width: 1,
@@ -635,15 +873,51 @@ mod tests {
         });
         drop(inbox);
         let final_frame = queue.recv().unwrap();
-        assert_eq!(final_frame.at, start);
+        assert_eq!(final_frame.captured_at, start);
         assert!(final_frame.pixels.is_none());
         assert!(queue.recv().is_none());
     }
 
     #[test]
-    fn burst_keeps_the_only_bridge_even_with_one_queue_slot() {
-        let queue = Arc::new(Queue::new(IntRect::new(0, 0, 3840, 2160)));
-        let page = (0..176u8)
+    fn active_idle_and_final_deadlines_do_not_depend_on_queue_depth() {
+        assert_eq!(wait_ms(0, false), 16);
+        assert_eq!(wait_ms(13, false), 25);
+        assert_eq!(wait_ms(0, true), 0);
+        assert_eq!(wait_ms(u32::MAX, true), 0);
+    }
+
+    #[test]
+    fn twelve_fast_changes_keep_all_bridges_in_order_before_the_cutoff() {
+        let mut inbox = Inbox::new(640 * 800 * 4);
+        assert_eq!(inbox.capacity, 12);
+        let start = Instant::now();
+        for i in 0..12 {
+            let mut frame = inbox.begin().unwrap();
+            frame.captured_at = start + Duration::from_millis(i * 8);
+            frame.pixels = Some(Arc::new(CapturedFrame {
+                width: 1,
+                height: 1,
+                rgba: vec![i as u8; 4],
+            }));
+            inbox.enqueue(frame);
+        }
+        inbox.finishing = Some(Instant::now());
+        inbox.enqueue(inbox.begin().unwrap());
+        assert_eq!(inbox.compacted, 0);
+        assert!(inbox.terminal.unwrap().final_frame);
+        assert!(
+            inbox
+                .frames
+                .into_iter()
+                .map(|f| f.pixels.unwrap().rgba[0])
+                .eq(0..12)
+        );
+    }
+
+    #[test]
+    fn burst_keeps_both_bridges_in_a_two_slot_queue() {
+        let queue = Arc::new(Queue::new(IntRect::new(0, 0, 3000, 1800)));
+        let page = (0..224u8)
             .flat_map(|y| {
                 (0..96u8).flat_map(move |x| [y, x.wrapping_mul(47) ^ y, y.wrapping_mul(39), 255])
             })
@@ -651,7 +925,10 @@ mod tests {
         let mut state =
             ScrollSession::new(bs_core::FrameView::rgba(96, 80, &page), 256, false).unwrap();
         let frame = |top: usize| Frame {
-            at: Instant::now(),
+            present_at: Instant::now(),
+            captured_at: Instant::now(),
+            capture_us: 0,
+            dxgi: false,
             pixels: Some(Arc::new(CapturedFrame {
                 width: 96,
                 height: 80,
@@ -660,17 +937,21 @@ mod tests {
             final_frame: false,
         };
         drop(queue.submit(frame(48)));
-        let latest = frame(96);
+        drop(queue.submit(frame(96)));
+        let latest = frame(144);
         let producer = queue.clone();
         let worker = thread::spawn(move || {
             drop(producer.submit(latest));
             drop(producer.submit(Frame {
-                at: Instant::now(),
+                present_at: Instant::now(),
+                captured_at: Instant::now(),
+                capture_us: 0,
+                dxgi: false,
                 pixels: None,
                 final_frame: true,
             }));
         });
-        for height in [128, 176] {
+        for height in [128, 176, 224] {
             let bridge = queue.recv().unwrap();
             assert!(matches!(
                 append(&mut state, &bridge).unwrap(),
@@ -685,14 +966,21 @@ mod tests {
 
     #[test]
     fn a_full_queue_drains_the_old_bridge_before_the_last_capture_after_a_clean_worker_exit() {
-        let queue = Arc::new(Queue::new(IntRect::new(0, 0, 3840, 2160)));
+        let queue = Arc::new(Queue::new(IntRect::new(0, 0, 3000, 1800)));
         let (events, _) = mpsc::sync_channel(1);
         let capture = queue.clone();
         let producer = start_worker("full-queue", &queue, &events, move || {
             let mut inbox = capture.inbox.lock().unwrap();
-            assert_eq!(inbox.capacity, 1);
+            assert_eq!(inbox.capacity, 2);
+            let mut first = inbox.begin().unwrap();
+            first.pixels = Some(Arc::new(CapturedFrame {
+                width: 1,
+                height: 1,
+                rgba: vec![5; 4],
+            }));
+            inbox.enqueue(first);
             let mut in_flight = inbox.begin().unwrap();
-            inbox.finishing = true;
+            inbox.finishing = Some(Instant::now());
             in_flight.pixels = Some(Arc::new(CapturedFrame {
                 width: 1,
                 height: 1,
@@ -712,6 +1000,7 @@ mod tests {
         })
         .unwrap();
         producer.join().unwrap();
+        assert_eq!(queue.recv().unwrap().pixels.unwrap().rgba[0], 5);
         let bridge = queue.recv().unwrap();
         assert!(!bridge.final_frame);
         assert_eq!(bridge.pixels.unwrap().rgba[0], 7);
@@ -725,7 +1014,7 @@ mod tests {
     fn cancellation_discards_even_a_buffered_final_frame() {
         let queue = Queue::new(IntRect::new(0, 0, 8, 8));
         let mut inbox = queue.inbox.lock().unwrap();
-        inbox.finishing = true;
+        inbox.finishing = Some(Instant::now());
         let frame = inbox.begin().unwrap();
         inbox.enqueue(frame);
         drop(inbox);
@@ -752,23 +1041,141 @@ mod tests {
     }
 
     #[test]
+    fn rgba_budget_fits_1080p_and_allows_just_one_4k_or_8k_frame() {
+        for (w, h, bytes, capacity) in [
+            (1920, 1080, 8_294_400, 5),
+            (3840, 2160, 33_177_600, 1),
+            (7680, 4320, 132_710_400, 1),
+        ] {
+            let queue = Queue::new(IntRect::new(0, 0, w, h));
+            let actual = queue.inbox.lock().unwrap().capacity;
+            assert_eq!(actual, capacity);
+            assert!(actual * bytes <= BUFFER_BYTES.max(bytes));
+            assert!((actual + 1) * bytes > BUFFER_BYTES);
+        }
+        let huge = Queue::new(IntRect::new(0, 0, i32::MAX, i32::MAX));
+        assert_eq!(huge.inbox.lock().unwrap().capacity, 1);
+    }
+
+    #[test]
+    fn finish_wakes_a_blocked_producer_before_the_page_changes_and_preserves_bridges() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let queue = Arc::new(Queue::new(IntRect::new(0, 0, 3840, 2160)));
+        let page = Arc::new(
+            (0..272u32)
+                .flat_map(|y| {
+                    (0..96u8).flat_map(move |x| {
+                        let n = y as u8;
+                        [n, x.wrapping_mul(47) ^ n, n.wrapping_mul(39), 255]
+                    })
+                })
+                .collect::<Vec<_>>(),
+        );
+        let mut state =
+            ScrollSession::new(bs_core::FrameView::rgba(96, 80, &page), 320, false).unwrap();
+        let screen = Arc::new(AtomicUsize::new(144));
+        let (reads, observed) = mpsc::channel();
+        let producer = queue.clone();
+        let pixels = page.clone();
+        let offset = screen.clone();
+        let worker = thread::spawn(move || {
+            let mut positions = [48, 96].into_iter();
+            produce_frames(
+                &producer,
+                false,
+                SessionGuard::default(),
+                |timeout, last| {
+                    let top = positions.next().unwrap_or_else(|| offset.load(SeqCst));
+                    let frame = Arc::new(CapturedFrame {
+                        width: 96,
+                        height: 80,
+                        rgba: pixels[top * 384..(top + 80) * 384].to_vec(),
+                    });
+                    reads.send((top, timeout, last)).unwrap();
+                    Ok((StreamCaptureFrame::Changed(frame), Instant::now(), "dxgi"))
+                },
+            )
+        });
+        let read = || observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(read(), (48, 16, false));
+        assert_eq!(read(), (96, 16, false));
+        // Withhold the only slot. No third read is possible before Finish.
+        assert_eq!(
+            observed.recv_timeout(Duration::from_millis(40)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        queue.request_finish();
+        assert_eq!(read(), (144, 0, true));
+        screen.store(192, SeqCst);
+        {
+            let inbox = queue.inbox.lock().unwrap();
+            assert_eq!((inbox.frames.len(), inbox.compacted), (1, 0));
+            assert!(inbox.terminal.is_none());
+        }
+        for height in [128, 176, 224] {
+            let frame = queue.recv().unwrap();
+            assert_eq!(frame.final_frame, height == 224);
+            append(&mut state, &frame).unwrap();
+            assert_eq!(state.total_height(), height);
+        }
+        worker.join().unwrap().unwrap();
+        assert!(queue.recv().is_none());
+        assert!(observed.try_recv().is_err());
+        assert_eq!(super::super::materialize(&state).rgba, page[..224 * 384]);
+    }
+
+    #[test]
+    fn immediate_idle_wakes_are_paced_and_finish_bypasses_the_wait() {
+        let queue = Queue::new(IntRect::new(0, 0, 40, 40));
+        let mut ticks = Vec::new();
+        produce_frames(
+            &queue,
+            false,
+            SessionGuard::default(),
+            |timeout, final_frame| {
+                ticks.push(Instant::now());
+                if ticks.len() == 6 {
+                    queue.request_finish();
+                }
+                assert_eq!(final_frame, ticks.len() == 7);
+                if final_frame {
+                    assert_eq!(timeout, 0);
+                }
+                Ok((StreamCaptureFrame::Unchanged, Instant::now(), "dxgi"))
+            },
+        )
+        .unwrap();
+        assert_eq!(ticks.len(), 7);
+        assert!(ticks[5].duration_since(ticks[0]) >= Duration::from_millis(75));
+        assert_eq!(queue.inbox.lock().unwrap().coalesced, 5);
+        assert!(!queue.recv().unwrap().final_frame);
+        assert!(queue.recv().unwrap().final_frame);
+    }
+
+    #[test]
     fn frame_budget_keeps_a_bridge_and_latest_without_duplicate_occupancy() {
         let mut queue = Inbox::new(8_000_000);
-        assert_eq!(queue.capacity, 4);
+        assert_eq!(queue.capacity, 6);
         let start = Instant::now();
-        let pixel = Arc::new(CapturedFrame {
+        let pixel = CapturedFrame {
             width: 1,
             height: 1,
             rgba: vec![0; 4],
-        });
+        };
         for i in 1..=12 {
             queue.enqueue(Frame {
-                at: start + SAMPLE_INTERVAL * i,
+                present_at: start + SAMPLE_INTERVAL * i,
+                captured_at: start + SAMPLE_INTERVAL * i,
+                capture_us: 0,
+                dxgi: false,
                 final_frame: false,
-                pixels: Some(pixel.clone()),
+                pixels: Some(Arc::new(pixel.clone())),
             });
             queue.enqueue(Frame {
-                at: start + SAMPLE_INTERVAL * i,
+                present_at: start + SAMPLE_INTERVAL * i,
+                captured_at: start + SAMPLE_INTERVAL * i,
+                capture_us: 0,
+                dxgi: false,
                 final_frame: false,
                 pixels: None,
             });
@@ -777,12 +1184,12 @@ mod tests {
         let times: Vec<_> = queue
             .frames
             .iter()
-            .map(|f| f.at.duration_since(start))
+            .map(|f| f.captured_at.duration_since(start))
             .collect();
         assert_eq!(times.first(), Some(&SAMPLE_INTERVAL));
         assert_eq!(times.last(), Some(&(SAMPLE_INTERVAL * 12)));
         assert!(times.windows(2).all(|w| w[1] - w[0] <= SAMPLE_INTERVAL * 6));
-        assert_eq!((queue.compacted, queue.coalesced), (8, 12));
+        assert_eq!((queue.compacted, queue.coalesced), (6, 12));
         assert_eq!(Inbox::new(33_177_600).capacity, 1);
     }
 }

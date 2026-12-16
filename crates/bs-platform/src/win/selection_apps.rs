@@ -72,16 +72,27 @@ pub(super) fn press_generation() -> u64 {
     PRESS.load(Ordering::SeqCst)
 }
 
-impl SelectionFocus {
-    pub(super) fn at_release() -> Option<Self> {
-        let press = press_generation();
-        let control = target(foreground_focus_hwnd());
-        (control.pid != 0).then_some(Self { control, press })
-    }
+pub(super) fn class_name(hwnd: HWND) -> String {
+    let mut name = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) };
+    String::from_utf16_lossy(&name[..n as usize]).to_ascii_lowercase()
+}
 
-    pub(super) fn capture(root: SelectionTarget, press: u64) -> Option<Self> {
-        let control = target(focused_hwnd(root));
-        (control.pid != 0).then_some(Self { control, press })
+impl Default for SelectionFocus {
+    fn default() -> Self {
+        Self {
+            control: SelectionTarget { window: 0, pid: 0 },
+            press: u64::MAX,
+        }
+    }
+}
+
+impl SelectionFocus {
+    pub(super) fn at_release() -> Self {
+        Self {
+            press: press_generation(),
+            control: target(foreground_focus_hwnd()),
+        }
     }
 
     pub(super) fn superseded(self) -> bool {
@@ -90,6 +101,16 @@ impl SelectionFocus {
 }
 
 impl SelectionSample {
+    /// Keep the original document, but start a new press generation at
+    /// the icon click. A further click supersedes the queued acquisition.
+    pub fn at_hover_click(mut self) -> Self {
+        self.focus = Some(SelectionFocus {
+            press: press_generation(),
+            ..Default::default()
+        });
+        self
+    }
+
     pub(super) fn requires_immediate_focus(self, mode: SelectionTriggerMode) -> bool {
         matches!(
             (self.input, mode),
@@ -103,13 +124,32 @@ impl SelectionSample {
         )
     }
 
+    pub(super) fn focus_issue(self, mode: SelectionTriggerMode) -> Option<&'static str> {
+        if mode == SelectionTriggerMode::SelectionHoverIcon {
+            return self.focus.filter(|f| f.superseded()).map(|_| "superseded");
+        }
+        if !self.requires_immediate_focus(mode) {
+            return None;
+        }
+        let focus = self.focus?;
+        if focus.superseded() {
+            return Some("superseded");
+        }
+        // A browser can swap child HWNDs on mouse-up. Only bind a known
+        // native EDIT range or a passive auto-selection to its original control.
+        if focus.control.pid != 0
+            && (mode == SelectionTriggerMode::AutoOnSelect
+                || class_name(focus.control.window as HWND) == "edit")
+            && target(focused_hwnd(self.target)) != focus.control
+        {
+            return Some("native_focus_changed");
+        }
+        None
+    }
+
     pub fn selection_focus_current(self, mode: SelectionTriggerMode) -> bool {
-        !self.requires_immediate_focus(mode)
-            || self.focus.is_some_and(|focus| {
-                still_foreground(self.target)
-                    && target(focused_hwnd(self.target)) == focus.control
-                    && !focus.superseded()
-            })
+        (!self.requires_immediate_focus(mode) || still_foreground(self.target))
+            && self.focus_issue(mode).is_none()
     }
 }
 
@@ -120,7 +160,7 @@ pub fn foreground_sample() -> Option<SelectionSample> {
         input: SelectionInput::Hotkey,
         point: crate::cursor_position()?,
         time: Instant::now(),
-        focus: SelectionFocus::capture(target, press_generation()),
+        focus: Some(SelectionFocus::at_release()),
         clipboard_sequence: 0,
     })
 }
@@ -389,7 +429,11 @@ mod tests {
         };
         assert!(!hotkey.selection_focus_current(SelectionTriggerMode::SelectThenHotkey));
         assert!(!focus.superseded());
+        let hover = sample.at_hover_click();
+        assert_eq!(hover.target, sample.target);
+        assert!(hover.selection_focus_current(SelectionTriggerMode::SelectionHoverIcon));
         invalidate_drag();
+        assert!(!hover.selection_focus_current(SelectionTriggerMode::SelectionHoverIcon));
         assert!(focus.superseded());
     }
 }

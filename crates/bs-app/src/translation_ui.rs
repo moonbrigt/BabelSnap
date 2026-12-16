@@ -7,7 +7,8 @@ use slint::SharedString;
 use crate::{
     MainWindow,
     commands::{BindingChange, Command},
-    ui_bridge::{Bridge, english, toast},
+    io_work::IoCommand,
+    ui_bridge::{Bridge, UiState, english, toast},
     ui_events::{paint_history, selected_history},
     view_model::{self as vm, tr},
 };
@@ -29,10 +30,15 @@ impl Bridge {
             set_count(ui, &text);
         }));
         ui.on_io_source(self.listen(|b, ui, index| {
-            b.set_languages(ui, index, ui.get_target_index());
+            b.set_languages(ui, index, ui.get_target_index(), false);
         }));
         ui.on_io_target(self.listen(|b, ui, index| {
-            b.set_languages(ui, ui.get_source_index(), index);
+            b.set_languages(ui, ui.get_source_index(), index, false);
+        }));
+        ui.on_io_leave_text(self.listen0(|b, ui| {
+            if ui.get_translation_busy() {
+                b.invalidate_translation(ui);
+            }
         }));
         ui.on_io_swap(self.listen0(Self::swap));
         ui.on_io_clear(self.listen0(|b, ui| {
@@ -110,14 +116,19 @@ impl Bridge {
         }));
     }
 
-    pub(crate) fn invalidate_translation(&self, ui: &MainWindow) {
-        let mut state = self.state.lock().expect("UI state poisoned");
+    fn cancel_text_request(&self, ui: &MainWindow, state: &mut UiState) {
         state.translation_ticket = state.translation_ticket.wrapping_add(1);
-        state.result = None;
         if ui.get_translation_busy() {
+            ui.set_translation_busy(false);
             self.send(ui, Command::CancelTranslation);
         }
-        ui.set_translation_busy(false);
+    }
+
+    pub(crate) fn invalidate_translation(&self, ui: &MainWindow) {
+        let mut state = self.state.lock().expect("UI state poisoned");
+        self.cancel_text_request(ui, &mut state);
+        state.result = None;
+        ui.set_swap_text_pending(false);
         ui.set_translated_text("".into());
         ui.set_result_summary("".into());
     }
@@ -177,7 +188,7 @@ impl Bridge {
         );
     }
 
-    fn set_languages(&self, ui: &MainWindow, source: i32, target: i32) {
+    fn set_languages(&self, ui: &MainWindow, source: i32, target: i32, swap_text: bool) {
         if !vm::valid_languages(source, target) {
             return;
         }
@@ -193,7 +204,17 @@ impl Bridge {
         if previous == Some((source, target)) {
             return;
         }
+        // A second picker action may supersede a save before its reply. The
+        // visible result still belongs to the previously persisted pair.
+        let move_result = swap_text && state.pending_languages.is_none() && state.result.is_some();
         state.pending_languages = Some((source, target));
+        // Retire in-flight requests now. Only a persisted route change (paint_snapshot)
+        // can discard a completed translation, its OCR data or its export handle.
+        if state.files.cancel_pending_image(ui) {
+            self.send(ui, Command::Io(IoCommand::CancelImage));
+        }
+        self.cancel_text_request(ui, &mut state);
+        ui.set_swap_text_pending(move_result);
         drop(state);
         ui.set_source_index(source);
         ui.set_target_index(target);
@@ -213,24 +234,30 @@ impl Bridge {
         let source = ui.get_source_index();
         let target = ui.get_target_index() + 1;
         let state = self.state.lock().expect("UI state poisoned");
-        let detected = (ui.get_io_tab() == 0)
-            .then_some(&state)
-            .and_then(|state| state.result.as_ref())
-            .map_or(0, |r| vm::source_index(&r.entry.source_language));
-        drop(state);
-        let next_target = match (source, detected) {
-            (0, 0) if target == 3 => 1,
-            (0, 0) => 3,
-            (0, detected) => detected,
-            (source, _) => source,
+        let detected = match ui.get_io_tab() {
+            0 => state
+                .result
+                .as_ref()
+                .map_or(0, |r| vm::source_index(&r.entry.source_language)),
+            1 => vm::source_index(&state.files.detected_source_language),
+            _ => 0,
         };
-        let translated = ui.get_translated_text();
-        if ui.get_io_tab() == 0 && !translated.is_empty() {
-            self.invalidate_translation(ui);
-            ui.set_source_text(translated.clone());
-            set_count(ui, &translated);
+        drop(state);
+        let next_target = if source == 0 { detected } else { source };
+        if next_target == 0 || next_target == target {
+            toast(
+                ui,
+                tr(
+                    english(ui),
+                    "请先选择与目标语言不同的源语言",
+                    "Choose a different source language before swapping.",
+                )
+                .into(),
+                false,
+            );
+            return;
         }
-        self.set_languages(ui, target, next_target - 1);
+        self.set_languages(ui, target, next_target - 1, ui.get_io_tab() == 0);
     }
 
     pub(crate) fn query_history(&self, ui: &MainWindow, text: String, filter: i32, more: bool) {
@@ -272,6 +299,21 @@ pub(crate) fn show_pending(ui: &MainWindow) {
         .into(),
         false,
     );
+}
+
+pub(crate) fn finish_language_save(ui: &MainWindow, source: &str, target: &str, saved: bool) {
+    if (ui.get_source_index(), ui.get_target_index())
+        != (vm::source_index(source), vm::target_index(target))
+    {
+        return;
+    }
+    // Every source edit/clear and every new language selection revokes the swap.
+    let translated = ui.get_translated_text();
+    if saved && ui.get_swap_text_pending() && !translated.is_empty() {
+        set_count(ui, &translated);
+        ui.set_source_text(translated);
+    }
+    ui.set_swap_text_pending(false);
 }
 
 fn set_count(ui: &MainWindow, text: &str) {

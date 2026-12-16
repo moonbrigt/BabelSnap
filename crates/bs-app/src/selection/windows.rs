@@ -688,6 +688,7 @@ impl Floating {
         if new_session {
             #[cfg(windows)]
             super::popup_dismiss::stop_for(w);
+            bind_popup_events(w);
             self.paint_models(w);
         }
         w.set_busy(true);
@@ -820,10 +821,36 @@ fn bind_popup_window(w: &SelectionPopup, anchor: std::rc::Rc<Cell<Option<IntPoin
         !cfg!(test) && crate::ui_bridge::write_clipboard_text(text).is_ok()
     });
     let weak = w.as_weak();
+    w.window().on_close_requested(move || {
+        if let Some(w) = weak.upgrade() {
+            w.invoke_dismiss();
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
+}
+
+#[cfg(windows)]
+fn dismiss_on_focus_change(active: &Cell<bool>, focused: bool, monitoring: bool) -> bool {
+    // A NOACTIVATE popup normally never had focus. Its serial-tagged listener
+    // owns dismissal. Use blur only as a fallback after actual activation
+    // in this session, never for a queued blur from the previous session.
+    active.replace(focused) && !focused && !monitoring
+}
+
+fn bind_popup_events(w: &SelectionPopup) {
+    let weak = w.as_weak();
+    #[cfg(windows)]
+    let active = Cell::new(false);
     w.window().on_winit_window_event(move |win, ev| {
         match ev {
-            WindowEvent::Focused(false) => {
-                if let Some(w) = weak.upgrade()
+            WindowEvent::Focused(focused) => {
+                #[cfg(windows)]
+                let dismiss =
+                    dismiss_on_focus_change(&active, *focused, super::popup_dismiss::monitoring());
+                #[cfg(not(windows))]
+                let dismiss = !focused;
+                if dismiss
+                    && let Some(w) = weak.upgrade()
                     && w.window().is_visible()
                     && !w.get_pinned()
                 {
@@ -838,13 +865,6 @@ fn bind_popup_window(w: &SelectionPopup, anchor: std::rc::Rc<Cell<Option<IntPoin
             _ => {}
         }
         EventResult::Propagate
-    });
-    let weak = w.as_weak();
-    w.window().on_close_requested(move || {
-        if let Some(w) = weak.upgrade() {
-            w.invoke_dismiss();
-        }
-        slint::CloseRequestResponse::HideWindow
     });
 }
 #[cfg(windows)]
@@ -927,7 +947,7 @@ unsafe extern "system" fn noactivate_window_proc(
         return MA_NOACTIVATE as isize;
     }
     if message == super::popup_dismiss::MESSAGE {
-        super::popup_dismiss::dispatch(hwnd, wparam);
+        super::popup_dismiss::dispatch(hwnd, wparam, lparam);
         return 0;
     }
     if message == WM_NCDESTROY || (message == WM_SHOWWINDOW && wparam == 0) {

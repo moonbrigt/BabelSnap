@@ -14,6 +14,7 @@ use ort::{environment::Environment, session::Session, value::Tensor};
 use crate::{RapidOcrBackend, RapidOcrFiles, RapidOcrSession};
 
 mod batch;
+mod dense;
 #[cfg(all(test, windows))]
 mod real_tests;
 use batch::LineModels;
@@ -77,6 +78,8 @@ fn load_session(
     Ok(OnnxSession {
         detector,
         detector_dimensions,
+        #[cfg(all(test, windows))]
+        detector_runs: 0,
         lines: LineModels::new(
             classifier,
             classifier_dynamic,
@@ -165,6 +168,8 @@ fn inference_error() -> ProviderError {
 struct OnnxSession {
     detector: Session,
     detector_dimensions: (i64, i64),
+    #[cfg(all(test, windows))]
+    detector_runs: usize,
     lines: LineModels,
 }
 
@@ -202,9 +207,35 @@ impl OnnxSession {
     }
 
     fn detect(&mut self, image: &RgbImage) -> Result<Vec<OcrQuad>, ProviderError> {
+        let mut boxes = self.detect_single(image)?;
+        dense::refine(
+            image,
+            &mut boxes,
+            self.detector_dimensions,
+            |source, size| self.detect_at(source, size, FilterType::CatmullRom),
+        )?;
+        boxes.sort_by(|a, b| a.bounds.points[0].y.total_cmp(&b.bounds.points[0].y));
+        // Reorder adjacent detections on approximately the same baseline from left to right.
+        let mut from = 0;
+        while from < boxes.len() {
+            let (_, top, _, height) = boxes[from].bounds.bounding_rect();
+            let count = boxes[from + 1..]
+                .iter()
+                .take_while(|quad| {
+                    let (_, y, _, other_height) = quad.bounds.bounding_rect();
+                    (y - top).abs() <= height.min(other_height) * 0.35
+                })
+                .count();
+            boxes[from..=from + count]
+                .sort_by(|a, b| a.bounds.points[0].x.total_cmp(&b.bounds.points[0].x));
+            from += count + 1;
+        }
+        Ok(join_word_fragments(boxes, image))
+    }
+
+    fn detect_single(&mut self, image: &RgbImage) -> Result<Vec<Detection>, ProviderError> {
         let (w, h) = image.dimensions();
         let (px, py) = detector_padding(w, h);
-        let source = image;
         let padded;
         let image = if px == 0 && py == 0 {
             image
@@ -218,13 +249,37 @@ impl OnnxSession {
             &padded
         };
         let (det_w, det_h) = detector_size(image.width(), image.height(), self.detector_dimensions);
+        let mut boxes = self.detect_at(image, (det_w, det_h), FilterType::Triangle)?;
+        if px != 0 || py != 0 {
+            boxes.retain_mut(|det| {
+                for p in det.bounds.points.iter_mut().chain(&mut det.raw.points) {
+                    p.x = (p.x - f64::from(px)).clamp(0., f64::from(w));
+                    p.y = (p.y - f64::from(py)).clamp(0., f64::from(h));
+                }
+                let (_, _, width, height) = det.bounds.bounding_rect();
+                width >= 1. && height >= 1.
+            });
+        }
+        Ok(boxes)
+    }
+
+    fn detect_at(
+        &mut self,
+        image: &RgbImage,
+        (det_w, det_h): (u32, u32),
+        filter: FilterType,
+    ) -> Result<Vec<Detection>, ProviderError> {
         let resized;
         let pixels = if (det_w, det_h) == image.dimensions() {
             image
         } else {
-            resized = image::imageops::resize(image, det_w, det_h, FilterType::Triangle);
+            resized = image::imageops::resize(image, det_w, det_h, filter);
             &resized
         };
+        #[cfg(all(test, windows))]
+        {
+            self.detector_runs += 1;
+        }
         let input = tensor(std::slice::from_ref(pixels), det_w)?;
         let output = self
             .detector
@@ -242,40 +297,13 @@ impl OnnxSession {
         {
             return Err(inference_error());
         }
-        let mut boxes = detection_boxes(
+        Ok(detection_boxes(
             data,
             width as usize,
             height as usize,
             f64::from(image.width()),
             f64::from(image.height()),
-        );
-        if px != 0 || py != 0 {
-            boxes.retain_mut(|det| {
-                for p in det.bounds.points.iter_mut().chain(&mut det.raw.points) {
-                    p.x = (p.x - f64::from(px)).clamp(0., f64::from(w));
-                    p.y = (p.y - f64::from(py)).clamp(0., f64::from(h));
-                }
-                let (_, _, width, height) = det.bounds.bounding_rect();
-                width >= 1. && height >= 1.
-            });
-        }
-        boxes.sort_by(|a, b| a.bounds.points[0].y.total_cmp(&b.bounds.points[0].y));
-        // Reorder adjacent detections on approximately the same baseline from left to right.
-        let mut from = 0;
-        while from < boxes.len() {
-            let (_, top, _, height) = boxes[from].bounds.bounding_rect();
-            let count = boxes[from + 1..]
-                .iter()
-                .take_while(|quad| {
-                    let (_, y, _, other_height) = quad.bounds.bounding_rect();
-                    (y - top).abs() <= height.min(other_height) * 0.35
-                })
-                .count();
-            boxes[from..=from + count]
-                .sort_by(|a, b| a.bounds.points[0].x.total_cmp(&b.bounds.points[0].x));
-            from += count + 1;
-        }
-        Ok(join_word_fragments(boxes, source))
+        ))
     }
 }
 
@@ -288,22 +316,23 @@ struct Detection {
 // DBNet shrinks each word before expansion. Compare consecutive raw components,
 // never the accumulating line, so padding cannot bridge a column gutter.
 fn join_word_fragments(boxes: Vec<Detection>, image: &RgbImage) -> Vec<OcrQuad> {
-    let mut lines: Vec<OcrQuad> = Vec::with_capacity(boxes.len());
-    let mut previous = None;
-    for det in boxes {
-        if let Some(last) = lines.last_mut()
-            && previous.is_some_and(|prev| same_line(prev, det, image))
-        {
-            let (x, y, w, h) = last.bounding_rect();
-            let (u, v, a, b) = det.bounds.bounding_rect();
-            let top = y.min(v);
-            *last = OcrQuad::from_rect(x, top, (x + w).max(u + a) - x, (y + h).max(v + b) - top);
-        } else {
-            lines.push(det.bounds);
-        }
-        previous = Some(det);
-    }
-    lines
+    word_groups(&boxes, image).map(joined_bounds).collect()
+}
+
+fn word_groups<'a>(
+    boxes: &'a [Detection],
+    image: &'a RgbImage,
+) -> impl Iterator<Item = &'a [Detection]> {
+    boxes.chunk_by(|left, right| same_line(*left, *right, image))
+}
+
+fn joined_bounds(group: &[Detection]) -> OcrQuad {
+    group[1..].iter().fold(group[0].bounds, |last, det| {
+        let (x, y, w, h) = last.bounding_rect();
+        let (u, v, a, b) = det.bounds.bounding_rect();
+        let top = y.min(v);
+        OcrQuad::from_rect(x, top, (x + w).max(u + a) - x, (y + h).max(v + b) - top)
+    })
 }
 
 fn same_line(left: Detection, right: Detection, image: &RgbImage) -> bool {
@@ -315,6 +344,23 @@ fn same_line(left: Detection, right: Detection, image: &RgbImage) -> bool {
         let (_, _, width, height) = det.bounds.bounding_rect();
         height <= width * 1.5 && (det.raw.points[0].y - det.raw.points[1].y).abs() <= unit * 0.15
     };
+    // A short line number may be a separate, slightly smaller component.
+    // Only bridge it to a longer neighbour on the same tight baseline.
+    let (_, top, _, height) = left.bounds.bounding_rect();
+    let (_, other_top, _, other_height) = right.bounds.bounding_rect();
+    if height <= 11.
+        && height == other_height
+        && (top - other_top).abs() <= 1.
+        && (left.raw.points[0].y - left.raw.points[1].y).abs() <= unit * 0.15
+        && h <= 2. * w
+        && horizontal(right)
+        && w <= 2. * unit
+        && a >= 3. * unit
+        && (0.0..=1.5 * unit).contains(&gap)
+        && (y + h / 2. - v - b / 2.).abs() <= 0.35 * unit
+    {
+        return true;
+    }
     if unit <= 0.0
         || !horizontal(left)
         || !horizontal(right)
@@ -417,6 +463,12 @@ fn tensor(images: &[RgbImage], width: u32) -> Result<Tensor<f32>, ProviderError>
     }
     Tensor::from_array(([images.len(), 3, rows, stride], input.into_boxed_slice()))
         .map_err(|_| inference_error())
+}
+
+fn contrast(a: &[u8; 3], b: &[u8; 3]) -> u8 {
+    a[0].abs_diff(b[0])
+        .max(a[1].abs_diff(b[1]))
+        .max(a[2].abs_diff(b[2]))
 }
 
 fn sample(image: &RgbImage, x: f64, y: f64) -> image::Rgb<u8> {

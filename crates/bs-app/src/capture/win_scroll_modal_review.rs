@@ -305,7 +305,18 @@ fn make_fixture(region: IntRect, browser: bool) -> Box<Fixture> {
         DwmFlush();
     }
     activate_fixture(hwnd, region);
+    // Foreground activation can schedule a repaint after the first flush.
+    // Present it before taking the reference image for the fixed chrome.
+    unsafe {
+        UpdateWindow(hwnd);
+        DwmFlush();
+    }
     fixture
+}
+
+fn fixture_cursor() -> Option<IntPoint> {
+    let mut point = POINT::default();
+    (unsafe { GetPhysicalCursorPos(&mut point) } != 0).then_some(IntPoint::new(point.x, point.y))
 }
 
 fn activate_fixture(hwnd: HWND, region: IntRect) {
@@ -314,14 +325,14 @@ fn activate_fixture(hwnd: HWND, region: IntRect) {
     }
     // A background test process can display a popup without being allowed to
     // activate it. Click the fixture's inert header to exercise normal activation.
-    let saved = cursor_position().expect("the fixture needs the active desktop");
+    let saved = fixture_cursor().expect("the fixture needs the active desktop");
     let point = POINT {
         x: region.x + 490,
         y: region.y + 92,
     };
-    assert_eq!(unsafe { WindowFromPoint(point) }, hwnd);
+    assert_eq!(unsafe { WindowFromPhysicalPoint(point) }, hwnd);
     assert!(unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } >= 0);
-    assert_ne!(unsafe { SetCursorPos(point.x, point.y) }, 0);
+    assert_ne!(unsafe { SetPhysicalCursorPos(point.x, point.y) }, 0);
     let click = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|flags| INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -331,6 +342,17 @@ fn activate_fixture(hwnd: HWND, region: IntRect) {
             },
         },
     });
+    let actual = fixture_cursor().expect("read physical fixture landing");
+    assert_eq!(actual, IntPoint::new(point.x, point.y));
+    assert_eq!(
+        unsafe {
+            WindowFromPhysicalPoint(POINT {
+                x: actual.x,
+                y: actual.y,
+            })
+        },
+        hwnd
+    );
     assert_eq!(
         unsafe {
             SendInput(
@@ -349,8 +371,8 @@ fn activate_fixture(hwnd: HWND, region: IntRect) {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    if cursor_position() == Some(IntPoint::new(point.x, point.y)) {
-        unsafe { SetCursorPos(saved.x, saved.y) };
+    if fixture_cursor() == Some(IntPoint::new(point.x, point.y)) {
+        unsafe { SetPhysicalCursorPos(saved.x, saved.y) };
     }
 }
 
@@ -385,6 +407,7 @@ fn drive(region: IntRect, screen: IntRect, start: Start, fixture: &Fixture) -> S
     let thread_id = unsafe { GetCurrentThreadId() };
     let fixture_hwnd = fixture.window.0 as usize;
     let wheels = fixture.wheels.clone();
+    REVIEW_BOTTOM.store(false, Relaxed);
     let input = thread::spawn(move || {
         let target = ScrollTarget::at(center).unwrap();
         let deadline = Instant::now() + Duration::from_secs(12);
@@ -401,13 +424,13 @@ fn drive(region: IntRect, screen: IntRect, start: Start, fixture: &Fixture) -> S
             }
             thread::sleep(Duration::from_millis(20));
         };
-        let prior = cursor_position();
+        let prior = fixture_cursor();
         let mut positioned = true;
         if start == Start::Button {
             // Direct messages only to the test-owned bar. No system click.
             unsafe {
-                positioned =
-                    SetCursorPos(button.x, button.y) != 0 && cursor_position() == Some(button);
+                positioned = SetPhysicalCursorPos(button.x, button.y) != 0
+                    && fixture_cursor() == Some(button);
                 PostMessageW(bar, WM_LBUTTONDOWN, 0, ((y << 16) | toggle) as isize);
                 PostMessageW(bar, WM_LBUTTONUP, 0, ((y << 16) | toggle) as isize);
             }
@@ -417,7 +440,7 @@ fn drive(region: IntRect, screen: IntRect, start: Start, fixture: &Fixture) -> S
         let mut parked = Vec::new();
         while wheels.offset.load(Relaxed) < ADVANCE && Instant::now() < deadline {
             if automatic && wheels.offset.load(Relaxed) > 0 {
-                parked.push(cursor_position());
+                parked.push(fixture_cursor());
             }
             if !automatic && target.inject_wheel(center, -120).is_err() {
                 break;
@@ -428,23 +451,40 @@ fn drive(region: IntRect, screen: IntRect, start: Start, fixture: &Fixture) -> S
             thread::sleep(WHEEL_INTERVAL * 6);
             let settled_wheels = wheels.system.load(Relaxed);
             thread::sleep(WHEEL_INTERVAL * 2);
-            wheels.system.load(Relaxed) == settled_wheels
+            // The viewport reaches its end before capture has necessarily
+            // consumed the final wheel. Check restoration only after the
+            // host has actually declared Bottom and released its watch.
+            while !REVIEW_BOTTOM.load(std::sync::atomic::Ordering::Acquire)
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            REVIEW_BOTTOM.load(std::sync::atomic::Ordering::Acquire)
+                && wheels.system.load(Relaxed) == settled_wheels
         } else {
             true
         };
-        let restored = cursor_position();
+        let restored = fixture_cursor();
         unsafe {
             PostMessageW(bar, WM_LBUTTONDOWN, 0, ((y << 16) | x) as isize);
             PostMessageW(bar, WM_LBUTTONUP, 0, ((y << 16) | x) as isize);
         }
         if start == Start::Button
-            && cursor_position() == Some(button)
+            && fixture_cursor() == Some(button)
             && let Some(p) = prior
         {
-            unsafe { SetCursorPos(p.x, p.y) };
+            unsafe { SetPhysicalCursorPos(p.x, p.y) };
         }
         assert!(positioned, "pointer did not reach the auto-scroll button");
-        assert!(settled, "wheel kept firing after bottom");
+        assert_eq!(
+            wheels.offset.load(Relaxed),
+            ADVANCE,
+            "{start:?} stopped early"
+        );
+        assert!(
+            settled,
+            "{start:?} did not settle after reaching the bottom"
+        );
         if automatic {
             assert!(
                 !parked.is_empty(),
@@ -512,10 +552,10 @@ fn native_modal_manual_and_auto_scroll() {
         let automatic = start != Start::Manual;
         let fixture = make_fixture(region, start == Start::Browser);
         assert_eq!(unsafe { GetForegroundWindow() }, fixture.window.0);
-        let prior = cursor_position().unwrap();
+        let prior = fixture_cursor().unwrap();
         let sidebar = IntPoint::new(region.x + 85, region.y + 210);
         if matches!(start, Start::Hotkey | Start::Browser) {
-            assert_ne!(unsafe { SetCursorPos(sidebar.x, sidebar.y) }, 0);
+            assert_ne!(unsafe { SetPhysicalCursorPos(sidebar.x, sidebar.y) }, 0);
         }
         let initial = capture(region).unwrap();
         if !automatic {
@@ -526,8 +566,8 @@ fn native_modal_manual_and_auto_scroll() {
             .unwrap();
         }
         let session = drive(region, screen, start, &fixture);
-        if matches!(start, Start::Hotkey | Start::Browser) && cursor_position() == Some(sidebar) {
-            unsafe { SetCursorPos(prior.x, prior.y) };
+        if matches!(start, Start::Hotkey | Start::Browser) && fixture_cursor() == Some(sidebar) {
+            unsafe { SetPhysicalCursorPos(prior.x, prior.y) };
         }
         let final_frame = materialize(&session);
         assert_eq!(fixture.wheels.offset.load(Relaxed), ADVANCE);

@@ -466,7 +466,109 @@ pub enum UpdateStage {
     Apply,
 }
 
+/// Only internal stage names and numeric DXGI errors may reach the log.
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollFallback {
+    pub(crate) stage: &'static str,
+    pub(crate) code: Option<i32>,
+    pub(crate) trigger: Option<i32>,
+}
+
+/// Scroll telemetry is limited to backend choice, dimensions, counts and timings.
+pub enum ScrollEvent {
+    Start {
+        fallback: Option<ScrollFallback>,
+        w: i32,
+        h: i32,
+    },
+    NoOverlap {
+        capture_us: u64,
+        match_us: u64,
+        queue: usize,
+        compacted: u32,
+    },
+    Summary {
+        dxgi: bool,
+        frames: u64,
+        matched: u64,
+        stationary: u64,
+        no_overlap: u64,
+        compacted: u32,
+        capture_us: [u64; 2],
+        match_us: [u64; 2],
+        height: u32,
+    },
+}
+
+#[test]
+fn scroll_start_reports_the_failed_operation_and_rebuild_trigger() {
+    let event = ScrollEvent::Start {
+        fallback: Some(ScrollFallback {
+            stage: "duplicate_output",
+            code: Some(0x80070005u32 as i32),
+            trigger: Some(0x887A0026u32 as i32),
+        }),
+        w: 819,
+        h: 595,
+    };
+    assert_eq!(
+        event.line(42),
+        "scroll stage=start backend=gdi w=819 h=595 fallback=duplicate_output hresult=0x80070005 trigger=0x887A0026 unix_ms=42\n"
+    );
+}
+
+impl ScrollEvent {
+    pub fn record(self) {
+        record(|| Event(EventData::Scroll(self)));
+    }
+
+    fn line(self, unix_ms: u128) -> String {
+        let backend = |dxgi| if dxgi { "dxgi" } else { "gdi" };
+        match self {
+            Self::Start { fallback, w, h } => {
+                let mut line = format!(
+                    "scroll stage=start backend={} w={w} h={h}",
+                    backend(fallback.is_none())
+                );
+                if let Some(reason) = fallback {
+                    line.push_str(&format!(" fallback={}", reason.stage));
+                    if let Some(code) = reason.code {
+                        line.push_str(&format!(" hresult=0x{code:08X}"));
+                    }
+                    if let Some(code) = reason.trigger {
+                        line.push_str(&format!(" trigger=0x{code:08X}"));
+                    }
+                }
+                format!("{line} unix_ms={unix_ms}\n")
+            }
+            Self::NoOverlap {
+                capture_us,
+                match_us,
+                queue,
+                compacted,
+            } => format!(
+                "scroll stage=no_overlap capture_us={capture_us} match_us={match_us} queue={queue} compacted={compacted} unix_ms={unix_ms}\n"
+            ),
+            Self::Summary {
+                dxgi,
+                frames,
+                matched,
+                stationary,
+                no_overlap,
+                compacted,
+                capture_us: [c50, c95],
+                match_us: [m50, m95],
+                height,
+            } => format!(
+                "scroll stage=summary backend={} frames={frames} matched={matched} stationary={stationary} no_overlap={no_overlap} compacted={compacted} capture_p50_us={c50} capture_p95_us={c95} match_p50_us={m50} match_p95_us={m95} height={height} unix_ms={unix_ms}\n",
+                backend(dxgi)
+            ),
+        }
+    }
+}
+
 enum EventData {
+    Scroll(ScrollEvent),
     Timing {
         id: u64,
         stage: Stage,
@@ -560,6 +662,7 @@ impl Event {
             .unwrap_or_default()
             .as_millis();
         match self.0 {
+            EventData::Scroll(event) => event.line(unix_ms),
             EventData::Timing {
                 id,
                 stage,
@@ -723,29 +826,53 @@ mod tests {
     }
 
     #[test]
-    fn focus_check_serializes_only_allowlisted_reason_tokens() {
-        for token in [
-            "foreground_changed",
-            "native_focus_changed",
-            "uia_focus_missing",
-            "uia_element_changed",
-            "uia_compare_error",
-            "cancelled",
-            "protected",
+    fn selection_logs_distinguish_empty_stale_and_unavailable() {
+        for stage in [
+            "uia_selection",
+            "uia_selection_after_release",
+            "edit_selection",
         ] {
-            let line = selection_diag::event("focus_check", token, Instant::now())
-                .line(SystemTime::UNIX_EPOCH);
-            let (prefix, outcome) = line.split_once(" outcome=").unwrap();
-            assert!(
-                prefix
-                    .strip_prefix("selection unix_ms=0 stage=focus_check elapsed_ms=")
-                    .unwrap()
-                    .parse::<u128>()
-                    .is_ok()
-            );
-            assert_eq!(outcome, format!("{token}\n"));
+            for outcome in ["empty", "stale", "unavailable", "range_changed"] {
+                let line = selection_diag::event(stage, outcome, Instant::now())
+                    .line(SystemTime::UNIX_EPOCH);
+                assert!(line.contains(&format!(" stage={stage} ")));
+                assert!(line.ends_with(&format!(" outcome={outcome}\n")));
+            }
         }
-        let line = selection_diag::event("focus_check", "private window title", Instant::now())
+    }
+
+    #[test]
+    fn selection_aborts_serialize_only_allowlisted_reason_tokens() {
+        for (stage, token) in [
+            ("acquire_target", "foreground_changed"),
+            ("acquire_target", "native_focus_changed"),
+            ("acquire_target", "self_window"),
+            ("acquire", "cancelled"),
+            ("hover_click", "superseded"),
+            ("clipboard_copy_skip", "terminal"),
+            ("clipboard_backup", "snapshot_too_large"),
+            ("clipboard_inject", "partial"),
+            ("clipboard_open", "busy_timeout"),
+            ("clipboard_backup", "enumeration_failed"),
+            ("clipboard_backup", "no_payload"),
+            ("clipboard_backup", "marker_registration_failed"),
+            ("clipboard_backup", "allocation_failed"),
+            ("clipboard_read", "data_unavailable"),
+            ("clipboard_read", "empty_format"),
+            ("clipboard_read", "text_too_large"),
+            ("clipboard_read", "lock_failed"),
+            ("clipboard_restore", "sequence_changed"),
+            ("clipboard_restore", "empty_failed"),
+            ("clipboard_restore", "set_data_failed"),
+            ("clipboard_read", "invalid_or_empty"),
+            ("clipboard_deadline", "timeout"),
+        ] {
+            let line =
+                selection_diag::event(stage, token, Instant::now()).line(SystemTime::UNIX_EPOCH);
+            assert!(line.contains(&format!(" stage={stage} ")));
+            assert!(line.ends_with(&format!(" outcome={token}\n")));
+        }
+        let line = selection_diag::event("acquire_target", "private window title", Instant::now())
             .line(SystemTime::UNIX_EPOCH);
         assert!(line.ends_with(" outcome=unknown\n"));
     }

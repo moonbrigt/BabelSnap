@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     PlatformError, SelectionCallback, SelectionSample, SelectionTarget, clamp_to_work_area,
-    macos_common::{ALT, CMD, CTRL, SHIFT, secure_subrole},
+    macos_common::{ALT, CMD, CTRL, SHIFT},
 };
 use bs_core::{
     HoldModifier, IntPoint, IntRect, SelectionSettings, SelectionTriggerMode,
@@ -232,7 +232,7 @@ unsafe fn ax_string(element: Id, name: &str) -> Result<Option<String>> {
             return Ok(None);
         };
         if CFGetTypeID(value.id()) != CFStringGetTypeID() {
-            return Err(PlatformError::SelectionProtected);
+            return Err(PlatformError::Unavailable("无法读取选中文字"));
         }
         rust_string(value.id())
             .map(Some)
@@ -256,12 +256,6 @@ unsafe fn focus(system: Id, t: SelectionTarget) -> Result<Option<Cf>> {
         }
         if ax_string(element.id(), "AXRole")?.is_none() {
             return Ok(None);
-        }
-        if ax_string(element.id(), "AXSubrole")?
-            .as_deref()
-            .is_some_and(secure_subrole)
-        {
-            return Err(PlatformError::SelectionProtected);
         }
         Ok(Some(element))
     }

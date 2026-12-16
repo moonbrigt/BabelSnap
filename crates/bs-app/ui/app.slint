@@ -9,7 +9,7 @@ import { DeveloperView } from "views/developer.slint";
 import { DiagnosticRow } from "types.slint";
 import { GeneralView } from "views/general.slint";
 import { IoTranslateView } from "views/io_translate.slint";
-import { IoFiles } from "views/io_files.slint";
+import { IoFiles, PathChooser } from "views/io_files.slint";
 import { HistoryView } from "views/history.slint";
 import { SelectionSettingsView } from "views/selection_settings.slint";
 export { SelectionHover } from "views/selection_hover.slint";
@@ -86,6 +86,18 @@ export component MainWindow inherits Window {
     in-out property <int> lab-category;
     in-out property <string> results-draft;
     in-out property <int> io-tab;
+    callback io-leave-text();
+    private property <bool> choosing-image;
+    out property <bool> io-editing: path-chooser.is-open || TextInputInterface.text-input-focused;
+    public function show-path-chooser(image: bool) {
+        root.choosing-image = image;
+        path-chooser.show();
+    }
+    path-chooser := PathChooser {
+        for-image: root.choosing-image;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+    }
     in-out property <string> source-text;
     in property <string> translated-text;
     in-out property <int> source-index;
@@ -93,6 +105,7 @@ export component MainWindow inherits Window {
     in property <int> char-count;
     in property <string> result-summary;
     in property <bool> translation-busy;
+    in property <bool> swap-text-pending;
 
     in-out property <string> history-search;
     in-out property <int> history-filter;
@@ -530,6 +543,7 @@ export component MainWindow inherits Window {
                         if root.ready && !root.pool-open && root.active-page == UiPage.io: IoTranslateView {
                             binding: root.binding;
                             active-tab <=> root.io-tab;
+                            leave-text => { root.io-leave-text(); }
                             source <=> root.source-text;
                             translated: root.translated-text;
                             source-index <=> root.source-index;
@@ -537,7 +551,7 @@ export component MainWindow inherits Window {
                             count: root.char-count;
                             result-summary: root.result-summary;
                             busy: root.translation-busy;
-                            ready: root.ready;
+                            ready: root.ready && !root.update-open && !root.inspecting-disabled;
                             source-edited(text) => { root.source-edited(text); }
                             set-source(index) => { root.io-source(index); }
                             set-target(index) => { root.io-target(index); }

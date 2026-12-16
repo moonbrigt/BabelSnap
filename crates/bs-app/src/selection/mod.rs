@@ -50,6 +50,8 @@ pub(crate) struct Coordinator {
     queue: Queue,
     #[cfg(windows)]
     popup_session: Option<u64>,
+    #[cfg(windows)]
+    focus_current: fn(SelectionSample, SelectionTriggerMode) -> bool,
     hover: Option<Request>,
     updates: UnboundedSender<Update>,
 }
@@ -69,6 +71,8 @@ impl Coordinator {
             queue: Default::default(),
             #[cfg(windows)]
             popup_session: None,
+            #[cfg(windows)]
+            focus_current: SelectionSample::selection_focus_current,
             hover: None,
             updates,
         }
@@ -219,9 +223,20 @@ impl Coordinator {
             },
             Operation::Hover(id) if id == self.queue.generation => {
                 if let Some(request) = self.hover.take() {
+                    #[cfg(windows)]
+                    let request = Request {
+                        sample: request.sample.at_hover_click(),
+                        ..request
+                    };
+                    selection_diag::record("hover_click", "ready", request.sample.time);
                     self.queue
                         .submit(service.clone(), request, self.updates.clone())
+                } else {
+                    selection_diag::Timer::start().finish("hover_click", "stale");
                 }
+            }
+            Operation::Hover(_) => {
+                selection_diag::Timer::start().finish("hover_click", "superseded")
             }
             Operation::Retry(id, target, model_id) if id == self.queue.session_id => {
                 if let Some(mut req) = self.queue.request.clone() {
@@ -278,6 +293,29 @@ impl Coordinator {
         }
     }
 
+    #[cfg(windows)]
+    fn retire_pending_drag(
+        &mut self,
+        superseded: impl FnOnce(SelectionSample, SelectionTriggerMode) -> bool,
+        emit: &impl Fn(Display),
+    ) {
+        if let Some(settings) = &self.settings
+            && matches!(
+                settings.mode,
+                SelectionTriggerMode::HoldModifierDrag | SelectionTriggerMode::AutoOnSelect
+            )
+            && let Some(req) = &self.queue.request
+            && req.text.is_none()
+            && matches!(req.sample.input, SelectionInput::Up { .. })
+            && superseded(req.sample, settings.mode)
+        {
+            selection_diag::record("acquire", "superseded", req.sample.time);
+            emit(Display::WaitingForCtrl(self.queue.generation, None));
+            self.queue.cancel();
+            self.close_superseded_popup(emit);
+        }
+    }
+
     fn input(
         &mut self,
         service: &Arc<AppService>,
@@ -291,18 +329,7 @@ impl Coordinator {
             // Retire only pending acquisition. A click on a popup must not
             // discard an already acquired translation or its retry context.
             #[cfg(windows)]
-            if self.settings.as_ref().is_some_and(|s| {
-                matches!(
-                    s.mode,
-                    SelectionTriggerMode::HoldModifierDrag | SelectionTriggerMode::AutoOnSelect
-                )
-            }) && self.queue.request.as_ref().is_some_and(|req| {
-                req.text.is_none() && matches!(req.sample.input, SelectionInput::Up { .. })
-            }) {
-                emit(Display::WaitingForCtrl(self.queue.generation, None));
-                self.queue.cancel();
-                self.close_superseded_popup(emit);
-            }
+            self.retire_pending_drag(|_, _| true, emit);
             if self.hover.is_some() || (!cfg!(windows) && self.queue.request.is_some()) {
                 emit(Display::Outside(sample.point));
             }
@@ -316,6 +343,7 @@ impl Coordinator {
             return Ok(());
         }
         let Some(settings) = &self.settings else {
+            selection_diag::record("gesture", "paused", sample.time);
             return Ok(());
         };
         let check = bs_platform::selection_diag::Timer::start();
@@ -425,7 +453,10 @@ impl Coordinator {
             app,
             direct: action.kind == ActionKind::DirectCopy,
             text: None,
-            target: service.binding(MODULE)?.target_language,
+            target: service
+                .binding(MODULE)
+                .inspect_err(|_| selection_diag::record("acquire", "settings_failed", sample.time))?
+                .target_language,
             model_id: None,
         };
         if action.kind == ActionKind::Hover {
@@ -445,6 +476,17 @@ impl Coordinator {
         service: &Arc<AppService>,
         emit: &impl Fn(Display),
     ) -> AppResult<()> {
+        // The worker can finish just before the next press. Its result can
+        // reach us before the hook resolver has delivered that press.
+        #[cfg(windows)]
+        if matches!(&update, Update::Acquired(id, _) | Update::Finished(id, _) | Update::WaitingForCtrl(id, true) if *id == self.queue.generation)
+        {
+            let focus_current = self.focus_current;
+            self.retire_pending_drag(
+                |sample, mode| sample.focus.is_some() && !focus_current(sample, mode),
+                emit,
+            );
+        }
         match update {
             Update::Input(epoch, sample) if epoch == self.epoch && sample.time >= self.origin => {
                 self.input(service, sample, emit)?
@@ -534,7 +576,6 @@ impl Coordinator {
                             code,
                             "selection-empty"
                                 | "selection-clipboard"
-                                | "selection-protected"
                                 | "selection-release"
                                 | "selection-clipboard-too-large"
                         )

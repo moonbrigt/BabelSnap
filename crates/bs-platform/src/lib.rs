@@ -32,6 +32,55 @@ mod macos_common;
 #[cfg(target_os = "windows")]
 mod win;
 
+#[cfg(windows)]
+#[path = "win/dxgi_capture.rs"]
+mod dxgi_capture;
+#[cfg(windows)]
+pub use dxgi_capture::{StreamCaptureFrame, StreamRegionCapturer};
+
+#[cfg(windows)]
+#[path = "win/native_text.rs"]
+mod gdi_text;
+
+/// Short-lived, thread-local text strikes for offscreen image translation.
+pub mod native_text {
+    #[cfg(windows)]
+    pub use super::gdi_text::Strike;
+
+    pub struct LineMetrics {
+        pub width: u32,
+        pub height: u32,
+        /// Pixel advances indexed by Unicode scalar, including zero-width marks.
+        pub advances: Vec<f32>,
+    }
+
+    /// Tightly cropped, one-channel ink. Baseline is relative to the crop.
+    pub struct Mask {
+        pub width: u32,
+        pub height: u32,
+        pub baseline: i32,
+        pub alpha: Vec<u8>,
+    }
+
+    #[cfg(not(windows))]
+    pub struct Strike;
+
+    #[cfg(not(windows))]
+    impl Strike {
+        pub fn new(_size: f32, _bold: bool) -> Option<Self> {
+            None
+        }
+
+        pub fn measure_line(&self, _text: &str) -> Option<LineMetrics> {
+            None
+        }
+
+        pub fn rasterize(&self, _text: &str, _light_ink: bool) -> Option<Mask> {
+            None
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::selection::write_wayland_clipboard;
 #[cfg(target_os = "linux")]
@@ -75,8 +124,6 @@ pub enum PlatformError {
     Unsupported(&'static str),
     #[error("{0}")]
     Unavailable(&'static str),
-    #[error("密码输入框中的选区受到保护")]
-    SelectionProtected,
     #[error("请松开修饰键后重新划选")]
     SelectionKeysHeld,
     #[error("快捷键已被占用或被系统保留，请录制其他组合")]

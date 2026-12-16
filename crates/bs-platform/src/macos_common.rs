@@ -124,10 +124,6 @@ pub(super) fn language<'a>(hint: &str, supported: &'a [String]) -> Option<&'a st
         })
         .map(String::as_str)
 }
-pub(super) fn secure_subrole(value: &str) -> bool {
-    value == "AXSecureTextField"
-}
-
 pub(super) const SHIFT: u64 = 1 << 17;
 pub(super) const CTRL: u64 = 1 << 18;
 pub(super) const ALT: u64 = 1 << 19;
@@ -247,11 +243,6 @@ mod tests {
         ] {
             assert_eq!(language(hint, &tags), want);
         }
-    }
-    #[test]
-    fn password_subrole_is_protected() {
-        assert!(secure_subrole("AXSecureTextField"));
-        assert!(!secure_subrole("AXTextField"));
     }
     #[test]
     fn key_table_and_modifier_bits() {

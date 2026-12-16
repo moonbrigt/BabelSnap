@@ -21,7 +21,8 @@ thread_local! {
     static SERIAL: Cell<usize> = const { Cell::new(0) };
     // The Win32 callbacks run on their own message loop, even while the UI is busy.
     static DISPATCH: Cell<Option<Dispatch>> = const { Cell::new(None) };
-    static DISMISS_QUEUED: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static TEST_FOREGROUND: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 struct Watch {
@@ -154,9 +155,51 @@ pub(super) fn stop_for(popup: &SelectionPopup) {
     });
 }
 
+pub(super) fn monitoring() -> bool {
+    WATCH.with_borrow(Option::is_some)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reason {
+    OutsideClick,
+    Foreground(usize),
+}
+
+fn current_foreground() -> usize {
+    #[cfg(test)]
+    if let Some(hwnd) = TEST_FOREGROUND.get() {
+        return hwnd;
+    }
+    unsafe { GetForegroundWindow() as usize }
+}
+
+impl Reason {
+    fn from_message(param: isize) -> Self {
+        if param == 0 {
+            Self::OutsideClick
+        } else {
+            Self::Foreground(param as usize)
+        }
+    }
+
+    fn param(self) -> isize {
+        match self {
+            Self::OutsideClick => 0,
+            Self::Foreground(hwnd) => hwnd as isize,
+        }
+    }
+
+    fn valid(self, popup: usize) -> bool {
+        match self {
+            Self::OutsideClick => true,
+            Self::Foreground(hwnd) => hwnd != 0 && hwnd != popup && current_foreground() == hwnd,
+        }
+    }
+}
+
 impl Dispatch {
-    fn post_dismiss(self) -> bool {
-        unsafe { PostMessageW(self.hwnd as HWND, MESSAGE, self.serial, 0) != 0 }
+    fn post_dismiss(self, reason: Reason) -> bool {
+        unsafe { PostMessageW(self.hwnd as HWND, MESSAGE, self.serial, reason.param()) != 0 }
     }
 
     fn outside(self, point: POINT) -> bool {
@@ -168,18 +211,12 @@ impl Dispatch {
                 && point.y < rect.bottom)
     }
 
-    fn foreground_changed(self, hwnd: HWND) -> bool {
-        hwnd as usize != self.hwnd && !hwnd.is_null()
-    }
-}
-
-fn notify_if(reason: impl FnOnce(Dispatch) -> bool) {
-    if let Some(target) = DISPATCH.get()
-        && !DISMISS_QUEUED.get()
-        && reason(target)
-        && target.post_dismiss()
-    {
-        DISMISS_QUEUED.set(true);
+    fn notify(self, reason: Reason) {
+        // A queued foreground event can expire. It must never suppress a
+        // subsequent click or a switch to another foreground window.
+        if reason.valid(self.hwnd) && !self.post_dismiss(reason) {
+            bs_platform::selection_diag::Timer::start().finish("popup_dismiss", "monitor_failed");
+        }
     }
 }
 
@@ -191,7 +228,11 @@ unsafe extern "system" fn mouse(code: i32, message: usize, data: isize) -> isize
         )
     {
         let event = unsafe { &*(data as *const MSLLHOOKSTRUCT) };
-        notify_if(|target| target.outside(event.pt));
+        if let Some(target) = DISPATCH.get()
+            && target.outside(event.pt)
+        {
+            target.notify(Reason::OutsideClick);
+        }
     }
     unsafe { CallNextHookEx(null_mut(), code, message, data) }
 }
@@ -205,10 +246,14 @@ unsafe extern "system" fn foreground(
     _: u32,
     _: u32,
 ) {
-    notify_if(|target| target.foreground_changed(hwnd));
+    // Out-of-context events can arrive after the foreground already changed back.
+    if let Some(target) = DISPATCH.get() {
+        target.notify(Reason::Foreground(hwnd as usize));
+    }
 }
 
-pub(super) fn dispatch(hwnd: HWND, serial: usize) {
+pub(super) fn dispatch(hwnd: HWND, serial: usize, param: isize) {
+    let reason = Reason::from_message(param);
     // Run Slint callbacks outside the native window procedure. A pending message
     // from a closed, pinned, or replaced session cannot dismiss its successor.
     let hwnd = hwnd as usize;
@@ -221,6 +266,7 @@ pub(super) fn dispatch(hwnd: HWND, serial: usize) {
         if let Some(popup) = popup
             && popup.window().is_visible()
             && !popup.get_pinned()
+            && reason.valid(hwnd)
         {
             popup.invoke_dismiss();
         }
@@ -232,28 +278,50 @@ pub(super) mod test_events {
     use super::*;
 
     pub fn active() -> bool {
-        WATCH.with_borrow(Option::is_some)
+        monitoring()
     }
 
     pub fn click(x: i32, y: i32) {
-        notify(|target| target.outside(POINT { x, y }));
+        notify(|target| {
+            if target.outside(POINT { x, y }) {
+                target.notify(Reason::OutsideClick);
+            }
+        });
     }
 
     pub fn switch_to(hwnd: HWND) {
-        notify(|target| target.foreground_changed(hwnd));
+        TEST_FOREGROUND.set(Some(hwnd as usize));
+        notify(|target| target.notify(Reason::Foreground(hwnd as usize)));
     }
 
-    fn notify(reason: impl FnOnce(Dispatch) -> bool) {
+    fn notify(send: impl FnOnce(Dispatch)) {
         WATCH.with_borrow(|watch| {
             if let Some(watch) = watch {
                 let target = Dispatch {
                     hwnd: watch.hwnd as usize,
                     serial: watch.serial,
                 };
-                if reason(target) {
-                    assert!(target.post_dismiss());
-                }
+                send(target);
             }
         });
     }
+}
+
+#[test]
+fn delayed_dispatch_rechecks_the_original_foreground_but_preserves_outside_clicks() {
+    let popup = 1;
+    TEST_FOREGROUND.set(Some(2));
+    let switch = Reason::Foreground(2);
+    assert!(switch.valid(popup));
+    let posted = switch.param();
+    let click = Reason::OutsideClick.param();
+    for next in [1, 3, 0] {
+        TEST_FOREGROUND.set(Some(next));
+        assert!(!Reason::from_message(posted).valid(popup));
+        assert!(Reason::from_message(click).valid(popup));
+    }
+    TEST_FOREGROUND.set(Some(3));
+    assert!(Reason::Foreground(3).valid(popup));
+    assert!(!Reason::Foreground(2).valid(popup));
+    TEST_FOREGROUND.set(None);
 }
