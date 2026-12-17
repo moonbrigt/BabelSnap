@@ -303,6 +303,32 @@ fn portable_preflight_rejects_existing_file_without_delete_sharing() {
 }
 
 #[test]
+fn portable_preflight_recovers_when_delete_sharing_becomes_available() {
+    let work = tempfile::tempdir().unwrap();
+    let staged = work.path().join("staged");
+    fs::create_dir(&staged).unwrap();
+    let exe = work.path().join("BabelSnap.exe");
+    fs::write(&exe, b"old").unwrap();
+    fs::write(staged.join("BabelSnap.exe"), b"new").unwrap();
+    let pinned = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&exe)
+        .unwrap();
+    assert_eq!(
+        check_replaceable(&exe).unwrap_err().raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION as i32)
+    );
+    let mut lock = Some(pinned);
+    preflight_with_wait(&staged, work.path(), |_| {
+        drop(lock.take().expect("unexpected second retry"));
+    })
+    .unwrap();
+    assert!(lock.is_none(), "no retry after the sharing violation");
+    assert_eq!(fs::read(exe).unwrap(), b"old");
+}
+
+#[test]
 fn portable_applies_or_rolls_back_and_consumes_notice_on_relaunch() {
     let work = tempfile::Builder::new()
         .prefix("BabelSnap & [更新] ")
@@ -333,16 +359,13 @@ fn fixture_exe(root: &Path) -> Vec<u8> {
     fs::write(
         &source,
         r#"
-        use std::{fs, path::Path, thread, time::{Duration, Instant}};
+        use std::{fs, io::{self, Read}, path::Path};
         fn main() {
             let args: Vec<_> = std::env::args_os().skip(1).collect();
-            let dir = std::env::current_exe().unwrap().parent().unwrap().to_owned();
             if args.first().is_some_and(|arg| arg == "--wait") {
-                let start = Instant::now();
-                while !dir.join("exit-now").is_file() {
-                    assert!(start.elapsed() < Duration::from_secs(15));
-                    thread::sleep(Duration::from_millis(20));
-                }
+                let exe = std::env::current_exe().unwrap();
+                fs::write(exe.with_extension("waiting"), []).unwrap();
+                assert_eq!(io::stdin().read(&mut [0]).unwrap(), 0);
                 return;
             }
             assert_eq!(args.len(), 3);
@@ -409,7 +432,24 @@ fn exercise_portable(root: &Path, binary: &[u8], change: PortableChange) {
     }
     zip.finish().unwrap();
     let digest = Sha256::digest(fs::read(zip_path).unwrap()).into();
-    let mut original = detached(&executable).arg("--wait").spawn().unwrap();
+    let mut original = detached(&executable)
+        .arg("--wait")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let waiting = executable.with_extension("waiting");
+    while !waiting.is_file() {
+        assert!(
+            original.try_wait().unwrap().is_none(),
+            "fixture exited early"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "fixture did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let applied = apply_at(
         attempt,
         InstallKind::Portable,
@@ -425,6 +465,11 @@ fn exercise_portable(root: &Path, binary: &[u8], change: PortableChange) {
             pid: original.id(),
         },
     );
+    // Child::wait closes stdin, releasing the fixture even on a failed handoff.
+    if let Err(error) = applied {
+        let status = original.wait();
+        panic!("portable handoff failed for {change:?}: {error:?} (fixture: {status:?})");
+    }
     let lock = matches!(change, PortableChange::LockDestination).then(|| {
         OpenOptions::new()
             .read(true)
@@ -439,9 +484,7 @@ fn exercise_portable(root: &Path, binary: &[u8], change: PortableChange) {
         PortableChange::Unexpected => fs::write(staged.join("extra.dll"), b"extra").unwrap(),
         _ => {}
     }
-    fs::write(install.join("exit-now"), []).unwrap();
     assert!(original.wait().unwrap().success());
-    applied.unwrap();
     let start = Instant::now();
     while !profile.join("restarted.txt").is_file() || attempt_path.exists() {
         assert!(
