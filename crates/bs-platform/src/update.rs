@@ -25,6 +25,7 @@ use bs_core::{
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use windows_sys::Win32::{
+    Foundation::ERROR_SHARING_VIOLATION,
     Storage::FileSystem::{
         DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -224,23 +225,49 @@ fn setup_path_arg(command: &mut Command, prefix: &str, path: &Path) -> Result<()
 }
 
 fn preflight(staged: &Path, target: &Path) -> Result<(), ApplyError> {
-    probe_target(target).map_err(|_| ApplyError::ReadOnly)?;
+    preflight_with_wait(staged, target, std::thread::sleep)
+}
+
+fn preflight_with_wait(
+    staged: &Path,
+    target: &Path,
+    mut wait: impl FnMut(Duration),
+) -> Result<(), ApplyError> {
+    probe_target(target).map_err(|error| preflight_error("directory probe", error))?;
+    // A newly started executable can briefly be open without delete sharing.
+    // Bound the wait across the entire package, and recheck the file on each retry.
+    let mut retries_left = 10;
     for entry in fs::read_dir(staged).map_err(|_| ApplyError::Staging)? {
         let destination = target.join(entry.map_err(|_| ApplyError::Staging)?.file_name());
-        match plain_metadata(&destination) {
-            Ok(meta) if meta.is_file() && !meta.permissions().readonly() => {
-                // OpenOptions uses CreateFileW with OPEN_EXISTING and the requested rights.
-                OpenOptions::new()
-                    .access_mode(DELETE)
-                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(destination)
-                    .map_err(|_| ApplyError::ReadOnly)?;
+        while let Err(error) = check_replaceable(&destination) {
+            if retries_left == 0 || error.raw_os_error() != Some(ERROR_SHARING_VIOLATION as i32) {
+                return Err(preflight_error("destination check", error));
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            _ => return Err(ApplyError::ReadOnly),
+            retries_left -= 1;
+            wait(Duration::from_millis(25));
         }
     }
+    Ok(())
+}
+
+fn preflight_error(_step: &str, _error: io::Error) -> ApplyError {
+    #[cfg(test)]
+    eprintln!("portable preflight {_step}: {_error:?}");
+    ApplyError::ReadOnly
+}
+
+fn check_replaceable(destination: &Path) -> io::Result<()> {
+    match plain_metadata(destination) {
+        Ok(meta) if meta.is_file() && !meta.permissions().readonly() => {}
+        Ok(_) => return Err(io::ErrorKind::PermissionDenied.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(destination)?;
     Ok(())
 }
 
