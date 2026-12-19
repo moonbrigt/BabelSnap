@@ -117,7 +117,7 @@ fn existing_desktop_update_flow() {
             }
         }
     });
-    let result = crate::run_app(paths.clone(), None, None, Instant::now());
+    let result = crate::run_app(paths.clone(), false, None, None, Instant::now());
     review.stop.store(true, Ordering::Release);
     server.join().unwrap();
     result.unwrap();

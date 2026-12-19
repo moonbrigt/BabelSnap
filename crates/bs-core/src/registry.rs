@@ -259,6 +259,11 @@ const PROVIDERS: &[ProviderDescriptor] = &[
     fixed(crate::catalog::RAPID_DEFAULT, Ocr, 4500),
     fixed(crate::catalog::RAPID_V6_MEDIUM, Ocr, 4500),
     fixed(crate::catalog::RAPID_V5_SERVER, Ocr, 4500),
+    fixed(crate::catalog::RAPID_V5_KOREAN, Ocr, 4500),
+    fixed(crate::catalog::RAPID_V5_TH, Ocr, 4500),
+    fixed(crate::catalog::RAPID_V5_ARABIC, Ocr, 4500),
+    fixed(crate::catalog::RAPID_V5_CYRILLIC, Ocr, 4500),
+    fixed(crate::catalog::RAPID_V5_ESLAV, Ocr, 4500),
     fixed("rapidocr-multilang", Ocr, 4500),
     fixed("windows-native-ocr", Ocr, 4500),
     remote_model(
@@ -309,11 +314,13 @@ pub struct ProviderRegistry;
 
 impl ProviderRegistry {
     /// An image-capable model and a compatible transport are separate requirements.
-    /// The current direct translator accepts only explicitly declared, loopback
-    /// chat-completions profiles. It cannot infer positioned text from a name.
+    /// Only catalogued GGUF pairs and explicitly declared loopback profiles accept images.
     pub fn vision_support(asset: &ModelAsset) -> Result<VisionOutput, VisionIssue> {
         if asset.kind == ModelKind::Ocr {
             return Err(VisionIssue::OcrOnly);
+        }
+        if asset.vision_package().is_some() && asset.image_input == Some(true) {
+            return Ok(VisionOutput::Text);
         }
         if asset.is_built_in || asset.provider_key == "local-gguf" {
             return Err(VisionIssue::TextOnly);

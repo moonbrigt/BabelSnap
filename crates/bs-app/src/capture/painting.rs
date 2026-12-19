@@ -2,7 +2,10 @@ use super::{native::*, win_overlay::Editor, win_text::edit_viewport};
 use bs_capture::CaptureRenderer;
 use bs_capture::overlay_ui::{Backdrop, Layout, OverlayPainter, Pixmap, Scene};
 use bs_core::{AnnotationItem, IntPoint, IntRect};
-use bs_platform::CaptureSurface;
+use bs_platform::{
+    CaptureSurface, PlatformBundle, ScreenCapturer,
+    diagnostics::{Stage, Trace},
+};
 use std::collections::BTreeMap;
 use windows_sys::Win32::{
     Foundation::HWND, Graphics::Gdi::*, UI::WindowsAndMessaging::IsWindowVisible,
@@ -52,12 +55,28 @@ pub struct Canvas {
     #[cfg(test)]
     composited_pixels: usize,
 }
+// Coordinates are relative to the physical desktop, including its negative origin.
+fn matching_candidates(
+    desktop: IntRect,
+    targets: Option<(IntRect, Vec<IntRect>)>,
+    enumerate: impl FnOnce(IntRect) -> Vec<IntRect>,
+) -> Vec<IntRect> {
+    match targets {
+        Some((bounds, targets)) if bounds == desktop => targets,
+        _ => enumerate(desktop),
+    }
+}
+
 impl Canvas {
-    pub(super) fn grab() -> Result<(bs_platform::DesktopSnapshot, Self)> {
-        // Only a software painter crosses threads. DCs, the DIB and window
-        // stay on the overlay thread. Recheck the actual scale at paint time.
+    pub(super) fn grab(trace: Trace) -> Result<(bs_platform::DesktopSnapshot, Self, Vec<IntRect>)> {
+        // Collect snap targets alongside BitBlt and pixel conversion, before
+        // creating the overlay. DCs and the DIB stay on the overlay thread.
         std::thread::scope(|scope| {
             let warm = std::thread::Builder::new().spawn_scoped(scope, || {
+                let targets = PlatformBundle
+                    .virtual_desktop_bounds()
+                    .ok()
+                    .map(|bounds| (bounds, bs_platform::capture_window_candidates(bounds)));
                 let mut painter = OverlayPainter::default();
                 if let Some(p) = bs_platform::cursor_position() {
                     painter.prepare_lens(monitor_scale(windows_sys::Win32::Foundation::POINT {
@@ -65,15 +84,26 @@ impl Canvas {
                         y: p.y,
                     }));
                 }
-                painter
+                (painter, targets)
             });
             let (snapshot, surface) = CaptureSurface::desktop().map_err(|e| e.to_string())?;
+            trace.step(Stage::DesktopGrab);
             let mut canvas = Self::with_surface(snapshot.bounds, surface)?;
             canvas.raw_desktop = true;
-            if let Ok(worker) = warm {
-                canvas.painter = worker.join().map_err(|_| "截图画布不可用")?;
-            }
-            Ok((snapshot, canvas))
+            let targets = if let Ok(worker) = warm {
+                let (painter, targets) = worker.join().map_err(|_| "截图画布不可用")?;
+                canvas.painter = painter;
+                targets
+            } else {
+                None
+            };
+            let candidates = matching_candidates(
+                snapshot.bounds,
+                targets,
+                bs_platform::capture_window_candidates,
+            );
+            trace.step(Stage::WindowCandidates);
+            Ok((snapshot, canvas, candidates))
         })
     }
 
@@ -804,6 +834,28 @@ fn translate_rect(r: IntRect, dx: i32, dy: i32) -> IntRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_candidates_require_the_same_physical_desktop() {
+        let desktop = IntRect::new(-1920, -100, 3840, 1180);
+        let stale = IntRect::new(0, 0, 3840, 1180);
+        let target = IntRect::new(1920, 100, 120, 90);
+        assert_eq!(
+            matching_candidates(desktop, Some((desktop, vec![target])), |_| panic!(
+                "must not enumerate twice"
+            )),
+            [target]
+        );
+        for unavailable in [None, Some((stale, vec![stale]))] {
+            assert_eq!(
+                matching_candidates(desktop, unavailable, |bounds| {
+                    assert_eq!(bounds, desktop);
+                    vec![target]
+                }),
+                [target]
+            );
+        }
+    }
 
     #[test]
     fn surface_reorders_only_damaged_pixels_without_changing_alpha() {

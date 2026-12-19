@@ -34,6 +34,9 @@ pub(crate) fn window_attributes(
     #[cfg(windows)]
     let attrs = crate::desktop::auxiliary_attributes(attrs);
     if CREATING_NONACTIVATING_WINDOW.get() {
+        #[cfg(windows)]
+        let attrs =
+            attrs.with_window_level(slint::winit_030::winit::window::WindowLevel::AlwaysOnTop);
         #[cfg(target_os = "linux")]
         let attrs = {
             use slint::winit_030::winit::platform::x11::{WindowAttributesExtX11, WindowType};
@@ -106,9 +109,14 @@ impl<T: ComponentHandle + 'static> FloatingWindow<T> {
     ) -> Result<(), slint::PlatformError> {
         self.cancel_opening();
         let w = &self.component;
+        let shown = move |w: &T| {
+            #[cfg(windows)]
+            raise_floating(w.window());
+            on_shown(w);
+        };
         if w.window().is_visible() {
             prepare(w);
-            on_shown(w);
+            shown(w);
             timing.finish(stage, "already_visible");
             return Ok(());
         }
@@ -117,7 +125,7 @@ impl<T: ComponentHandle + 'static> FloatingWindow<T> {
         let reveal = move |w: &T| {
             prepare(w);
             w.show()?;
-            on_shown(w);
+            shown(w);
             timing.finish(stage, "shown");
             Ok(())
         };
@@ -319,6 +327,16 @@ fn fit_popup(popup: &SelectionPopup, anchor: Option<IntPoint>) {
     window.set_size(size);
     if let Some(p) = anchor {
         place(window, p, 12);
+    } else {
+        reclamp(window);
+    }
+}
+
+fn refresh_popup(popup: &SelectionPopup, anchor: Option<IntPoint>) {
+    if popup.window().is_visible() {
+        fit_popup(popup, anchor);
+        #[cfg(windows)]
+        raise_floating(popup.window());
     }
 }
 fn reclamp(w: &slint::Window) {
@@ -530,9 +548,7 @@ impl Floating {
                         )
                         .into(),
                     );
-                    if w.window().is_visible() {
-                        fit_popup(w, self.popup_anchor.get());
-                    }
+                    refresh_popup(w, self.popup_anchor.get());
                 }
             }
             Display::Done(id, out) => {
@@ -546,9 +562,7 @@ impl Floating {
                         &out.entry.translated_text,
                     ));
                     w.set_session_status(format!("{} ms", out.entry.latency_ms).into());
-                    if w.window().is_visible() {
-                        fit_popup(w, self.popup_anchor.get());
-                    }
+                    refresh_popup(w, self.popup_anchor.get());
                     out.trace.step(Stage::SelectionDelivered);
                     let tx = self.sender.clone();
                     w.on_save(move || {
@@ -591,9 +605,7 @@ impl Floating {
                 {
                     w.set_busy(false);
                     w.set_session_status(feedback::notice(code, english(ui)).into());
-                    if w.window().is_visible() {
-                        fit_popup(w, self.popup_anchor.get());
-                    }
+                    refresh_popup(w, self.popup_anchor.get());
                 }
             }
         }
@@ -883,7 +895,6 @@ pub(super) fn native_hwnd(
 }
 #[cfg(windows)]
 fn configure_noactivate_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
-    use std::ptr::null_mut;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     unsafe {
@@ -895,15 +906,34 @@ fn configure_noactivate_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) -> bool
         );
         GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & NONACTIVATING_EX_STYLE == NONACTIVATING_EX_STYLE
             && set_click_activation(hwnd, false)
-            && SetWindowPos(
-                hwnd,
-                null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            ) != 0
+            && raise_hwnd(hwnd, SWP_FRAMECHANGED)
+    }
+}
+
+// Winit caches the requested window level. Reassert the native Z order after
+// show/reuse even when Slint's always-on-top property has not changed.
+#[cfg(windows)]
+fn raise_floating(window: &slint::Window) {
+    window.with_winit_window(|native| {
+        if let Some(hwnd) = native_hwnd(native) {
+            raise_hwnd(hwnd, 0);
+        }
+    });
+}
+
+#[cfg(windows)]
+fn raise_hwnd(hwnd: windows_sys::Win32::Foundation::HWND, flags: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            flags | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        ) != 0
     }
 }
 #[cfg(windows)]

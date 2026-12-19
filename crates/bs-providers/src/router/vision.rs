@@ -86,7 +86,7 @@ impl TranslationRouter {
             request: &request,
             text: "",
         };
-        let result = adapters::image_chat(&context, png, &instruction).await?;
+        let result = adapters::image_chat(&self.runtime, &context, png, &instruction).await?;
         if result.text.trim().is_empty() || contains_secret(&keys, &result.text, None) {
             return Err(ProviderError::invalid_output());
         }

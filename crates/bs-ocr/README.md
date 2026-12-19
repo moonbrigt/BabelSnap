@@ -7,20 +7,24 @@
 | 基础包文件 | 用途 |
 | --- | --- |
 | `PP-OCRv6_det_small.onnx` | PP-OCRv6 DBNet 文字检测 |
-| `ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx` | 三个档位共用的文本行方向分类器 |
+| `ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx` | 所有内置包共用的文本行方向分类器 |
 | `PP-OCRv6_rec_small.onnx` | 基础 CTC 文字识别 |
 | `ppocrv6_dict.txt` | 配套 UTF-8 字典，每行一个字符或字元 |
 | `onnxruntime.dll`、`libonnxruntime.so` 或 `libonnxruntime.dylib` | 对应 Windows、Linux 或 macOS CPU 架构的 ONNX Runtime ≥ 1.22，及其随包依赖 |
 
-PP-OCRv6 medium 使用 medium 检测器和识别器，与基础包共用 v6 字典。PP-OCRv5 server 使用 server 检测器、识别器和独立的 v5 字典。各档位按原图像素坐标返回逐行四点框。
+高精度识别首选 PP-OCRv6 medium，使用 medium 检测器和识别器，与基础包共用 v6 字典。PP-OCRv5 server 使用 server 检测器、识别器和独立的 v5 字典。各档位按原图像素坐标返回逐行四点框。
 
 基础模型使用 [RapidAI v3.10.0 模型表](https://github.com/RapidAI/RapidOCR/blob/v3.10.0/python/rapidocr/default_models.yaml) 中的 PP-OCRv6 small 检测和识别权重及配套字典。运行库可从 [ONNX Runtime 发布页](https://github.com/microsoft/onnxruntime/releases) 获取，也可用 `ORT_DYLIB_PATH` 指定已安装运行库的绝对路径。Windows GNU、Linux 和 macOS 的 Cargo 构建无需安装运行库。
 
-Windows 上，下载或导入完整基础包后，截图和窗口翻译中使用 Windows 原生 OCR 的模块会自动切换到 RapidOCR。升级前已装齐基础包的用户也会获得一次切换。云端 OCR 绑定会保留，用户仍可在模型池更改选择。结果窗页脚显示本次实际使用的识别引擎。
+PP-OCRv5 提供韩语、泰语、阿拉伯文、西里尔文和东斯拉夫语识别包。各包独立安装，按需补齐共用的 v6 small 检测器和方向分类器，并使用各自的 mobile 识别器和 UTF-8 字典。CTC 类别按空白、字典、空格排列。阿拉伯文识别结果按从右至左的阅读顺序恢复。请按图片文字选择识别包，程序不会自动切换语种。
+
+Windows 首次初始化模型池时，若标准包文件齐全，截图和静默截图 OCR 默认使用 RapidOCR，否则使用 Windows 原生 OCR。窗口翻译默认使用原生 OCR。之后安装、导入或恢复模型均保留已有绑定，请在对应功能中手动选择。结果窗页脚显示实际识别引擎。
 
 Windows 上绑定 RapidOCR 的图片、截图和 PDF 图片，在所选模型包未装齐或模型无法加载时使用 Windows 系统原生 OCR。原生 OCR 使用本机已安装的识别语言。
 
 多语种扩展可在 OCR 模型池下载或导入目录对应版本。模型池的「导入本地模型」可注册兼容的 PP-OCRv6 ONNX CTC 识别器。自定义词表可放在识别器旁，使用相同文件名和 `.txt` 扩展名。删除导入条目会解除注册并保留原文件。
+
+验证五个语种包时，把 `BS_SCRIPT_MODELS` 设为含共用文件及五对识别器和字典的 `rapidocr/` 目录，在 Windows 上运行 `cargo test --locked -p bs-ocr real_script_packs_decode -- --ignored`。固定样本包含韩语、泰语、阿拉伯文及俄语。
 
 启用真实推理测试时，把 `BS_TEST_RAPIDOCR_MODELS_DIR` 设为包含 `rapidocr/` 的模型目录。把 `PP-OCRv6_rec_medium.onnx` 放在该目录根部可同时验证多语种导入。执行以下命令。
 

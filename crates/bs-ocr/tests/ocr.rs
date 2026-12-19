@@ -68,8 +68,8 @@ fn ocr_catalog_registry_and_router_are_aligned() {
         .filter(|entry| entry.kind == ModelKind::Ocr)
         .map(|entry| entry.provider_key.as_str())
         .collect();
-    assert_eq!(catalog.len(), 12);
-    assert_eq!(registry.len(), 12);
+    assert_eq!(catalog.len(), 17);
+    assert_eq!(registry.len(), 17);
     assert_eq!(registry, catalog.into_iter().collect());
     assert_eq!(registry, router.registered_providers());
     let probe = validate_image_payload(probe_png()).unwrap();
@@ -340,6 +340,11 @@ async fn switching_tiers_loads_the_corresponding_four_files() {
         RAPID_DEFAULT,
         RAPID_V6_MEDIUM,
         RAPID_V5_SERVER,
+        bs_core::catalog::RAPID_V5_KOREAN,
+        bs_core::catalog::RAPID_V5_TH,
+        bs_core::catalog::RAPID_V5_ARABIC,
+        bs_core::catalog::RAPID_V5_CYRILLIC,
+        bs_core::catalog::RAPID_V5_ESLAV,
         RAPID_DEFAULT,
     ] {
         let files = rapid_package(id).unwrap();
@@ -368,8 +373,8 @@ async fn switching_tiers_loads_the_corresponding_four_files() {
         );
     }
     slot.unload().await;
-    assert_eq!(backend.loads.load(Ordering::Relaxed), 4);
-    assert_eq!(backend.drops.load(Ordering::Relaxed), 4);
+    assert_eq!(backend.loads.load(Ordering::Relaxed), 9);
+    assert_eq!(backend.drops.load(Ordering::Relaxed), 9);
 }
 
 #[tokio::test]

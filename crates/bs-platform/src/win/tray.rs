@@ -282,7 +282,9 @@ unsafe extern "system" fn window_proc(
         let state = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState).as_ref();
         if let Some(state) = state {
             if state.taskbar_created != 0 && message == state.taskbar_created {
-                add_icon(hwnd, state);
+                if !add_icon(hwnd, state) {
+                    (state.on_command)(TrayCommand::OpenWindow);
+                }
                 return 0;
             }
             match message {

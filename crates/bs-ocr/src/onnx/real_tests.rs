@@ -385,3 +385,48 @@ fn windows_native_frame_and_png_match() {
         encoded
     );
 }
+
+#[test]
+#[ignore = "requires the five RapidOCR v3.10.0 script packs and ONNX Runtime"]
+fn real_script_packs_decode() {
+    let directory = PathBuf::from(std::env::var_os("BS_SCRIPT_MODELS").unwrap());
+    for (id, classes, expected) in [
+        ("rapidocr-v5-korean", 11947, "안녕하세요"),
+        ("rapidocr-v5-th", 526, "สวัสดี"),
+        ("rapidocr-v5-arabic", 749, "مرحبا"),
+        ("rapidocr-v5-cyrillic", 852, "Привет мир"),
+        ("rapidocr-v5-eslav", 519, "Привет мир"),
+    ] {
+        let asset = ModelPoolCatalog::default_assets()
+            .into_iter()
+            .find(|a| a.id == id)
+            .unwrap();
+        let files = RapidOcrFiles::for_asset(&directory, &asset).unwrap();
+        let mut session = load_session(&files, |env, path| {
+            let s = open_model(env, path)?;
+            if path == files.recognizer {
+                assert_eq!(
+                    &**s.inputs()[0].dtype().tensor_shape().unwrap(),
+                    &[-1, 3, -1, -1]
+                );
+                assert_eq!(s.outputs()[0].dtype().tensor_shape().unwrap()[2], classes);
+            }
+            Ok(s)
+        })
+        .unwrap();
+        let script = if id == "rapidocr-v5-eslav" {
+            "cyrillic"
+        } else {
+            id.trim_start_matches("rapidocr-v5-")
+        };
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(format!("{script}.png"));
+        let lines = session.recognize(&std::fs::read(sample).unwrap()).unwrap();
+        assert_eq!(
+            lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+            [expected],
+            "{id}"
+        );
+    }
+}

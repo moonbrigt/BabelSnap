@@ -57,6 +57,26 @@ pub fn english_builtin(id: &str) -> Option<(&'static str, &'static str)> {
             "TranslateGemma 12B",
             "Google translation model for 55 languages. We recommend 16–32 GB RAM.",
         ),
+        "local-qwen3-vl-2b" => (
+            "Qwen3-VL 2B Instruct",
+            "Lightweight vision translation for CPU use.",
+        ),
+        "local-qwen3-vl-4b" => (
+            "Qwen3-VL 4B Instruct",
+            "Recommended for vision translation with 6–8 GB VRAM.",
+        ),
+        "local-qwen3-vl-8b" => (
+            "Qwen3-VL 8B Instruct",
+            "High-accuracy vision translation for 12 GB VRAM or more.",
+        ),
+        "local-hunyuanocr-1b" => (
+            "HunyuanOCR 1B",
+            "Lightweight screenshot translation for CPUs.",
+        ),
+        "local-translategemma-4b" => (
+            "TranslateGemma 4B IT",
+            "Translate text or screenshots in 55 languages.",
+        ),
         "openai-compatible" => (
             "OpenAI-compatible API",
             "Use a model that supports Chat Completions.",
@@ -100,7 +120,7 @@ pub fn english_builtin(id: &str) -> Option<(&'static str, &'static str)> {
             "A larger detector and multilingual recognizer for small text and complex backgrounds. Runs offline.",
         ),
         "rapidocr-v5-server" => (
-            "RapidOCR flagship (PP-OCRv5 server)",
+            "RapidOCR (PP-OCRv5 server)",
             "Server-size offline detection and recognition for dense Chinese text, rare characters and complex layouts.",
         ),
         "windows-native-ocr" => (
@@ -110,6 +130,26 @@ pub fn english_builtin(id: &str) -> Option<(&'static str, &'static str)> {
         "rapidocr-multilang" => (
             "RapidOCR language pack",
             "Add languages to the local OCR engine.",
+        ),
+        "rapidocr-v5-korean" => (
+            "PP-OCRv5 Korean",
+            "Offline Korean recognition with the shared detector and classifier.",
+        ),
+        "rapidocr-v5-th" => (
+            "PP-OCRv5 Thai",
+            "Offline Thai recognition with the shared detector and classifier.",
+        ),
+        "rapidocr-v5-arabic" => (
+            "PP-OCRv5 Arabic",
+            "Offline Arabic recognition with the shared detector and classifier.",
+        ),
+        "rapidocr-v5-cyrillic" => (
+            "PP-OCRv5 Cyrillic",
+            "Offline Cyrillic recognition with the shared detector and classifier.",
+        ),
+        "rapidocr-v5-eslav" => (
+            "PP-OCRv5 East Slavic",
+            "Offline East Slavic recognition with the shared detector and classifier.",
         ),
         "cloud-vision-ocr" => (
             "Cloud vision OCR",
@@ -171,6 +211,10 @@ pub fn badge(label: &str, english: bool) -> &str {
     }
     match label {
         "推荐" => "Recommended",
+        "高精度推荐" | "视觉推荐" => "Recommended",
+        "高精度" => "High accuracy",
+        "视觉" => "Vision",
+        "图文" => "Text + vision",
         "最快" => "Fastest",
         "多语种" => "Multilingual",
         "轻量" => "Lightweight",

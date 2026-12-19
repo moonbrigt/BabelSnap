@@ -52,6 +52,7 @@ pub(super) enum Output {
 #[cfg(windows)]
 fn capture(
     launch: Launch,
+    hiding: bool,
     directory: PathBuf,
     sender: UnboundedSender<Command>,
     mode: Mode,
@@ -64,20 +65,23 @@ fn capture(
     }
     let _typing = super::win_input::AnnotationFocus::bind(sender.clone());
     bs_capture::overlay_ui::OverlayPainter::prepare_fonts();
+    if hiding {
+        bs_platform::CaptureHideGuard::wait_until_hidden();
+        if let Some(input) = &launch.early {
+            input.hidden();
+        }
+    }
     if let Some(input) = &launch.early
         && !input.source_active()?
     {
         return Ok(Output::Cancelled);
     }
-    let desktop = super::painting::Canvas::grab()?;
+    let desktop = super::painting::Canvas::grab(launch.trace)?;
     if let Some(input) = &launch.early
         && !input.source_active()?
     {
         return Ok(Output::Cancelled);
     }
-    launch
-        .trace
-        .step(bs_platform::diagnostics::Stage::DesktopGrab);
     let bounds = desktop.0.bounds;
     let mut notice = String::new();
     let mut recognized = None;
@@ -387,7 +391,16 @@ pub(crate) struct Launch {
 
 impl Default for Launch {
     fn default() -> Self {
-        Self::start(None)
+        Self {
+            #[cfg(windows)]
+            normal: SessionGuard::default(),
+            #[cfg(windows)]
+            silent: SessionGuard::silent(),
+            #[cfg(windows)]
+            trace: bs_platform::diagnostics::Trace::start(),
+            #[cfg(windows)]
+            early: None,
+        }
     }
 }
 
@@ -400,21 +413,21 @@ impl Launch {
         }
     }
 
-    pub(crate) fn start(hotkey: Option<Mode>) -> Self {
+    pub(crate) fn start(hotkey: Option<Mode>) -> Option<Self> {
+        let launch = Self::default();
         #[cfg(not(windows))]
         let _ = hotkey;
-        Self {
-            #[cfg(windows)]
-            normal: SessionGuard::default(),
-            #[cfg(windows)]
-            silent: SessionGuard::silent(),
-            #[cfg(windows)]
-            trace: bs_platform::diagnostics::Trace::start(),
-            #[cfg(windows)]
-            early: hotkey
-                .filter(|_| !ACTIVE.load(Ordering::Acquire))
-                .and_then(super::win_input::EarlyInput::arm),
+        #[cfg(windows)]
+        if let Some(mode) = hotkey {
+            if ACTIVE.load(Ordering::Acquire) {
+                return None;
+            }
+            // A second hotkey must not overtake the first while its hook is
+            // installing. An unavailable hook still allows native-only input.
+            let early = super::win_input::EarlyInput::arm(mode).ok()?;
+            return Some(Self { early, ..launch });
         }
+        Some(launch)
     }
 }
 
@@ -448,7 +461,7 @@ impl Drop for RecognitionGuard {
 }
 
 #[cfg(windows)]
-pub(super) fn schedule_tray_trim() {
+pub(crate) fn schedule_tray_trim() {
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM},
         System::Threading::GetCurrentThreadId,
@@ -489,6 +502,31 @@ pub(super) fn schedule_tray_trim() {
 
 /// Slint callbacks are synchronous. Scope the hotkey timestamp to this one invocation.
 pub(crate) fn trigger(ui: &MainWindow, mode: Mode, launch: Launch) {
+    #[cfg(windows)]
+    let mut launch = launch;
+    #[cfg(windows)]
+    if let Some(input) = &mut launch.early {
+        match input.ready() {
+            Ok(true) => {}
+            Ok(false) => {
+                // Never hide the main window before the hook owns early presses.
+                // Let Slint service messages until registration completes.
+                let weak = ui.as_weak();
+                slint::Timer::single_shot(std::time::Duration::from_millis(1), move || {
+                    if let Some(ui) = weak.upgrade()
+                        && launch.guard(mode).is_current()
+                    {
+                        trigger(&ui, mode, launch);
+                    }
+                });
+                return;
+            }
+            Err(error) => {
+                toast(ui, error, true);
+                return;
+            }
+        }
+    }
     let previous = HOTKEY.replace(Some(launch));
     ui.invoke_launch_capture(match mode {
         Mode::Normal => crate::CaptureMode::Normal,
@@ -555,16 +593,18 @@ pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
             .flatten();
         #[cfg(windows)]
         let guard = if hide && ui.window().is_visible() {
-            match handle {
-                Some(h) => Some(match launch.early.as_ref() {
-                    Some(input) => input.hide_main(h),
-                    None => bs_platform::hide_window_for_capture(h),
-                }),
-                None => {
-                    toast(ui, "无法获取主窗口句柄".into(), true);
-                    return;
-                }
+            let Some(h) = handle else {
+                toast(ui, "无法获取主窗口句柄".into(), true);
+                return;
+            };
+            if launch
+                .early
+                .as_ref()
+                .is_some_and(|input| !input.begin_hide(h))
+            {
+                return;
             }
+            Some(bs_platform::CaptureHideGuard::hide(h))
         } else {
             None
         };
@@ -580,6 +620,8 @@ pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
         let dest = directory.clone();
         #[cfg(windows)]
         let capture_sender = b.sender.clone();
+        #[cfg(windows)]
+        let hiding = guard.is_some();
         let english = crate::ui_bridge::english(ui);
         if std::thread::Builder::new()
             .name("capture-overlay".into())
@@ -591,6 +633,7 @@ pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
                         .step(bs_platform::diagnostics::Stage::CaptureDispatch);
                     let _ = tx.send(capture(
                         launch,
+                        hiding,
                         dest,
                         capture_sender,
                         mode,

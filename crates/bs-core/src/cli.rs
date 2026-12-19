@@ -1,6 +1,8 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+pub const AUTOSTART_FLAG: &str = "--autostart";
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StartupOptions {
     pub isolated: bool,
@@ -12,6 +14,7 @@ pub enum CliOptions {
     Help,
     Version,
     Run {
+        autostart: bool,
         startup: StartupOptions,
         smoke_exit_ms: Option<u64>,
         smoke_tray_exit_ms: Option<u64>,
@@ -24,6 +27,7 @@ pub fn parse_cli_args(
 ) -> Result<CliOptions, String> {
     let mut args = args.into_iter().map(Into::into);
     let mut startup = StartupOptions::default();
+    let mut autostart = false;
     let mut smoke_exit_ms = None;
     let mut smoke_tray_exit_ms = None;
 
@@ -32,6 +36,7 @@ pub fn parse_cli_args(
             Some("-h" | "--help") => return Ok(CliOptions::Help),
             Some("-V" | "--version") => return Ok(CliOptions::Version),
             Some("--isolated") => startup.isolated = true,
+            Some(AUTOSTART_FLAG) => autostart = true,
             Some("--data-root") => {
                 let value = args
                     .next()
@@ -71,7 +76,11 @@ pub fn parse_cli_args(
     if smoke_exit_ms.is_some() && smoke_tray_exit_ms.is_some() {
         return Err("choose either --smoke-exit-ms or --smoke-tray-exit-ms".into());
     }
+    if autostart && smoke_tray_exit_ms.is_some() {
+        return Err("--smoke-tray-exit-ms requires a foreground launch".into());
+    }
     Ok(CliOptions::Run {
+        autostart,
         startup,
         smoke_exit_ms,
         smoke_tray_exit_ms,
@@ -87,6 +96,7 @@ mod tests {
         assert_eq!(
             parse_cli_args([] as [&str; 0]),
             Ok(CliOptions::Run {
+                autostart: false,
                 startup: StartupOptions::default(),
                 smoke_exit_ms: None,
                 smoke_tray_exit_ms: None,
@@ -101,10 +111,35 @@ mod tests {
     }
 
     #[test]
+    fn autostart_is_explicit_and_preserves_isolation() {
+        assert_eq!(
+            parse_cli_args([
+                "--autostart",
+                "--isolated",
+                "--data-root=fixture",
+                "--smoke-exit-ms",
+                "500"
+            ]),
+            Ok(CliOptions::Run {
+                autostart: true,
+                startup: StartupOptions {
+                    isolated: true,
+                    data_root: Some("fixture".into())
+                },
+                smoke_exit_ms: Some(500),
+                smoke_tray_exit_ms: None,
+            })
+        );
+        assert!(parse_cli_args(["--autostart", "--smoke-tray-exit-ms", "500"]).is_err());
+        assert!(parse_cli_args(["--autostart=false"]).is_err());
+    }
+
+    #[test]
     fn parses_isolated_without_resolving_paths() {
         assert_eq!(
             parse_cli_args(["--isolated"]),
             Ok(CliOptions::Run {
+                autostart: false,
                 startup: StartupOptions {
                     isolated: true,
                     data_root: None,
@@ -118,6 +153,7 @@ mod tests {
     #[test]
     fn parses_custom_root_in_both_forms() {
         let expected = Ok(CliOptions::Run {
+            autostart: false,
             startup: StartupOptions {
                 isolated: true,
                 data_root: Some(PathBuf::from("测试 data")),
@@ -143,6 +179,7 @@ mod tests {
         let mut equals_arg = OsString::from("--data-root=");
         equals_arg.push(&path);
         let expected = Ok(CliOptions::Run {
+            autostart: false,
             startup: StartupOptions {
                 isolated: false,
                 data_root: Some(path.clone().into()),
@@ -181,6 +218,7 @@ mod tests {
             assert_eq!(
                 parse_cli_args(["--smoke-exit-ms", &value.to_string()]),
                 Ok(CliOptions::Run {
+                    autostart: false,
                     startup: StartupOptions::default(),
                     smoke_exit_ms: Some(value),
                     smoke_tray_exit_ms: None,
@@ -204,6 +242,7 @@ mod tests {
         assert_eq!(
             parse_cli_args(["--smoke-tray-exit-ms", "500"]),
             Ok(CliOptions::Run {
+                autostart: false,
                 startup: StartupOptions::default(),
                 smoke_exit_ms: None,
                 smoke_tray_exit_ms: Some(500),

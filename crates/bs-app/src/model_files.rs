@@ -2,7 +2,7 @@ use std::path::Path;
 
 use bs_core::{
     CoreError, ModelInstallState, ModelKind, ModelSource,
-    catalog::{RAPID_DEFAULT, RAPID_V5_SERVER, RAPID_V6_MEDIUM, rapid_package},
+    catalog::{RAPID_DEFAULT, rapid_package},
 };
 
 use crate::controller::{AppError, AppResult, AppService};
@@ -65,8 +65,10 @@ impl AppService {
             // Prefer the package with the most matching files. Shared-only ties use small.
             let mut best = None;
             let mut best_count = 0;
-            for id in [RAPID_DEFAULT, RAPID_V6_MEDIUM, RAPID_V5_SERVER] {
-                let manifest = rapid_package(id).expect("built-in package");
+            for id in bs_core::ProviderRegistry::all().iter().map(|p| p.key) {
+                let Some(manifest) = rapid_package(id) else {
+                    continue;
+                };
                 let count = manifest
                     .iter()
                     .filter(|file| {

@@ -20,9 +20,9 @@ impl Mode {
 }
 mod annotations;
 mod coordinator;
-#[cfg(windows)]
-pub(crate) use coordinator::cancel_session;
 pub(crate) use coordinator::{Launch, trigger};
+#[cfg(windows)]
+pub(crate) use coordinator::{cancel_session, schedule_tray_trim};
 mod image;
 #[cfg(windows)]
 mod win_input;

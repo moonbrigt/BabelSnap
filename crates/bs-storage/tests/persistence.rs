@@ -312,6 +312,16 @@ fn settings_atomically_save_reload_and_merge_the_catalog() {
     let added = [
         bs_core::catalog::RAPID_V6_MEDIUM,
         bs_core::catalog::RAPID_V5_SERVER,
+        bs_core::catalog::QWEN3_VL_2B,
+        bs_core::catalog::QWEN3_VL_4B,
+        bs_core::catalog::QWEN3_VL_8B,
+        bs_core::catalog::HUNYUAN_OCR,
+        bs_core::catalog::TRANSLATEGEMMA_4B,
+        bs_core::catalog::RAPID_V5_KOREAN,
+        bs_core::catalog::RAPID_V5_TH,
+        bs_core::catalog::RAPID_V5_ARABIC,
+        bs_core::catalog::RAPID_V5_CYRILLIC,
+        bs_core::catalog::RAPID_V5_ESLAV,
     ];
     legacy["assets"]
         .as_array_mut()

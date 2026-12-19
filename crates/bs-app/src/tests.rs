@@ -298,7 +298,6 @@ fn start_on_login_rolls_back_os_entry_when_general_json_cannot_be_saved() {
         fixture.paths.data_root.join("test app"),
         false,
     );
-    #[cfg(unix)]
     let startup = startup.with_directory(fixture.paths.data_root.join("autostart"));
     let startup = TestStartup(startup);
     let mut general = fixture.service.settings.general().unwrap();

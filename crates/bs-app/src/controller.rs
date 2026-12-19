@@ -60,6 +60,7 @@ pub struct AppSnapshot {
 pub(crate) struct ModelFiles {
     pub rapid_missing: BTreeMap<String, Vec<&'static str>>,
     pub rapid_recognizers: BTreeSet<String>,
+    pub vision_downloads: BTreeSet<String>,
     unavailable: BTreeSet<String>,
 }
 
@@ -173,10 +174,19 @@ impl AppService {
 
     pub(crate) fn with_store(paths: AppDataPaths, secrets: SecretStore) -> AppResult<Self> {
         let settings = Arc::new(JsonSettingsStore::open(&paths)?);
+        let general = settings.general()?;
+        if !paths.is_isolated && general.start_on_login {
+            let migration = std::env::current_exe()
+                .map_err(PlatformError::from)
+                .and_then(|exe| OsAutoStart::new(bs_core::APP_NAME, exe, false).migrate_enabled());
+            if migration.is_err() {
+                eprintln!("BabelSnap: 无法更新开机启动项，保留原设置");
+            }
+        }
         let downloads = Arc::new(ModelDownloadService::new(&paths, settings.clone()));
         let rapid_ocr = RapidOcrSlot::new(
             &paths.models_dir,
-            Duration::from_secs(settings.general()?.rapidocr_idle_unload_secs),
+            Duration::from_secs(general.rapidocr_idle_unload_secs),
         );
         let service = Self {
             paths,
@@ -294,6 +304,9 @@ impl AppService {
                 if asset.has_rapid_package() {
                     return !rapid_missing[&asset.id].is_empty();
                 }
+                if asset.vision_package().is_some() {
+                    return !bs_providers::downloads::vision_files_present(asset);
+                }
                 if asset.provider_key == RAPID_MULTILANG {
                     return !self.rapid_ocr.extension_files_present(asset);
                 }
@@ -306,6 +319,21 @@ impl AppService {
             .collect();
         ModelFiles {
             rapid_missing,
+            vision_downloads: pool
+                .assets()
+                .iter()
+                .filter_map(|asset| {
+                    let pair = asset.vision_package()?;
+                    let dir = self.paths.models_dir.join(&asset.id);
+                    [pair.model, pair.projector]
+                        .iter()
+                        .any(|file| {
+                            let path = dir.join(file.name);
+                            path.is_file() || path.with_added_extension("part").is_file()
+                        })
+                        .then(|| asset.id.clone())
+                })
+                .collect(),
             rapid_recognizers: pool
                 .assets()
                 .iter()

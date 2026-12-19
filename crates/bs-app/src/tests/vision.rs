@@ -364,3 +364,86 @@ async fn a_click_during_a_failed_snapshot_cannot_reach_the_recovered_recipient()
     bus.send(Command::Stop).unwrap();
     controller.await.unwrap();
 }
+
+#[test]
+fn capture_picker_offers_only_catalogued_pairs_for_managed_vision() {
+    use slint::Model;
+    let fixture = Fixture::new(false);
+    let service = &fixture.service;
+    let id = bs_core::catalog::QWEN3_VL_4B;
+    enable(service, id);
+    let selected = || {
+        let snapshot = service.snapshot().unwrap();
+        let groups =
+            crate::view_model::pool_groups(&snapshot, ModelKind::Translation, Some(CAP), false);
+        let rows = groups.row_data(0).unwrap().rows;
+        assert_eq!(rows.iter().filter(|r| r.downloadable).count(), 5);
+        rows.iter().find(|r| r.id == id).unwrap()
+    };
+    let row = selected();
+    assert!(row.downloadable && !row.selectable && !row.current);
+    let pair = bs_core::catalog::vision_package(id).unwrap();
+    let dir = fixture.paths.models_dir.join(id);
+    fs::create_dir_all(&dir).unwrap();
+    let main = dir.join(pair.model.name);
+    fs::File::create(&main)
+        .unwrap()
+        .set_len(pair.model.size)
+        .unwrap();
+    service
+        .settings
+        .update_pool(|pool| {
+            let mut asset = pool.asset(id)?.clone();
+            asset.local_file_path = Some(main);
+            asset.install_state = bs_core::ModelInstallState::Ready;
+            pool.upsert_asset(asset)
+        })
+        .unwrap();
+    assert!(!selected().selectable);
+    let path = dir.join(pair.projector.name);
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(pair.projector.size)
+        .unwrap();
+    let row = selected();
+    assert!(row.ready && row.selectable && row.current && row.image_test);
+    fs::remove_file(path).unwrap();
+    assert!(!selected().selectable);
+}
+
+#[tokio::test]
+#[ignore = "requires a verified local pair in BS_VISION_DIR and a multimodal BABELSNAP_LLAMA_SERVER"]
+async fn real_managed_vision_capture() {
+    let fixture = Fixture::new(false);
+    let id = std::env::var("BS_VISION_ID").unwrap();
+    let dir = std::path::PathBuf::from(std::env::var_os("BS_VISION_DIR").unwrap());
+    let pair = bs_core::catalog::vision_package(&id).unwrap();
+    let service = &fixture.service;
+    service
+        .settings
+        .update_pool(|pool| {
+            let mut asset = pool.asset(&id)?.clone();
+            asset.local_file_path = Some(dir.join(pair.model.name));
+            asset.install_state = bs_core::ModelInstallState::Ready;
+            pool.upsert_asset(asset)
+        })
+        .unwrap();
+    enable(service, &id);
+    let mut binding = service.binding(CAP).unwrap();
+    binding.target_language = "zh-Hans".into();
+    service
+        .select_module_binding(binding.clone(), false)
+        .unwrap();
+    let snapshot = service.snapshot().unwrap();
+    let asset = snapshot.pool.capture_vision_model().unwrap();
+    assert!(snapshot.model_ready(asset));
+    let network = service.network().unwrap();
+    let output = network
+        .router
+        .translate_capture_image(&binding, asset, bs_ocr::probe_png())
+        .await
+        .unwrap();
+    network.runtime.unload().await.unwrap();
+    eprintln!("{id} synthetic Hello: {}", output.translated_text);
+    assert!(output.translated_text.contains("你好") || output.translated_text.contains("您好"));
+}

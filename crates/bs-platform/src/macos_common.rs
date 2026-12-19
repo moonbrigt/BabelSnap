@@ -11,7 +11,12 @@ pub(super) fn rss(bytes: &[u8]) -> Option<u64> {
         .checked_mul(1024)
 }
 
-pub(super) fn launch_agent(path: &Path) -> Result<Vec<u8>, PlatformError> {
+pub(super) fn launch_agent(path: &Path, silent: bool) -> Result<Vec<u8>, PlatformError> {
+    let argument = if silent {
+        format!("<string>{}</string>", bs_core::cli::AUTOSTART_FLAG)
+    } else {
+        String::new()
+    };
     let path = path
         .to_str()
         .filter(|s| {
@@ -29,7 +34,7 @@ pub(super) fn launch_agent(path: &Path) -> Result<Vec<u8>, PlatformError> {
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.babelsnap.app</string>
-  <key>ProgramArguments</key><array><string>{path}</string></array>
+  <key>ProgramArguments</key><array><string>{path}</string>{argument}</array>
   <key>RunAtLoad</key><true/>
 </dict>
 </plist>
@@ -175,11 +180,12 @@ mod tests {
         }
     }
     #[test]
-    fn plist_escapes_one_argument() {
-        let s = String::from_utf8(launch_agent(Path::new("/App & <Tools>/BabelSnap")).unwrap())
-            .unwrap();
-        assert!(s.contains("<array><string>/App &amp; &lt;Tools&gt;/BabelSnap</string></array>"));
-        assert!(launch_agent(Path::new("a\nb")).is_err());
+    fn plist_escapes_the_path_and_keeps_autostart_separate() {
+        let s =
+            String::from_utf8(launch_agent(Path::new("/App & <Tools>/BabelSnap"), true).unwrap())
+                .unwrap();
+        assert!(s.contains("<array><string>/App &amp; &lt;Tools&gt;/BabelSnap</string><string>--autostart</string></array>"));
+        assert!(launch_agent(Path::new("a\nb"), true).is_err());
     }
     #[test]
     fn negative_origin_and_empty_displays() {
