@@ -234,8 +234,8 @@ impl AppService {
                 .map(|()| Some(Event::Notice("history-cleared"))),
             #[cfg(test)]
             Work::Pause(rx) => {
-                rx.recv_timeout(std::time::Duration::from_secs(5))
-                    .expect("release test writer");
+                // The test owns the only sender and drops it on failure.
+                rx.recv().expect("release test writer");
                 Ok(None)
             }
             Work::Stop => unreachable!(),
