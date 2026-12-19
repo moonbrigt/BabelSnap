@@ -341,6 +341,7 @@ fn vision_note(snapshot: &AppSnapshot, asset: &ModelAsset, english: bool) -> &'s
             "视觉翻译仅接入本机服务",
             "Vision translation requires a local endpoint.",
         ),
+        Ok(_) if asset.vision_package().is_some() && !snapshot.model_ready(asset) => "",
         Ok(_) if !snapshot.model_ready(asset) => tr(
             english,
             "请先完成模型配置",
@@ -428,8 +429,10 @@ pub(crate) fn pool_groups(
                             row.current &= row.selectable;
                             row.image_test = row.selectable;
                             row.testable = row.image_test;
-                            row.summary = SharedString::default();
-                            if !row.selectable {
+                            if asset.vision_package().is_none() {
+                                row.summary = SharedString::default();
+                            }
+                            if !row.selectable && asset.vision_package().is_none() {
                                 row.badge = SharedString::default();
                                 row.downloadable = false;
                             }
@@ -443,7 +446,14 @@ pub(crate) fn pool_groups(
                     })
                     .collect::<Vec<_>>();
                 if vision {
-                    rows.sort_by_key(|row| (!row.current, !row.selectable, !row.removable));
+                    rows.sort_by_key(|row| {
+                        (
+                            !row.current,
+                            !row.selectable,
+                            !row.downloadable,
+                            !row.removable,
+                        )
+                    });
                 }
                 (!rows.is_empty()).then(|| ModelGroup {
                     title: tr(english, zh, en).into(),

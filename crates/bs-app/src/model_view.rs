@@ -367,6 +367,13 @@ pub(crate) fn asset_editor(
         snapshot.configured.contains(&asset.id),
         english,
     );
+    if let Some(pair) = asset.vision_package() {
+        state.vision_files =
+            list([pair.model, pair.projector].map(|file| SharedString::from(file.name)));
+        state.has_download = snapshot.model_files.vision_downloads.contains(&asset.id);
+        state.installed = snapshot.model_ready(asset);
+        state.package = true;
+    }
     if asset.has_rapid_package() {
         state.package = true;
         state.missing_files = list(

@@ -225,7 +225,7 @@ pub(super) fn package_pool(settings: &JsonSettingsStore) -> Result<bs_core::Mode
 
 // Imported registrations use canonical paths. Compare both spellings to
 // cover older relative registrations and aliases of the managed directory.
-fn claimed_by_import(assets: &[ModelAsset], destination: &Path) -> bool {
+pub(super) fn claimed_by_import(assets: &[ModelAsset], destination: &Path) -> bool {
     // A deleted import can be restored. A dangling link still owns its path.
     if destination
         .symlink_metadata()
@@ -259,6 +259,27 @@ pub(super) async fn download_file(
     destination: &Path,
     assets: &[ModelAsset],
     cancel: &CancellationToken,
+    report: impl FnMut(u64),
+) -> Result<()> {
+    download_file_with_repair(
+        client,
+        (source, expected_size),
+        destination,
+        assets,
+        cancel,
+        || Ok(()),
+        report,
+    )
+    .await
+}
+
+pub(super) async fn download_file_with_repair(
+    client: &Client,
+    (source, expected_size): (&ModelDownloadSource, u64),
+    destination: &Path,
+    assets: &[ModelAsset],
+    cancel: &CancellationToken,
+    before_repair: impl FnOnce() -> Result<()>,
     mut report: impl FnMut(u64),
 ) -> Result<()> {
     let partial = destination.with_added_extension("part");
@@ -280,6 +301,8 @@ pub(super) async fn download_file(
                 return Ok(false);
             }
         }
+        // Invalidate a broken package before the next cancellable operation or write.
+        before_repair()?;
         if claimed_by_import(assets, destination) {
             return Err(ModelDownloadError::Existing);
         }

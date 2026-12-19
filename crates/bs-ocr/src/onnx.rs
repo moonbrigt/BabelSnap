@@ -75,7 +75,15 @@ fn load_session(
         return Err(model_error());
     }
     let (recognizer_dynamic, recognizer_dimensions) = dimensions(&recognizer)?;
+    let arabic =
+        bs_core::catalog::rapid_package(bs_core::catalog::RAPID_V5_ARABIC).is_some_and(|fileset| {
+            files
+                .recognizer
+                .file_name()
+                .is_some_and(|name| name == fileset[2].file_name)
+        });
     Ok(OnnxSession {
+        arabic,
         detector,
         detector_dimensions,
         #[cfg(all(test, windows))]
@@ -166,6 +174,7 @@ fn inference_error() -> ProviderError {
 }
 
 struct OnnxSession {
+    arabic: bool,
     detector: Session,
     detector_dimensions: (i64, i64),
     #[cfg(all(test, windows))]
@@ -203,7 +212,13 @@ impl OnnxSession {
     ) -> Result<Vec<OcrLine>, ProviderError> {
         let image = composite_rgba(width, height, rgba)?;
         let boxes = self.detect(&image)?;
-        self.lines.recognize(&image, boxes)
+        let mut lines = self.lines.recognize(&image, boxes)?;
+        if self.arabic {
+            for line in &mut lines {
+                line.text = arabic_reading_order(&line.text);
+            }
+        }
+        Ok(lines)
     }
 
     fn detect(&mut self, image: &RgbImage) -> Result<Vec<OcrQuad>, ProviderError> {
@@ -488,6 +503,55 @@ fn sample(image: &RgbImage, x: f64, y: f64) -> image::Rgb<u8> {
             .round() as u8;
     }
     image::Rgb(color)
+}
+
+// This recognizer emits visual order. Restore RTL characters while keeping
+// embedded numbers and Latin words in their original left-to-right order.
+fn arabic_reading_order(text: &str) -> String {
+    let rtl = |c: char| {
+        matches!(c,'\u{0600}'..='\u{06ff}'|'\u{0750}'..='\u{077f}'|'\u{08a0}'..='\u{08ff}'|'\u{fb50}'..='\u{fdff}'|'\u{fe70}'..='\u{feff}')
+            && !c.is_numeric()
+            && !matches!(c, '\u{066b}' | '\u{066c}')
+    };
+    // Keep adjacent LTR words together, moving only boundary spaces
+    // across the run when its surrounding Arabic characters reverse.
+    let mut output = String::with_capacity(text.len());
+    let append_run = |out: &mut String, run: &str| {
+        if run.trim().is_empty() {
+            out.push_str(run);
+            return;
+        }
+        out.push_str(&run[run.trim_end().len()..]);
+        out.push_str(run.trim());
+        out.push_str(&run[..run.len() - run.trim_start().len()]);
+    };
+    let mut end = text.len();
+    for (index, ch) in text.char_indices().rev().filter(|(_, c)| rtl(*c)) {
+        append_run(&mut output, &text[index + ch.len_utf8()..end]);
+        output.push(ch);
+        end = index;
+    }
+    if end == text.len() {
+        return text.to_owned();
+    }
+    append_run(&mut output, &text[..end]);
+    output
+}
+
+#[test]
+fn arabic_visual_ctc_order_preserves_embedded_numbers_and_words() {
+    assert_eq!(arabic_reading_order("123.45 ابحرم"), "مرحبا 123.45");
+    assert_eq!(arabic_reading_order("New York ابحرم"), "مرحبا New York");
+    assert_eq!(arabic_reading_order("ملاعلاب ابحرم"), "مرحبا بالعالم");
+    assert_eq!(arabic_reading_order("ABC-42 ابحرم"), "مرحبا ABC-42");
+    assert_eq!(arabic_reading_order("٤٢ ابحرم"), "مرحبا ٤٢");
+    assert_eq!(arabic_reading_order("١٢٫٥٠"), "١٢٫٥٠");
+    assert_eq!(arabic_reading_order("١٬٢٣٤"), "١٬٢٣٤");
+    assert_eq!(
+        arabic_reading_order("رالود ١٬٢٣٤٫٥٠ رعسلا"),
+        "السعر ١٬٢٣٤٫٥٠ دولار"
+    );
+    assert_eq!(arabic_reading_order("Hello 123"), "Hello 123");
 }
 
 fn ctc_line(data: &[f32], vocabulary: &[String], bounds: OcrQuad) -> Option<OcrLine> {

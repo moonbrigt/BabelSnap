@@ -65,8 +65,23 @@ impl ModelAsset {
         self.is_built_in && crate::catalog::rapid_package(&self.id).is_some()
     }
 
+    pub fn vision_package(&self) -> Option<&'static crate::catalog::VisionPackage> {
+        if self.is_built_in
+            && self.provider_key == "local-gguf"
+            && self.source == ModelSource::LocalManaged
+            && self.kind == ModelKind::Translation
+        {
+            crate::catalog::vision_package(&self.id)
+        } else {
+            None
+        }
+    }
+
     pub fn is_downloadable(&self) -> bool {
-        self.is_built_in && (self.download.is_some() || self.has_rapid_package())
+        self.is_built_in
+            && (self.download.is_some()
+                || self.has_rapid_package()
+                || self.vision_package().is_some())
     }
 }
 

@@ -97,6 +97,8 @@ const STOP: u32 = WM_APP + 124;
 const MEASURE_SELECTION: u32 = WM_APP + 125;
 static PENDING: AtomicBool = AtomicBool::new(false);
 
+pub(super) struct AlreadyPending;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Pointer {
     pub message: u32,
@@ -187,6 +189,9 @@ impl Queue {
     fn new(mode: Mode) -> Self {
         Self {
             mode,
+            // Reserve for the bounded press queue, final crossing and release
+            // before installing the hook. No allocation on high-rate movement.
+            events: Vec::with_capacity(36),
             ..Default::default()
         }
     }
@@ -330,6 +335,15 @@ impl Foreground {
         false
     }
 
+    fn begin_hide(&self, main: usize, current: usize) -> bool {
+        // A switch while the hook was installing predates our own hide.
+        if !self.intercepts(current, false, |_| false) {
+            return false;
+        }
+        self.hiding.store(main, Ordering::Release);
+        true
+    }
+
     fn current(&self, button: bool) -> bool {
         self.intercepts(
             unsafe { GetForegroundWindow() } as usize,
@@ -366,6 +380,25 @@ struct Pending {
     foreground: Arc<Foreground>,
     started: Instant,
     queue: Queue,
+}
+
+impl Pending {
+    fn handle(&mut self, event: Pointer, current: impl FnOnce(&Foreground, bool) -> bool) -> bool {
+        if self.started.elapsed() >= LIMIT {
+            return false;
+        }
+        let button = event.message != WM_MOUSEMOVE;
+        if !button
+            && self.queue.events.is_empty()
+            && !self.queue.right_held
+            && !self.queue.cancelled_left
+        {
+            // Unowned motion is never consumed or replayed. Button events and
+            // each capture boundary still verify foreground ownership.
+            return false;
+        }
+        current(&self.foreground, button) && self.queue.push(event)
+    }
 }
 thread_local! {
     static INPUT: RefCell<Option<Pending>> = const { RefCell::new(None) };
@@ -411,15 +444,13 @@ unsafe extern "system" fn listener(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if m.flags & LLMHF_INJECTED == 0 {
             let handled = INPUT.with_borrow_mut(|slot| {
                 let Some(state) = slot else { return false };
-                if state.started.elapsed() >= LIMIT
-                    || !state.foreground.current(message != WM_MOUSEMOVE)
-                {
-                    return false;
-                }
-                let owned = state.queue.push(Pointer {
-                    message,
-                    point: IntPoint::new(m.pt.x, m.pt.y),
-                });
+                let owned = state.handle(
+                    Pointer {
+                        message,
+                        point: IntPoint::new(m.pt.x, m.pt.y),
+                    },
+                    Foreground::current,
+                );
                 if owned
                     && message == WM_LBUTTONUP
                     && state.queue.mode == Mode::Normal
@@ -460,9 +491,12 @@ fn listen(
     }
     INPUT.set(Some(Pending {
         started,
-        foreground,
+        foreground: foreground.clone(),
         queue: Queue::new(mode),
     }));
+    if started.elapsed() >= LIMIT || foreground.lost.load(Ordering::Acquire) {
+        return None;
+    }
     let hook = unsafe {
         SetWindowsHookExW(
             WH_MOUSE_LL,
@@ -471,11 +505,16 @@ fn listen(
             0,
         )
     };
-    if hook.is_null() {
+    let _guard = (!hook.is_null()).then(|| Hook(hook));
+    ready.send(unsafe { GetCurrentThreadId() }).ok()?;
+    if foreground.lost.load(Ordering::Acquire) {
         return None;
     }
-    let _guard = Hook(hook);
-    ready.send(unsafe { GetCurrentThreadId() }).ok()?;
+    if hook.is_null() {
+        // Native overlay input still works without early replay. Retain the
+        // original deadline and foreground checks through handoff.
+        return Some(Queue::new(mode));
+    }
     loop {
         let remaining = LIMIT.checked_sub(started.elapsed())?;
         unsafe {
@@ -508,6 +547,7 @@ fn listen(
 /// lost command cannot keep intercepting input beyond LIMIT.
 pub(super) struct EarlyInput {
     tid: u32,
+    ready: Option<mpsc::Receiver<u32>>,
     started: Instant,
     foreground: Arc<Foreground>,
     worker: Option<thread::JoinHandle<Option<Queue>>>,
@@ -526,32 +566,56 @@ impl EarlyInput {
         }
         Self {
             tid: 0,
+            ready: None,
             started: Instant::now(),
             foreground: Arc::new(Foreground::new(0)),
             worker: Some(thread::spawn(move || Some(queue))),
         }
     }
-    pub fn arm(mode: Mode) -> Option<Self> {
+    pub fn arm(mode: Mode) -> Result<Option<Self>, AlreadyPending> {
+        if PENDING.swap(true, Ordering::AcqRel) {
+            return Err(AlreadyPending);
+        }
         let foreground = unsafe { GetForegroundWindow() } as usize;
-        if foreground == 0 || PENDING.swap(true, Ordering::AcqRel) {
-            return None;
+        if foreground == 0 {
+            PENDING.store(false, Ordering::Release);
+            return Ok(None);
         }
         let foreground = Arc::new(Foreground::new(foreground));
         let mut input = Self {
             tid: 0,
+            ready: None,
             started: Instant::now(),
             foreground: foreground.clone(),
             worker: None,
         };
         let started = input.started;
         let (ready, rx) = mpsc::sync_channel(1);
-        let worker = thread::Builder::new()
+        let Ok(worker) = thread::Builder::new()
             .name("capture-start".into())
             .spawn(move || listen(started, mode, foreground, ready))
-            .ok()?;
+        else {
+            return Ok(None);
+        };
         input.worker = Some(worker);
-        input.tid = rx.recv().ok()?;
-        Some(input)
+        // Registration overlaps controller and UI dispatch.
+        input.ready = Some(rx);
+        Ok(Some(input))
+    }
+    pub fn ready(&mut self) -> super::Result<bool> {
+        Self::check_age(self.started.elapsed())?;
+        let Some(ready) = &self.ready else {
+            return Ok(true);
+        };
+        match ready.try_recv() {
+            Ok(tid) => {
+                self.tid = tid;
+                self.ready = None;
+                Ok(true)
+            }
+            Err(mpsc::TryRecvError::Empty) => Ok(false),
+            Err(mpsc::TryRecvError::Disconnected) => Err("截图输入线程已停止".into()),
+        }
     }
     fn check_age(elapsed: Duration) -> super::Result<()> {
         if elapsed >= LIMIT {
@@ -579,26 +643,32 @@ impl EarlyInput {
         self.foreground.shown.store(true, Ordering::Release);
         self.foreground.current(false);
     }
-    pub fn hide_main(&self, main: isize) -> bs_platform::CaptureHideGuard {
+    pub fn begin_hide(&self, main: isize) -> bool {
         self.foreground
-            .hiding
-            .store(main as usize, Ordering::Release);
-        let guard = bs_platform::hide_window_for_capture(main);
+            .begin_hide(main as usize, unsafe { GetForegroundWindow() } as usize)
+    }
+    pub fn hidden(&self) {
         self.foreground.current(false);
         self.foreground.hiding.store(0, Ordering::Release);
-        guard
     }
-    fn stop(&mut self) -> Option<Queue> {
+    fn request_stop(&mut self) -> Option<thread::JoinHandle<Option<Queue>>> {
         let worker = self.worker.take()?;
+        if let Some(ready) = self.ready.take() {
+            // An unfinished installer sees either a closed receiver or the
+            // cancellation flag immediately after publishing its thread ID.
+            self.tid = ready.try_recv().ok()?;
+        }
         if self.tid != 0 && !worker.is_finished() {
             unsafe {
                 PostThreadMessageW(self.tid, STOP, 0, 0);
             }
         }
-        worker.join().ok().flatten()
+        Some(worker)
     }
     pub fn finish(mut self, hwnd: HWND) -> super::Result<Option<(Vec<Pointer>, Activation)>> {
-        let queue = self.stop();
+        let queue = self
+            .request_stop()
+            .and_then(|worker| worker.join().ok().flatten());
         Self::check_age(self.started.elapsed())?;
         let mut activation =
             Activation((self.tid != 0).then(|| self.foreground.window.load(Ordering::Acquire)));
@@ -612,7 +682,12 @@ impl EarlyInput {
 }
 impl Drop for EarlyInput {
     fn drop(&mut self) {
-        self.stop();
+        if self.worker.is_some() {
+            self.foreground.lost.store(true, Ordering::Release);
+            // Cancellation can run on the hotkey, controller or UI thread.
+            // Only the overlay's successful handoff needs the returned queue.
+            self.request_stop();
+        }
         if self.foreground.window.load(Ordering::Acquire) != 0 {
             PENDING.store(false, Ordering::Release);
         }
@@ -622,6 +697,73 @@ impl Drop for EarlyInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_hotkey_cannot_bypass_an_installation_in_progress() {
+        assert!(!PENDING.swap(true, Ordering::AcqRel));
+        let normal = crate::capture::Launch::start(Some(Mode::Normal));
+        let silent = crate::capture::Launch::start(Some(Mode::SilentOcr));
+        assert!(PENDING.swap(false, Ordering::AcqRel));
+        assert!(normal.is_none() && silent.is_none());
+    }
+
+    #[test]
+    fn free_motion_bypasses_window_queries_but_owned_input_checks_focus() {
+        let mut state = Pending {
+            started: Instant::now(),
+            foreground: Arc::new(Foreground::new(10)),
+            queue: Queue::new(Mode::Normal),
+        };
+        let motion = Pointer {
+            message: WM_MOUSEMOVE,
+            point: IntPoint::new(-200, 30),
+        };
+        for _ in 0..1000 {
+            assert!(!state.handle(motion, |_, _| panic!("idle motion queried the desktop")));
+        }
+        assert!(state.handle(
+            Pointer {
+                message: WM_LBUTTONDOWN,
+                ..motion
+            },
+            |fg, button| fg.intercepts(10, button, |_| false)
+        ));
+        assert!(!state.handle(motion, |fg, button| fg.intercepts(11, button, |_| false)));
+        assert!(!state.handle(
+            Pointer {
+                message: WM_LBUTTONUP,
+                ..motion
+            },
+            |fg, button| fg.intercepts(10, button, |_| false)
+        ));
+        assert!(state.foreground.lost.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn pending_hook_never_blocks_dispatch_or_cancel_and_obeys_deadline() {
+        let mut input = EarlyInput::replay(vec![]);
+        let (tx, rx) = mpsc::sync_channel(1);
+        input.ready = Some(rx);
+        assert!(!input.ready().unwrap());
+        input.started = Instant::now() - LIMIT;
+        assert!(input.ready().is_err());
+        let fg = input.foreground.clone();
+        drop(input);
+        assert!(fg.lost.load(Ordering::Acquire));
+        assert!(tx.send(123).is_err());
+    }
+
+    #[test]
+    fn installer_must_publish_readiness_before_capture_can_hide_the_main_window() {
+        let mut input = EarlyInput::replay(vec![]);
+        let (tx, rx) = mpsc::sync_channel(1);
+        input.ready = Some(rx);
+        assert!(!input.ready().unwrap());
+        tx.send(0).unwrap();
+        assert!(input.ready().unwrap());
+        assert!(input.ready().unwrap());
+        assert!(input.finish(null_mut()).unwrap().is_some());
+    }
     #[test]
     fn rejected_or_aborted_editor_focus_always_balances_the_global_pause() {
         let (sender, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -927,6 +1069,14 @@ mod tests {
 
     #[test]
     fn foreground_can_only_change_once_as_our_main_window_hides() {
+        let switched = Foreground::new(10);
+        assert!(!switched.begin_hide(10, 11));
+        assert!(!switched.intercepts(10, true, |_| true));
+        let hiding = Foreground::new(10);
+        assert!(hiding.begin_hide(10, 10));
+        assert!(hiding.intercepts(11, false, |old| old == 10));
+        assert!(!hiding.intercepts(12, false, |_| true));
+
         let fg = Foreground::new(10);
         assert!(fg.accepts(10, |_| false));
         assert!(!fg.accepts(11, |_| true));

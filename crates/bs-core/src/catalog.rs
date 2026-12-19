@@ -6,6 +6,11 @@ use ModelInstallState::{NeedsConfiguration, NotInstalled, Ready};
 use ModelKind::Translation;
 use ModelSource::{Cloud, Free, LocalExternal, LocalManaged};
 
+mod scripts;
+mod vision;
+pub use scripts::*;
+pub use vision::*;
+
 pub struct ModelPoolCatalog;
 
 pub const HY_MT: &str = "local-hymt-1.8b";
@@ -119,6 +124,11 @@ pub fn rapid_package(id: &str) -> Option<&'static [RapidOcrDownload; 4]> {
         RAPID_DEFAULT => Some(&RAPID_BASE_FILES),
         RAPID_V6_MEDIUM => Some(&RAPID_V6_MEDIUM_FILES),
         RAPID_V5_SERVER => Some(&RAPID_V5_SERVER_FILES),
+        RAPID_V5_KOREAN => Some(&RAPID_V5_KOREAN_FILES),
+        RAPID_V5_TH => Some(&RAPID_V5_TH_FILES),
+        RAPID_V5_ARABIC => Some(&RAPID_V5_ARABIC_FILES),
+        RAPID_V5_CYRILLIC => Some(&RAPID_V5_CYRILLIC_FILES),
+        RAPID_V5_ESLAV => Some(&RAPID_V5_ESLAV_FILES),
         _ => None,
     }
 }
@@ -160,6 +170,11 @@ impl ModelPoolCatalog {
             managed(TRANSLATEGEMMA_12B, "TranslateGemma 12B 旗舰专译", "Google 12B 专用翻译大模型（55 语种），本地最高精度档；建议 16–32 GB 内存。", 7300794112,
                 hub("mradermacher/translategemma-12b-it-GGUF", "41d7c8aa650b26791225ad9d0597e674e680da96", "translategemma-12b-it.Q4_K_M.gguf",
                     "b7aac4b4be7ab0c49b6556c29c4467e74313df7f1e95d9f9676bb2adf0afa528"), Some("12B 旗舰")),
+            vision(QWEN3_VL_2B, "Qwen3-VL 2B Instruct", "轻量截图翻译，可用 CPU 运行。", "轻量"),
+            vision(QWEN3_VL_4B, "Qwen3-VL 4B Instruct", "均衡截图翻译，建议 6–8 GB 显存。", "视觉推荐"),
+            vision(QWEN3_VL_8B, "Qwen3-VL 8B Instruct", "高精度截图翻译，建议 12 GB 以上显存。", "高精度"),
+            vision(HUNYUAN_OCR, "HunyuanOCR 1B", "轻量图片文字翻译，适合 CPU。", "视觉"),
+            vision(TRANSLATEGEMMA_4B, "TranslateGemma 4B IT", "55 语种专用翻译，支持文字和截图。", "图文"),
             cloud("openai-compatible", "OpenAI 兼容接口", None, "使用兼容 Chat Completions 的模型，需填个人密钥。"),
             cloud("deepl", "DeepL API", None, "使用 DeepL Free 或 Pro 凭据，需填个人密钥。"),
             cloud("aliyun", "阿里云机器翻译", Some("https://mt.cn-hangzhou.aliyuncs.com"), "阿里云通用版机器翻译，需填个人密钥（官方含每月免费额度）。"),
@@ -180,12 +195,14 @@ impl ModelPoolCatalog {
                 ..built_in(RAPID_DEFAULT, "RapidOCR 本地离线 (PP-OCRv6)", "标准均衡版，适合日常截图与文档文字识别，完全离线。", LocalManaged, NotInstalled)
             },
             ModelAsset {
+                is_recommended: true,
+                badge: Some("高精度推荐".into()),
                 size_bytes: Some(RAPID_V6_MEDIUM_FILES.iter().map(|file| file.size).sum()),
                 ..built_in(RAPID_V6_MEDIUM, "RapidOCR 高精度版 (PP-OCRv6 medium)", "大参数检测器 + 多语种识别器，小字与复杂背景更准确，完全离线。", LocalManaged, NotInstalled)
             },
             ModelAsset {
                 size_bytes: Some(RAPID_V5_SERVER_FILES.iter().map(|file| file.size).sum()),
-                ..built_in(RAPID_V5_SERVER, "RapidOCR 旗舰服务端版 (PP-OCRv5 server)", "服务端大参数检测与识别模型，适用于密集中文、生僻字与复杂排版，完全离线。", LocalManaged, NotInstalled)
+                ..built_in(RAPID_V5_SERVER, "RapidOCR 服务端版 (PP-OCRv5 server)", "服务端大参数检测与识别模型，适用于密集中文、生僻字与复杂排版，完全离线。", LocalManaged, NotInstalled)
             },
             ModelAsset {
                 size_bytes: Some(0),
@@ -199,6 +216,11 @@ impl ModelPoolCatalog {
                 }),
                 ..built_in(RAPID_MULTILANG, "RapidOCR 多语种扩展包", "使用 PP-OCRv6 medium 多语种识别模型，共用基础包的检测器和字典。", LocalManaged, NotInstalled)
             },
+            script(RAPID_V5_KOREAN, "PP-OCRv5 韩语", "离线识别韩语，共用标准版检测器和方向分类器。"),
+            script(RAPID_V5_TH, "PP-OCRv5 泰语", "离线识别泰语，共用标准版检测器和方向分类器。"),
+            script(RAPID_V5_ARABIC, "PP-OCRv5 阿拉伯文", "离线识别阿拉伯文，共用标准版检测器和方向分类器。"),
+            script(RAPID_V5_CYRILLIC, "PP-OCRv5 西里尔文", "离线识别西里尔文，共用标准版检测器和方向分类器。"),
+            script(RAPID_V5_ESLAV, "PP-OCRv5 东斯拉夫语", "离线识别东斯拉夫语，共用标准版检测器和方向分类器。"),
             cloud("cloud-vision-ocr", "云端视觉 OCR (OpenAI 多模态)", None, "通过视觉模型识别图中文字，需填个人密钥。"),
             cloud("baidu-ocr", "百度高精度含位置 OCR", Some("https://aip.baidubce.com"), "返回精确行坐标，适合截图原位译图；需填个人密钥（官方提供免费试用额度）。"),
             cloud("tencent-ocr", "腾讯云通用印刷体 OCR", Some("https://ocr.tencentcloudapi.com"), "返回精确四点坐标，支持多语种排版；需填个人密钥（官方含每月免费额度）。"),

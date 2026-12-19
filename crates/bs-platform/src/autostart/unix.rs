@@ -51,7 +51,9 @@ pub(super) fn write(startup: &OsAutoStart, entry: Option<&Vec<u8>>) -> Result<()
 }
 
 pub(super) fn set(startup: &OsAutoStart, enabled: bool) -> Result<(), PlatformError> {
-    let entry = enabled.then(|| entry(startup.executable()?)).transpose()?;
+    let entry = enabled
+        .then(|| entry(startup.executable()?, true))
+        .transpose()?;
     write(startup, entry.as_ref())
 }
 
@@ -65,7 +67,7 @@ fn text(path: &Path) -> Result<&str, PlatformError> {
 }
 
 #[cfg(target_os = "linux")]
-fn entry(executable: &Path) -> Result<Vec<u8>, PlatformError> {
+pub(super) fn entry(executable: &Path, silent: bool) -> Result<Vec<u8>, PlatformError> {
     // The Exec argument is quoted first, then backslashes are escaped for the desktop file.
     let mut argument = String::from("\"");
     for character in text(executable)?.chars() {
@@ -78,6 +80,10 @@ fn entry(executable: &Path) -> Result<Vec<u8>, PlatformError> {
         argument.push(character);
     }
     argument.push('"');
+    if silent {
+        argument.push(' ');
+        argument.push_str(bs_core::cli::AUTOSTART_FLAG);
+    }
     let argument = argument.replace('\\', "\\\\");
     Ok(format!(
         "[Desktop Entry]\nType=Application\nName=BabelSnap\nExec={argument}\nTerminal=false\n"
@@ -86,8 +92,8 @@ fn entry(executable: &Path) -> Result<Vec<u8>, PlatformError> {
 }
 
 #[cfg(target_os = "macos")]
-fn entry(executable: &Path) -> Result<Vec<u8>, PlatformError> {
-    crate::macos_common::launch_agent(executable)
+pub(super) fn entry(executable: &Path, silent: bool) -> Result<Vec<u8>, PlatformError> {
+    crate::macos_common::launch_agent(executable, silent)
 }
 
 #[cfg(test)]
@@ -112,7 +118,7 @@ mod tests {
         {
             assert!(text.starts_with("[Desktop Entry]\nType=Application\n"));
             assert!(text.contains(&format!(
-                "Exec=\"{}/app & 20%%\"\n",
+                "Exec=\"{}/app & 20%%\" --autostart\n",
                 directory.path().display()
             )));
         }
@@ -120,7 +126,7 @@ mod tests {
         {
             assert!(text.contains("<key>Label</key><string>com.babelsnap.app</string>"));
             assert!(text.contains(&format!(
-                "<string>{}/app &amp; 20%</string>",
+                "<string>{}/app &amp; 20%</string><string>--autostart</string>",
                 directory.path().display()
             )));
         }

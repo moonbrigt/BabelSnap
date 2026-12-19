@@ -37,6 +37,23 @@ async fn llama_fixture(args: &[std::ffi::OsString]) {
         let index = args.iter().position(|arg| arg == name).unwrap();
         args[index + 1].to_str().unwrap()
     };
+    let pair = bs_core::catalog::vision_package(flag("--alias"));
+    if let Some(package) = pair {
+        let main = std::path::Path::new(flag("--model"));
+        assert_eq!(main.file_name().unwrap(), package.model.name);
+        assert_eq!(
+            main.with_file_name(package.projector.name),
+            std::path::Path::new(flag("--mmproj"))
+        );
+        assert_eq!(flag("--ctx-size"), "8192");
+        assert_eq!(flag("--parallel"), "1");
+        if flag("--alias") == bs_core::catalog::TRANSLATEGEMMA_4B {
+            assert!(flag("--chat-template").contains("<start_of_turn>model"));
+        }
+    } else {
+        assert_eq!(flag("--ctx-size"), "4096");
+        assert!(!args.iter().any(|arg| arg == "--mmproj"));
+    }
     let key = flag("--api-key");
     assert!(key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert_eq!(flag("--host"), "127.0.0.1");
@@ -60,6 +77,44 @@ async fn llama_fixture(args: &[std::ffi::OsString]) {
         let value: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(value["model"], flag("--alias"));
         assert_eq!(value["stream"], false);
+        if pair.is_some() {
+            let turn = &value["messages"][0];
+            assert_eq!(turn["role"], "user");
+            let parts = &turn["content"];
+            let image_index = if flag("--alias") == bs_core::catalog::HUNYUAN_OCR {
+                assert_eq!(
+                    parts[1]["text"],
+                    "将图片中的文字翻译成简体中文，只输出译文。"
+                );
+                0
+            } else {
+                1
+            };
+            assert_eq!(value["temperature"], 0);
+            assert!(
+                parts[image_index]["image_url"]["url"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("data:image/png;base64,")
+            );
+            if flag("--alias") == bs_core::catalog::TRANSLATEGEMMA_4B {
+                let prompt = parts[0]["text"].as_str().unwrap();
+                assert!(
+                    prompt.contains("English (en)")
+                        && prompt.contains("Simplified Chinese (zh-Hans)")
+                        && prompt.contains("provided image")
+                );
+            }
+            sleep(Duration::from_millis(120)).await;
+            write_response(
+                &mut socket,
+                200,
+                "",
+                br#"{"choices":[{"finish_reason":"stop","message":{"content":"vision"}}]}"#,
+            )
+            .await;
+            continue;
+        }
         assert_eq!(value["messages"][0]["role"], "system");
         let content = value["messages"][1]["content"].as_str().unwrap();
         let translated = match content {
@@ -78,7 +133,7 @@ async fn llama_fixture(args: &[std::ffi::OsString]) {
 
 async fn exercise_runtime() {
     let env = TestEnvironment::new(false);
-    let http = Arc::new(TranslationHttpClient::new().unwrap());
+    let http = Arc::new(TranslationHttpClient::with_timeout(Duration::from_millis(60)).unwrap());
     let runtime = Arc::new(LocalLlamaRuntime::with_options(
         env.paths.data_root.clone(),
         http.clone(),
@@ -155,6 +210,9 @@ async fn exercise_runtime() {
         .unwrap()
         .translated_text;
     assert_ne!(first_key, next_key);
+    exercise_vision(&env, &router).await;
+    assert!(router.test_connection(model_id).await.ok);
+    assert_eq!(runtime.status().await.model_id.as_deref(), Some(model_id));
     let child_pid = runtime.status().await.pid.unwrap();
     drop(router);
     drop(runtime);
@@ -200,4 +258,49 @@ fn verify_abrupt_owner_exit() {
     assert!(!owner.wait().unwrap().success());
     assert_eq!(wait(4000), WAIT_OBJECT_0, "local model survived its owner");
     println!("abrupt owner exit reaped the local model");
+}
+
+async fn exercise_vision(env: &TestEnvironment, router: &TranslationRouter) {
+    use bs_core::{CaptureTranslationMode, ModuleId, catalog::*};
+    let runtime = router.local_runtime();
+    let mut last = runtime.status().await.pid;
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0\x90wS\xde";
+    for id in [HUNYUAN_OCR, TRANSLATEGEMMA_4B] {
+        let pair = vision_package(id).unwrap();
+        let dir = env.paths.models_dir.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in [pair.model, pair.projector] {
+            std::fs::File::create(dir.join(file.name))
+                .unwrap()
+                .set_len(file.size)
+                .unwrap();
+        }
+        env.configure(
+            id,
+            |asset| {
+                asset.local_file_path = Some(dir.join(pair.model.name));
+                asset.install_state = ModelInstallState::Ready;
+            },
+            &[],
+        );
+        let mut binding = env.store.pool().unwrap().bindings()[&ModuleId::Capture].clone();
+        binding.capture_mode = CaptureTranslationMode::Vision;
+        binding.vision_model_id = Some(id.into());
+        binding.source_language = "en".into();
+        binding.target_language = "zh-Hans".into();
+        env.store.bind_module(binding.clone(), false).unwrap();
+        let pool = env.store.pool().unwrap();
+        let asset = pool.capture_vision_model().unwrap();
+        let translate = || router.translate_capture_image(&binding, asset, png);
+        assert_eq!(translate().await.unwrap().translated_text, "vision");
+        let current = runtime.status().await;
+        assert_ne!(last, current.pid);
+        last = current.pid;
+        assert_eq!(translate().await.unwrap().translated_text, "vision");
+        assert_eq!(runtime.status().await.pid, last);
+        std::fs::remove_file(dir.join(pair.projector.name)).unwrap();
+        assert!(translate().await.is_err());
+    }
+    runtime.unload().await.unwrap();
+    assert!(!runtime.status().await.running);
 }

@@ -7,9 +7,9 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS},
     System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE,
-        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-        RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, KEY_WRITE,
+        REG_PROCESS_APPKEY, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
+        RegLoadAppKeyW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     },
 };
 
@@ -17,6 +17,7 @@ use super::{OsAutoStart, PlatformError};
 
 const RUN: *const u16 = windows_sys::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
+#[derive(PartialEq)]
 pub(super) struct Entry {
     kind: REG_VALUE_TYPE,
     bytes: Vec<u8>,
@@ -26,9 +27,34 @@ struct Key(HKEY);
 
 impl Drop for Key {
     fn drop(&mut self) {
-        // SAFETY: this key was opened by RegOpenKeyExW or RegCreateKeyExW.
-        unsafe { RegCloseKey(self.0) };
+        if self.0 != HKEY_CURRENT_USER {
+            // SAFETY: the non-predefined key is owned by this guard.
+            unsafe { RegCloseKey(self.0) };
+        }
     }
+}
+
+fn root(startup: &OsAutoStart) -> Result<Key, PlatformError> {
+    let Some(directory) = &startup.custom_dir else {
+        return Ok(Key(HKEY_CURRENT_USER));
+    };
+    // Exercise the same Run subkey and native APIs without registering test
+    // executables at login. Never fall back to HKCU on a private hive error.
+    std::fs::create_dir_all(directory)?;
+    let file = directory.join("startup.hiv");
+    let path: Vec<_> = file.as_os_str().encode_wide().chain([0]).collect();
+    let mut key = null_mut();
+    // SAFETY: path is NUL-terminated and key receives the owned hive handle.
+    checked(unsafe {
+        RegLoadAppKeyW(
+            path.as_ptr(),
+            &mut key,
+            KEY_READ | KEY_WRITE,
+            REG_PROCESS_APPKEY,
+            0,
+        )
+    })?;
+    Ok(Key(key))
 }
 
 fn value_name(startup: &OsAutoStart) -> Result<Vec<u16>, PlatformError> {
@@ -40,9 +66,10 @@ fn value_name(startup: &OsAutoStart) -> Result<Vec<u16>, PlatformError> {
 
 pub(super) fn read(startup: &OsAutoStart) -> Result<Option<Entry>, PlatformError> {
     let name = value_name(startup)?;
+    let root = root(startup)?;
     let mut raw = null_mut();
     // SAFETY: RUN and name are NUL-terminated and raw is valid output storage.
-    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN, 0, KEY_QUERY_VALUE, &mut raw) };
+    let status = unsafe { RegOpenKeyExW(root.0, RUN, 0, KEY_QUERY_VALUE, &mut raw) };
     if status == ERROR_FILE_NOT_FOUND {
         return Ok(None);
     }
@@ -75,12 +102,13 @@ pub(super) fn read(startup: &OsAutoStart) -> Result<Option<Entry>, PlatformError
 
 pub(super) fn write(startup: &OsAutoStart, entry: Option<&Entry>) -> Result<(), PlatformError> {
     let name = value_name(startup)?;
+    let root = root(startup)?;
     let mut raw = null_mut();
     // SAFETY: RUN is NUL-terminated and raw is valid output storage.
     let status = unsafe {
         if entry.is_some() {
             RegCreateKeyExW(
-                HKEY_CURRENT_USER,
+                root.0,
                 RUN,
                 0,
                 null(),
@@ -91,7 +119,7 @@ pub(super) fn write(startup: &OsAutoStart, entry: Option<&Entry>) -> Result<(), 
                 null_mut(),
             )
         } else {
-            RegOpenKeyExW(HKEY_CURRENT_USER, RUN, 0, KEY_SET_VALUE, &mut raw)
+            RegOpenKeyExW(root.0, RUN, 0, KEY_SET_VALUE, &mut raw)
         }
     };
     if entry.is_none() && status == ERROR_FILE_NOT_FOUND {
@@ -126,20 +154,28 @@ pub(super) fn set(startup: &OsAutoStart, enabled: bool) -> Result<(), PlatformEr
     if !enabled {
         return write(startup, None);
     }
-    let executable = startup.executable()?;
+    write(startup, Some(&entry(startup.executable()?, true)?))
+}
+
+pub(super) fn entry(executable: &std::path::Path, silent: bool) -> Result<Entry, PlatformError> {
+    let argument = if silent {
+        bs_core::cli::AUTOSTART_FLAG
+    } else {
+        ""
+    };
     let command = [b'"' as u16]
         .into_iter()
         .chain(executable.as_os_str().encode_wide())
-        .chain([b'"' as u16, 0])
+        .chain([b'"' as u16])
+        .chain(silent.then_some(b' ' as u16))
+        .chain(argument.encode_utf16())
+        .chain([0])
         .flat_map(u16::to_le_bytes)
         .collect();
-    write(
-        startup,
-        Some(&Entry {
-            kind: REG_SZ,
-            bytes: command,
-        }),
-    )
+    Ok(Entry {
+        kind: REG_SZ,
+        bytes: command,
+    })
 }
 
 fn checked(status: u32) -> Result<(), PlatformError> {
@@ -150,37 +186,13 @@ fn checked(status: u32) -> Result<(), PlatformError> {
 }
 
 #[cfg(test)]
-pub(super) struct TestEntry(OsAutoStart);
-
-#[cfg(test)]
-impl TestEntry {
-    pub(super) fn new(directory: &tempfile::TempDir) -> Self {
-        Self(OsAutoStart::new(
-            &format!(
-                "BabelSnap-Test-{}-{}",
-                std::process::id(),
-                directory.path().file_name().unwrap().to_string_lossy()
-            ),
-            directory.path().join("BabelSnap Test.exe"),
-            false,
-        ))
-    }
-}
-
-#[cfg(test)]
-impl std::ops::Deref for TestEntry {
-    type Target = OsAutoStart;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-#[cfg(test)]
-impl Drop for TestEntry {
-    fn drop(&mut self) {
-        let _ = set(&self.0, false);
-    }
+pub(super) fn test_entry(directory: &tempfile::TempDir) -> OsAutoStart {
+    OsAutoStart::new(
+        "BabelSnap-Test",
+        directory.path().join("BabelSnap Test.exe"),
+        false,
+    )
+    .with_directory(directory.path().to_owned())
 }
 
 #[cfg(test)]
@@ -191,11 +203,12 @@ mod tests {
     #[test]
     fn registry_roundtrip_quotes_the_executable_and_restores_previous_value() {
         let directory = tempfile::tempdir().unwrap();
-        let startup = TestEntry::new(&directory);
+        let startup = test_entry(&directory);
         assert!(!startup.is_enabled().unwrap());
+        assert!(directory.path().join("startup.hiv").is_file());
         startup.set_enabled(true).unwrap();
         let entry = read(&startup).unwrap().unwrap();
-        let expected: Vec<_> = format!("\"{}\"\0", startup.executable.display())
+        let expected: Vec<_> = format!("\"{}\" --autostart\0", startup.executable.display())
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();

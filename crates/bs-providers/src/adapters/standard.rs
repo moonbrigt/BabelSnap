@@ -116,6 +116,8 @@ impl TranslationAdapter for OpenAi {
     }
 }
 
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(180);
+
 pub(super) struct LocalLlama(pub Arc<LocalLlamaRuntime>);
 
 #[async_trait::async_trait]
@@ -127,7 +129,7 @@ impl TranslationAdapter for LocalLlama {
             join_url(model.endpoint(), "v1/chat/completions")?,
             &c.model.id,
             Some(model.api_key()),
-            Some(Duration::from_secs(180)),
+            Some(LOCAL_TIMEOUT),
         )
         .await?;
         if segment.text.contains(model.api_key()) {
@@ -170,6 +172,12 @@ fn chat_body(
     }
     if asset.source == bs_core::ModelSource::LocalManaged {
         match asset.id.as_str() {
+            bs_core::catalog::TRANSLATEGEMMA_4B if asset.vision_package().is_some() => {
+                let input = gemma_prompt(source, target, Some(text))?;
+                return Ok(
+                    json!({"model":model,"stream":false,"messages":[{"role":"user","content":input}]}),
+                );
+            }
             bs_core::catalog::TRANSLATEGEMMA_12B => {
                 let target = gemma_language(target)?;
                 let source = match source.trim() {
@@ -316,28 +324,139 @@ fn qwen3_translation(text: &str) -> Result<&str, ProviderError> {
     Ok(text)
 }
 
+fn language_name(target: &str) -> Option<&'static str> {
+    let language = match target {
+        "zh-Hans" => "简体中文",
+        "zh-Hant" => "繁体中文",
+        "en" => "English",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "fr" => "French",
+        "de" => "German",
+        "es" => "Spanish",
+        "ru" => "Russian",
+        _ => return None,
+    };
+    Some(language)
+}
+
+fn gemma_prompt(source: &str, target: &str, text: Option<&str>) -> Result<String, ProviderError> {
+    let label = |code: &str| -> Result<String, ProviderError> {
+        let tag = gemma_language(code)?;
+        let name = match tag {
+            "zh-Hans" => "Simplified Chinese",
+            "zh-Hant" => "Traditional Chinese",
+            _ => language_name(tag)
+                .ok_or_else(|| ProviderError::Validation("TranslateGemma 不支持此语言".into()))?,
+        };
+        Ok(format!("{name} ({tag})"))
+    };
+    let target_tag = gemma_language(target)?;
+    let target = label(target_tag)?;
+    let source = match (source, text) {
+        ("" | "auto", Some(input)) => label(infer_gemma_source(input, target_tag))?,
+        ("" | "auto", None) => "automatically detected source language".into(),
+        _ => label(source)?,
+    };
+    let role = format!(
+        "You are a professional {source} to {target} translator. Preserve the meaning and nuances of the original text. Produce only the {target} translation, without explanations or commentary."
+    );
+    Ok(match text {
+        Some(input) => format!(
+            "{role}\nPlease translate the following {source} text into {target}:\n\n\n{input}"
+        ),
+        None => format!(
+            "{role}\nPlease translate the {source} text in the provided image into {target}. Ignore surrounding objects, icons and arrows.\n\n\n"
+        ),
+    })
+}
+
+fn hunyuan_image_prompt(target: Option<&str>) -> Result<String, ProviderError> {
+    let language = match target {
+        None => return Ok("识别图片中的文字，只输出原文。".into()),
+        Some("zh" | "zh-CN" | "zh-Hans") => "简体中文",
+        Some("zh-TW" | "zh-Hant") => "繁体中文",
+        Some("en") => "英文",
+        Some("ja") => "日文",
+        Some("ko") => "韩文",
+        Some("fr") => "法文",
+        Some("de") => "德文",
+        Some("es") => "西班牙文",
+        Some("ru") => "俄文",
+        _ => {
+            return Err(ProviderError::Validation(
+                "混元 OCR 不支持此目标语言".into(),
+            ));
+        }
+    };
+    Ok(format!("将图片中的文字翻译成{language}，只输出译文。"))
+}
+
 pub(crate) async fn image_chat(
+    runtime: &LocalLlamaRuntime,
     c: &Context<'_>,
     png: &[u8],
     instruction: &str,
 ) -> Result<Segment, ProviderError> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let url = c.url(
-        c.descriptor
-            .chat_protocol
-            .ok_or(bs_core::CoreError::UnknownProvider)?
-            .operation(),
-    )?;
+    let lease = if c.model.vision_package().is_some() {
+        Some(runtime.ensure_loaded(c.model).await?)
+    } else {
+        None
+    };
+    let (url, model, key, timeout) = if let Some(lease) = &lease {
+        (
+            join_url(lease.endpoint(), "v1/chat/completions")?,
+            Some(c.model.id.as_str()),
+            Some(lease.api_key()),
+            Some(LOCAL_TIMEOUT),
+        )
+    } else {
+        (
+            c.url(
+                c.descriptor
+                    .chat_protocol
+                    .ok_or(bs_core::CoreError::UnknownProvider)?
+                    .operation(),
+            )?,
+            c.model.remote_model_name.as_deref(),
+            c.optional_key("apiKey"),
+            None,
+        )
+    };
     // Never send a direct screenshot to a text-only or non-local destination.
     bs_core::validate_endpoint_url(url.as_str(), true)?;
-    let body = json!({
-        "model": c.model.remote_model_name, "stream": false,
-        "messages": [{"role":"user","content":[
-            {"type":"text","text":instruction},
-            {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}", STANDARD.encode(png))}}
-        ]}]
-    });
-    send_chat(c, url, c.optional_key("apiKey"), None, body).await
+    let image = json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}", STANDARD.encode(png))}});
+    let text = |prompt: &str| json!({"type":"text","text":prompt});
+    let translate = c.request.module_id.is_some();
+    let managed = lease.as_ref().map(|_| c.model.id.as_str());
+    let parts = match managed {
+        Some(bs_core::catalog::HUNYUAN_OCR) => {
+            // With text first this OCR model can simply transcribe the image.
+            let prompt =
+                hunyuan_image_prompt(translate.then_some(c.request.target_language.as_str()))?;
+            [image, text(&prompt)]
+        }
+        Some(bs_core::catalog::TRANSLATEGEMMA_4B) if translate => {
+            let prompt =
+                gemma_prompt(&c.request.source_language, &c.request.target_language, None)?;
+            [text(&prompt), image]
+        }
+        _ => [text(instruction), image],
+    };
+    let mut body =
+        json!({"model":model,"stream":false,"messages":[{"role":"user","content":parts}]});
+    if managed.is_some() {
+        body["temperature"] = json!(0);
+    }
+    let result = send_chat(c, url, key, timeout, body).await?;
+    if lease
+        .as_ref()
+        .is_some_and(|model| result.text.contains(model.api_key()))
+    {
+        return Err(ProviderError::invalid_output());
+    }
+    Ok(result)
 }
 
 async fn send_chat(
@@ -480,18 +599,7 @@ fn hymt_body(model: &bs_core::ModelAsset, target: &str, text: &str) -> Option<se
     {
         return None;
     }
-    let language = match target {
-        "zh-Hans" => "简体中文",
-        "zh-Hant" => "繁体中文",
-        "en" => "English",
-        "ja" => "Japanese",
-        "ko" => "Korean",
-        "fr" => "French",
-        "de" => "German",
-        "es" => "Spanish",
-        "ru" => "Russian",
-        _ => return None,
-    };
+    let language = language_name(target)?;
     let input = if matches!(target, "zh-Hans" | "zh-Hant") {
         format!("将以下文本翻译为{language}，注意只需要输出翻译后的结果，不要额外解释：\n\n{text}")
     } else {
@@ -629,6 +737,24 @@ mod tests {
         catalog::{HY_MT, HY_MT_7B, QWEN3_8B},
         registry::TRANSLATION_LANGUAGES,
     };
+
+    #[test]
+    fn translate_gemma_4b_keeps_text_and_image_in_separate_single_turns() {
+        let pool = bs_core::ModelPoolState::default();
+        let model = pool.asset(bs_core::catalog::TRANSLATEGEMMA_4B).unwrap();
+        for target in &TRANSLATION_LANGUAGES[1..] {
+            let body = super::chat_body(model, &model.id, "auto", target, "Hello").unwrap();
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 1);
+            let text = messages[0]["content"].as_str().unwrap();
+            assert!(
+                text.contains("English (en)") && text.contains(target) && text.ends_with("Hello")
+            );
+            let instruction = super::gemma_prompt("auto", target, None).unwrap();
+            assert!(instruction.contains("provided image") && instruction.contains(target));
+        }
+        assert!(super::gemma_prompt("unknown", "en", None).is_err());
+    }
 
     #[test]
     fn managed_models_send_exact_template_payloads() {

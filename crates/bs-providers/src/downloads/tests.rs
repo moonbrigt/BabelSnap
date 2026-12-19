@@ -446,6 +446,12 @@ async fn removing_a_complete_package_keeps_all_files_of_the_other_tier() {
         (RAPID_DEFAULT, RAPID_V6_MEDIUM),
         (RAPID_V6_MEDIUM, RAPID_DEFAULT),
         (RAPID_DEFAULT, RAPID_V5_SERVER),
+        (RAPID_DEFAULT, bs_core::catalog::RAPID_V5_ARABIC),
+        (bs_core::catalog::RAPID_V5_TH, RAPID_DEFAULT),
+        (
+            bs_core::catalog::RAPID_V5_KOREAN,
+            bs_core::catalog::RAPID_V5_TH,
+        ),
     ] {
         let fixture = Fixture::new().await;
         let dir = fixture.service.rapid_directory();
@@ -476,10 +482,18 @@ async fn removing_a_complete_package_keeps_all_files_of_the_other_tier() {
             pool.asset(remove).unwrap().install_state,
             ModelInstallState::NotInstalled
         );
-        assert!(
-            !dir.join(rapid_package(remove).unwrap()[0].file_name)
-                .exists()
-        );
+        for file in rapid_package(remove).unwrap() {
+            let shared = rapid_package(keep)
+                .unwrap()
+                .iter()
+                .any(|other| other.file_name == file.file_name);
+            assert_eq!(
+                dir.join(file.file_name).exists(),
+                shared,
+                "{remove}: {}",
+                file.file_name
+            );
+        }
     }
 }
 
@@ -812,4 +826,132 @@ async fn built_in_attachment_preserves_a_user_file_at_the_managed_path_even_on_r
         assert_eq!(fixture.state(), ModelInstallState::NotInstalled);
         assert_eq!(fs::read(&dest).unwrap(), CONTENT);
     }
+}
+
+#[tokio::test]
+async fn vision_pair_checks_every_file_resumes_and_preserves_a_shared_import() {
+    let fixture = Fixture::new().await;
+    let id = bs_core::catalog::QWEN3_VL_4B;
+    let model = fixture.settings.pool().unwrap().asset(id).unwrap().clone();
+    let pair = model.vision_package().unwrap();
+    let address = fixture.listener.local_addr().unwrap();
+    let files = pair.sources().map(|(mut source, _)| {
+        source.primary_url = format!("http://{address}/{}", source.file_name);
+        source.sha256 = format!("{:x}", Sha256::digest(CONTENT));
+        (source, CONTENT.len() as u64)
+    });
+    let service = &fixture.service;
+    let dir = fixture.paths.models_dir.join(id);
+    let main = dir.join(pair.model.name);
+    let projector = dir.join(pair.projector.name);
+    let state = || {
+        fixture
+            .settings
+            .pool()
+            .unwrap()
+            .asset(id)
+            .unwrap()
+            .install_state
+    };
+    let download = |cancel| service.download_vision(&model, files.clone(), cancel);
+    let mut progress = service.subscribe();
+    let bad = async {
+        let (mut primary, _) = fixture.request(&format!("/{}", pair.model.name)).await;
+        reply(&mut primary, "200 OK", "", CONTENT).await;
+        let (mut second, _) = fixture.request(&format!("/{}", pair.projector.name)).await;
+        assert!(main.is_file());
+        assert_eq!(state(), ModelInstallState::NotInstalled);
+        reply(&mut second, "200 OK", "", b"invalid").await;
+    };
+    let ((failed, _), ()) = tokio::join!(download(CancellationToken::new()), bad);
+    assert!(matches!(failed, Err(ModelDownloadError::Checksum)));
+    assert!(!projector.exists());
+    assert_eq!(state(), ModelInstallState::NotInstalled);
+    let cancel = CancellationToken::new();
+    let stop = async {
+        let (_socket, _) = fixture.request(&format!("/{}", pair.projector.name)).await;
+        cancel.cancel();
+    };
+    let ((result, event), ()) = tokio::join!(download(cancel.clone()), stop);
+    assert!(matches!(result, Err(ModelDownloadError::Cancelled)));
+    assert_eq!(event.state, ModelInstallState::NotInstalled);
+    assert_eq!(state(), ModelInstallState::NotInstalled);
+    fs::write(projector.with_added_extension("part"), &CONTENT[..5]).unwrap();
+    let resume = async {
+        let (mut second, headers) = fixture.request(&format!("/{}", pair.projector.name)).await;
+        assert!(headers.to_ascii_lowercase().contains("range: bytes=5-"));
+        reply(
+            &mut second,
+            "206 Partial Content",
+            &format!(
+                "Content-Range: bytes 5-{}/{}\r\n",
+                CONTENT.len() - 1,
+                CONTENT.len()
+            ),
+            &CONTENT[5..],
+        )
+        .await;
+    };
+    let ((result, event), ()) = tokio::join!(download(CancellationToken::new()), resume);
+    assert_eq!(result.unwrap(), main);
+    assert_eq!(event.percent, Some(100));
+    assert_eq!(event.bytes_downloaded, 2 * CONTENT.len() as u64);
+    assert_eq!(state(), ModelInstallState::Ready);
+    assert!(
+        std::iter::from_fn(|| progress.try_recv().ok())
+            .any(|p| p.bytes_downloaded == CONTENT.len() as u64 && p.percent == Some(50))
+    );
+    let installed = fixture.settings.pool().unwrap().asset(id).unwrap().clone();
+    let verify = |cancel| service.download_vision(&installed, files.clone(), cancel);
+    let cancel = CancellationToken::new();
+    let ((result, event), ()) = tokio::join!(biased; verify(cancel.clone()), async {
+        cancel.cancel();
+    });
+    assert!(matches!(result, Err(ModelDownloadError::Cancelled)));
+    assert_eq!(
+        fixture.settings.pool().unwrap().asset(id).unwrap(),
+        &installed
+    );
+    assert_eq!(event.state, ModelInstallState::Ready);
+
+    fs::write(&projector, vec![0; CONTENT.len()]).unwrap();
+    let cancel = CancellationToken::new();
+    let interrupt_repair = async {
+        let (_socket, _) = fixture.request(&format!("/{}", pair.projector.name)).await;
+        assert_eq!(state(), ModelInstallState::NotInstalled);
+        cancel.cancel();
+    };
+    let ((result, event), ()) = tokio::join!(verify(cancel.clone()), interrupt_repair);
+    assert!(matches!(result, Err(ModelDownloadError::Cancelled)));
+    assert_eq!(event.state, ModelInstallState::NotInstalled);
+    assert_eq!(fixture.settings.pool().unwrap().asset(id).unwrap(), &model);
+
+    fs::write(&projector, CONTENT).unwrap();
+    assert_eq!(download(CancellationToken::new()).await.0.unwrap(), main);
+    assert_eq!(state(), ModelInstallState::Ready);
+    fs::write(&projector, vec![0; CONTENT.len()]).unwrap();
+    let reject = async {
+        let (mut socket, _) = fixture.request(&format!("/{}", pair.projector.name)).await;
+        reply(&mut socket, "200 OK", "", b"invalid").await;
+    };
+    let ((failed, _), ()) = tokio::join!(
+        service.download_vision(&installed, files.clone(), CancellationToken::new()),
+        reject
+    );
+    assert!(matches!(failed, Err(ModelDownloadError::Checksum)));
+    assert_eq!(state(), ModelInstallState::NotInstalled);
+    let missing = async {
+        let (mut socket, _) = fixture.request(&format!("/{}", pair.projector.name)).await;
+        fs::remove_file(&main).unwrap();
+        reply(&mut socket, "200 OK", "", CONTENT).await;
+    };
+    let ((failed, _), ()) = tokio::join!(download(CancellationToken::new()), missing);
+    assert!(matches!(failed, Err(ModelDownloadError::File)));
+    assert_eq!(state(), ModelInstallState::NotInstalled);
+    fs::write(&main, CONTENT).unwrap();
+    assert!(download(CancellationToken::new()).await.0.is_ok());
+    service.import_local_gguf(&main, "shared").unwrap();
+    service.delete_model(id).await.unwrap();
+    assert!(main.exists() && !projector.exists());
+    assert_eq!(state(), ModelInstallState::NotInstalled);
 }

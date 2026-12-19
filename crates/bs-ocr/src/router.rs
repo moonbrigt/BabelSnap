@@ -6,10 +6,7 @@ use std::{
 
 use bs_core::{
     CoreError, ModelAsset, ModelKind, ModelPoolState, ModuleId, OcrResult,
-    catalog::{
-        RAPID_DEFAULT, RAPID_MULTILANG, RAPID_V5_SERVER, RAPID_V6_MEDIUM, WINDOWS_NATIVE_OCR,
-        WINDOWS_NATIVE_OCR_NAME,
-    },
+    catalog::{RAPID_MULTILANG, WINDOWS_NATIVE_OCR, WINDOWS_NATIVE_OCR_NAME, rapid_package},
     validate_image_payload,
 };
 #[cfg(windows)]
@@ -72,13 +69,13 @@ enum LocalEngine {
     Native,
 }
 
-const LOCAL: [(&str, LocalEngine); 5] = [
-    (RAPID_DEFAULT, LocalEngine::RapidOcr),
-    (RAPID_V6_MEDIUM, LocalEngine::RapidOcr),
-    (RAPID_V5_SERVER, LocalEngine::RapidOcr),
-    (RAPID_MULTILANG, LocalEngine::RapidOcr),
-    (WINDOWS_NATIVE_OCR, LocalEngine::Native),
-];
+fn local_engine(key: &str) -> Option<LocalEngine> {
+    match key {
+        WINDOWS_NATIVE_OCR => Some(LocalEngine::Native),
+        RAPID_MULTILANG => Some(LocalEngine::RapidOcr),
+        _ => rapid_package(key).map(|_| LocalEngine::RapidOcr),
+    }
+}
 
 /// The OCR destination selected for a translation at submission. Keep the
 /// complete model configuration, including the endpoint, but no credentials.
@@ -186,9 +183,9 @@ impl OcrPoolRouter {
     }
 
     pub fn registered_providers(&self) -> BTreeSet<&'static str> {
-        LOCAL
-            .into_iter()
-            .map(|(key, _)| key)
+        bs_core::ProviderRegistry::all()
+            .iter()
+            .filter_map(|p| local_engine(p.key).map(|_| p.key))
             .chain(self.remote.registered_providers())
             .collect()
     }
@@ -196,12 +193,10 @@ impl OcrPoolRouter {
     /// Only module recognition can fall back when the selected local files disappear.
     pub fn missing_files_fallback(asset: &ModelAsset) -> Option<(&'static str, &'static str)> {
         match asset.provider_key.as_str() {
-            RAPID_DEFAULT | RAPID_MULTILANG | RAPID_V6_MEDIUM | RAPID_V5_SERVER
-                if cfg!(windows) =>
-            {
+            key if cfg!(windows) && matches!(local_engine(key), Some(LocalEngine::RapidOcr)) => {
                 Some((WINDOWS_NATIVE_OCR, WINDOWS_NATIVE_OCR_NAME))
             }
-            RAPID_DEFAULT | RAPID_V6_MEDIUM | RAPID_V5_SERVER if cfg!(target_os = "macos") => {
+            key if cfg!(target_os = "macos") && rapid_package(key).is_some() => {
                 Some(("macos-vision-ocr", "macOS Vision OCR"))
             }
             _ => None,
@@ -402,9 +397,7 @@ impl OcrPoolRouter {
         let (asset, bound_language, allow_fallback, local, credentials) =
             tokio::task::spawn_blocking(move || {
                 let (asset, language, allow_fallback) = resolve()?;
-                let local = LOCAL
-                    .into_iter()
-                    .find_map(|(key, engine)| (key == asset.provider_key).then_some(engine));
+                let local = local_engine(&asset.provider_key);
                 if local.is_some() {
                     return Ok::<_, StorageError>((asset, language, allow_fallback, local, None));
                 }

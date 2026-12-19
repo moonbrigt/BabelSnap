@@ -418,7 +418,9 @@ fn engine_label(name: &str) -> &str {
         bs_core::catalog::WINDOWS_NATIVE_OCR_NAME => "Windows 原生 OCR",
         "RapidOCR 本地离线 (PP-OCRv6)" => "RapidOCR (PP-OCRv6)",
         "RapidOCR 高精度版 (PP-OCRv6 medium)" => "RapidOCR (PP-OCRv6 medium)",
-        "RapidOCR 旗舰服务端版 (PP-OCRv5 server)" => "RapidOCR (PP-OCRv5 server)",
+        "RapidOCR 服务端版 (PP-OCRv5 server)" | "RapidOCR 旗舰服务端版 (PP-OCRv5 server)" => {
+            "RapidOCR (PP-OCRv5 server)"
+        }
         _ => name,
     }
 }

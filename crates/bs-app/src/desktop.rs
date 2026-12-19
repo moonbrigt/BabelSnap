@@ -52,6 +52,10 @@ pub(crate) struct TrayState {
 }
 
 impl TrayState {
+    fn needs_startup_window(&self, started_hidden: bool) -> bool {
+        started_hidden && self.initialized && !self.is_supported()
+    }
+
     pub fn is_supported(&self) -> bool {
         self.handle.as_ref().is_some_and(|tray| tray.is_supported())
     }
@@ -71,6 +75,32 @@ impl TrayState {
 }
 
 pub(crate) type SharedTray = Arc<Mutex<TrayState>>;
+
+#[test]
+fn hidden_start_waits_for_registration_and_recovers_without_an_active_icon() {
+    struct Tray(bool);
+    impl TrayHandle for Tray {
+        fn set_tooltip(&self, _: &str) -> Result<(), bs_platform::PlatformError> {
+            Ok(())
+        }
+        fn set_language(&self, _: bool) -> Result<(), bs_platform::PlatformError> {
+            Ok(())
+        }
+        fn is_supported(&self) -> bool {
+            self.0
+        }
+    }
+    let mut state = TrayState::default();
+    assert!(!state.needs_startup_window(true));
+    state.initialized = true;
+    assert!(state.needs_startup_window(true));
+    assert!(!state.needs_startup_window(false));
+    state.handle = Some(Box::new(Tray(true)));
+    assert!(!state.needs_startup_window(true));
+    state.handle = Some(Box::new(Tray(false)));
+    assert!(state.needs_startup_window(true));
+    assert!(!state.needs_startup_window(false));
+}
 
 pub(crate) fn bind_close(window: &MainWindow, tray: SharedTray, quitting: Arc<AtomicBool>) {
     let weak = window.as_weak();
@@ -101,6 +131,7 @@ pub(crate) fn start_tray(
     quitting: Arc<AtomicBool>,
     sender: UnboundedSender<Command>,
 ) -> io::Result<Option<JoinHandle<()>>> {
+    let started_hidden = !window.window().is_visible();
     let weak = window.as_weak();
     let callback = Arc::new(move |command| match command {
         TrayCommand::OpenWindow => wake(&weak, &quitting),
@@ -123,8 +154,9 @@ pub(crate) fn start_tray(
     });
     let english = ui_bridge::english(window);
     let setup = move || {
-        let result = tray_config(english)
-            .and_then(|config| bs_platform::start_tray(config, callback).map_err(io::Error::other));
+        let result = tray_config(english).and_then(|config| {
+            bs_platform::start_tray(config, callback.clone()).map_err(io::Error::other)
+        });
         let mut state = tray.lock().expect("tray state poisoned");
         if let Ok(Some(handle)) = result {
             let _ = handle.set_language(state.english);
@@ -133,6 +165,12 @@ pub(crate) fn start_tray(
             eprintln!("{APP_NAME}: {error}");
         }
         state.initialized = true;
+        // Make the decision once, at registration. Later temporary hides
+        // (for example while capturing on Linux) are unrelated to startup.
+        if state.needs_startup_window(started_hidden) {
+            drop(state);
+            callback(TrayCommand::OpenWindow);
+        }
     };
     #[cfg(target_os = "macos")]
     {

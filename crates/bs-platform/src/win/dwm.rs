@@ -10,22 +10,38 @@ pub struct CaptureHideGuard {
     visible: bool,
 }
 pub fn hide_window_for_capture(raw: isize) -> CaptureHideGuard {
-    let hwnd = raw as HWND;
-    let mut guard = CaptureHideGuard {
-        hwnd,
-        visible: false,
-    };
-    if hwnd.is_null() {
-        return guard;
-    }
-    unsafe {
-        guard.visible = IsWindowVisible(hwnd) != 0;
-        set_transitions(hwnd, 1);
-        ShowWindow(hwnd, SW_HIDE);
-        DwmFlush();
-        DwmFlush();
+    let guard = CaptureHideGuard::hide(raw);
+    if !guard.hwnd.is_null() {
+        CaptureHideGuard::wait_until_hidden();
     }
     guard
+}
+impl CaptureHideGuard {
+    /// Hide on the owning UI thread. Keep this guard there for restoration,
+    /// and wait for composition on the capture thread before reading pixels.
+    pub fn hide(raw: isize) -> Self {
+        let hwnd = raw as HWND;
+        let mut guard = CaptureHideGuard {
+            hwnd,
+            visible: false,
+        };
+        if hwnd.is_null() {
+            return guard;
+        }
+        unsafe {
+            guard.visible = IsWindowVisible(hwnd) != 0;
+            set_transitions(hwnd, 1);
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        guard
+    }
+
+    pub fn wait_until_hidden() {
+        unsafe {
+            DwmFlush();
+            DwmFlush();
+        }
+    }
 }
 fn set_transitions(hwnd: HWND, flag: i32) {
     unsafe {

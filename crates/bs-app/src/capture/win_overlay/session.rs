@@ -2,7 +2,7 @@ use super::*;
 use crate::capture::{Launch, coordinator};
 
 pub fn run(
-    (snapshot, canvas): (bs_platform::DesktopSnapshot, Canvas),
+    (snapshot, canvas, candidates): (bs_platform::DesktopSnapshot, Canvas, Vec<IntRect>),
     launch: Launch,
     mode: Mode,
     english: bool,
@@ -20,8 +20,7 @@ pub fn run(
     editor.mode = mode;
     editor.bindings = bindings;
     editor.english = english;
-    editor.candidates = bs_platform::capture_window_candidates(desktop);
-    launch.trace.step(Stage::WindowCandidates);
+    editor.candidates = candidates;
     editor.first_frame = Some(launch.trace);
     editor.early = launch.early;
     let window = NativeWindow::popup(desktop, 0)?;

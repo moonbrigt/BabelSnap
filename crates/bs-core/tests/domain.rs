@@ -42,6 +42,11 @@ fn registry_and_archived_catalog_agree() {
         "local-qwen3-8b",
         "local-gemma2-9b",
         "local-translategemma-12b",
+        "local-qwen3-vl-2b",
+        "local-qwen3-vl-4b",
+        "local-qwen3-vl-8b",
+        "local-hunyuanocr-1b",
+        "local-translategemma-4b",
         "openai-compatible",
         "deepl",
         "aliyun",
@@ -57,6 +62,11 @@ fn registry_and_archived_catalog_agree() {
         "rapidocr-v5-server",
         "windows-native-ocr",
         "rapidocr-multilang",
+        "rapidocr-v5-korean",
+        "rapidocr-v5-th",
+        "rapidocr-v5-arabic",
+        "rapidocr-v5-cyrillic",
+        "rapidocr-v5-eslav",
         "cloud-vision-ocr",
         "baidu-ocr",
         "tencent-ocr",
@@ -73,7 +83,7 @@ fn registry_and_archived_catalog_agree() {
         expected_ids
     );
     let providers = ProviderRegistry::all();
-    assert_eq!(providers.len(), 32);
+    assert_eq!(providers.len(), 37);
     assert_eq!(
         providers
             .iter()
@@ -86,7 +96,7 @@ fn registry_and_archived_catalog_agree() {
             .iter()
             .filter(|p| p.kind == ModelKind::Ocr)
             .count(),
-        12
+        17
     );
     let keys: BTreeSet<_> = providers.iter().map(|provider| provider.key).collect();
     assert_eq!(keys.len(), providers.len());
@@ -449,4 +459,42 @@ fn only_chat_providers_declare_chat_operations() {
         );
         assert_eq!(descriptor.supports_remote_model_fetch, expected.is_some());
     }
+}
+
+#[test]
+fn only_catalogued_managed_pairs_accept_images() {
+    let mut pairs = 0;
+    let mut names = BTreeSet::new();
+    for mut asset in ModelPoolCatalog::default_assets()
+        .into_iter()
+        .filter(|a| a.provider_key == "local-gguf")
+    {
+        if let Some(package) = asset.vision_package() {
+            pairs += 1;
+            assert_eq!(
+                ProviderRegistry::vision_support(&asset),
+                Ok(VisionOutput::Text)
+            );
+            assert!(asset.is_downloadable());
+            assert_eq!(
+                asset.size_bytes,
+                Some(package.model.size + package.projector.size)
+            );
+            assert_eq!(package.revision.len(), 40);
+            for (source, size) in package.sources() {
+                assert!(size > 0 && names.insert(source.file_name.clone()));
+                assert!(source.primary_url.ends_with(&source.file_name));
+                assert!(source.primary_url.contains(package.revision));
+                assert_eq!(source.sha256.len(), 64);
+                assert!(source.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+            asset.is_built_in = false;
+        }
+        asset.image_input = Some(true);
+        assert_eq!(
+            ProviderRegistry::vision_support(&asset),
+            Err(VisionIssue::TextOnly)
+        );
+    }
+    assert_eq!(pairs, 5);
 }

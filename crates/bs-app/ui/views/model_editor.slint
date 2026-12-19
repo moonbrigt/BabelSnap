@@ -460,7 +460,11 @@ export component ModelFileEditor inherits Card {
             min-width: 0px;
             wrap: char-wrap;
         }
-        if root.editor.package && !root.downloading: VerticalLayout {
+        if root.editor.package && !root.ocr: Hint {
+            text: I18n.t("一起下载并校验 GGUF 主模型和视觉投影文件。需要支持该模型的多模态 llama-server。", "Downloads and verifies both GGUF weights and the vision projector. Requires a compatible multimodal llama-server.");
+        }
+        for name in root.editor.vision-files: Hint { text: name; wrap: char-wrap; min-width: 0px; }
+        if root.editor.package && root.ocr && !root.downloading: VerticalLayout {
             spacing: 4px;
             Hint {
                 text: root.editor.installed
@@ -490,7 +494,7 @@ export component ModelFileEditor inherits Card {
                 label: I18n.t("取消下载", "Cancel download");
                 activated => { root.cancel(); }
             }
-            if (root.editor.installed || root.editor.package || root.failed-import) && !root.downloading: ActionButton {
+            if (root.editor.installed || (root.editor.package && root.ocr) || root.editor.has-download || root.failed-import) && !root.downloading: ActionButton {
                 label: root.confirm-remove ? I18n.t("确认移除", "Confirm removal")
                     : root.failed-import ? I18n.t("解除关联", "Unlink file") : I18n.t("移除模型文件", "Remove model file");
                 danger: true;
@@ -509,10 +513,10 @@ export component ModelFileEditor inherits Card {
                 activated => { root.confirm-remove = false; }
             }
         }
-        if root.editor.package && !root.downloading: Hint {
+        if root.editor.package && root.ocr && !root.downloading: Hint {
             text: I18n.t("手动导入时，粘贴包含模型包的文件夹路径，或粘贴单个 .onnx／字典文件路径。RapidOCR 还需本机 ONNX Runtime。", "Paste the path of a folder containing the model files, or the path of one .onnx or dictionary file. RapidOCR also needs ONNX Runtime.");
         }
-        if !root.downloading && !root.confirm-remove: Field {
+        if (root.ocr || !root.editor.package) && !root.downloading && !root.confirm-remove: Field {
             label: root.editor.package ? I18n.t("模型包文件或文件夹路径", "Model file or folder path") : root.ocr
                 ? I18n.t("ONNX 模型文件路径", "ONNX model file path")
                 : I18n.t("GGUF 模型文件路径", "GGUF model file path");

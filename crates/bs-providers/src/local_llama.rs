@@ -140,6 +140,16 @@ impl LocalLlamaRuntime {
         &self,
         asset: &ModelAsset,
     ) -> Result<ModelLease, ProviderError> {
+        let projector = if let Some(pair) = asset.vision_package() {
+            if !crate::downloads::vision_files_present(asset) {
+                return Err(ProviderError::NotInstalled(
+                    "本地视觉模型文件不完整，请重新下载并校验".into(),
+                ));
+            }
+            Some(pair.projector.name)
+        } else {
+            None
+        };
         let path = asset
             .local_file_path
             .as_deref()
@@ -169,7 +179,9 @@ impl LocalLlamaRuntime {
             let started = Instant::now();
             // Readiness probes are included in ModelLoad. They must not be
             // counted as translation requests in the same trace.
-            let loaded = crate::with_trace(Default::default(), self.start(&asset.id, &path)).await;
+            let loaded =
+                crate::with_trace(Default::default(), self.start(&asset.id, &path, projector))
+                    .await;
             crate::current_trace().duration(
                 bs_platform::diagnostics::Stage::ModelLoad,
                 started.elapsed(),
@@ -207,7 +219,12 @@ impl LocalLlamaRuntime {
             })
     }
 
-    async fn start(&self, model_id: &str, path: &Path) -> Result<Running, ProviderError> {
+    async fn start(
+        &self,
+        model_id: &str,
+        path: &Path,
+        projector: Option<&str>,
+    ) -> Result<Running, ProviderError> {
         let executable = self.executable()?;
         let launch = async {
             for _ in 0..3 {
@@ -242,12 +259,23 @@ impl LocalLlamaRuntime {
                         "--port",
                         &port.to_string(),
                         "--ctx-size",
-                        "4096",
+                        if projector.is_some() { "8192" } else { "4096" },
                         "--threads",
                         &threads.to_string(),
                         "--api-key",
                         api_key.as_str(),
                     ]);
+                if let Some(projector) = projector {
+                    command
+                        .arg("--mmproj")
+                        .arg(path.with_file_name(projector))
+                        .args(["--parallel", "1", "--jinja"]);
+                    if model_id == bs_core::catalog::TRANSLATEGEMMA_4B {
+                        // llama.cpp's TranslateGemma parser forces a text-only content item.
+                        // Keep the multimodal marker in the adapter's single user turn.
+                        command.args(["--chat-template", "{{ bos_token }}{% for m in messages %}<start_of_turn>{{ 'model' if m.role == 'assistant' else m.role }}\n{{ m.content }}<end_of_turn>\n{% endfor %}{% if add_generation_prompt %}<start_of_turn>model\n{% endif %}"]);
+                    }
+                }
                 #[cfg(windows)]
                 command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
                 #[cfg(windows)]

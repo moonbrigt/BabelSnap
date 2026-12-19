@@ -25,6 +25,8 @@ use crate::{ProviderError, signing::random_hex};
 use bs_core::catalog::{RAPID_MULTILANG, rapid_package as package_files};
 
 mod rapid_package;
+mod vision;
+pub use vision::vision_files_present;
 
 // A registered path can be replaced outside the app after import.
 fn regular_file(metadata: &fs::Metadata) -> bool {
@@ -150,13 +152,15 @@ impl ModelDownloadService {
         if active.contains_key(&model.id) {
             return Err(ModelDownloadError::Busy);
         }
-        let single = if model.has_rapid_package() {
+        let vision = model.vision_package();
+        let single = if model.has_rapid_package() || vision.is_some() {
             None
         } else {
             let (source, path) = self.destination(&model)?;
             Some((source.clone(), path))
         };
         let file_lock = match &single {
+            None if vision.is_some() => self.vision_lock()?,
             Some((_, path)) if model.provider_key != RAPID_MULTILANG => lock_file(path)?,
             _ => lock_file(&self.rapid_directory().join("package"))?,
         };
@@ -194,6 +198,11 @@ impl ModelDownloadService {
                 Some((source, path)) => {
                     service
                         .run(&model, &source, &path, prefer_mirror, cancel)
+                        .await
+                }
+                None if let Some(package) = vision => {
+                    service
+                        .download_vision(&model, package.sources(), cancel)
                         .await
                 }
                 None => service.download_rapid_package(&model, None, cancel).await,
@@ -245,6 +254,9 @@ impl ModelDownloadService {
                 })?;
             return Ok(());
         }
+        if let Some(package) = model.vision_package() {
+            return self.delete_vision(&model, package);
+        }
         if model.has_rapid_package() {
             return self.delete_rapid_package(&model);
         }
@@ -284,6 +296,7 @@ impl ModelDownloadService {
     }
 
     pub fn import_local_gguf(&self, path: &Path, display_name: &str) -> Result<ModelAsset> {
+        let _lock = self.vision_lock()?;
         self.import(path, display_name, "local-gguf", ModelKind::Translation)
     }
 
@@ -313,6 +326,11 @@ impl ModelDownloadService {
             .await
             .map_err(|_| ModelDownloadError::File)?;
         }
+        let _vision_lock = if model.kind == ModelKind::Translation {
+            Some(self.vision_lock()?)
+        } else {
+            None
+        };
         let (source, destination) = self.destination(&model)?;
         let _lock = if model.provider_key == RAPID_MULTILANG {
             lock_file(&self.rapid_directory().join("package"))?

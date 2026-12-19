@@ -342,8 +342,9 @@ impl<H: Host> Registrations<H> {
 fn launch_callback<H: Host>(sender: &UnboundedSender<Command>, mode: Mode) -> HotkeyCallback {
     let sender = sender.clone();
     Arc::new(move |_| {
-        let launch = crate::capture::Launch::start(H::EARLY_INPUT.then_some(mode));
-        let _ = sender.send(Command::LaunchCapture(mode, launch));
+        if let Some(launch) = crate::capture::Launch::start(H::EARLY_INPUT.then_some(mode)) {
+            let _ = sender.send(Command::LaunchCapture(mode, launch));
+        }
     })
 }
 

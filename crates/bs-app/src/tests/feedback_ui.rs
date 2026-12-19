@@ -2282,7 +2282,20 @@ fn cloud_editor_and_local_catalog_render_in_the_model_pool() {
         }
     };
     let local = ui.get_pool_groups().row_data(1).unwrap();
-    assert_eq!(local.rows.iter().filter(|r| r.downloadable).count(), 7);
+    assert_eq!(local.rows.iter().filter(|r| r.downloadable).count(), 12);
+    for row in local
+        .rows
+        .iter()
+        .filter(|row| bs_core::catalog::vision_package(&row.id).is_some())
+    {
+        assert!(row.downloadable && !row.ready);
+        ui.invoke_model_files(row.id.clone());
+        let editor = ui.get_editor_state();
+        assert!(editor.package && !editor.installed && !editor.mirror);
+        render("model-editor-vision-zh.png");
+        click(window, 991., 38.);
+        assert_eq!(ui.get_editor_mode(), crate::EditorMode::List);
+    }
     let english = crate::view_model::pool_groups(
         &fixture.service.snapshot().unwrap(),
         bs_core::ModelKind::Translation,

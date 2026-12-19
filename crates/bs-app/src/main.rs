@@ -36,7 +36,7 @@ use std::{
     io::Write,
     process::ExitCode,
     rc::Rc,
-    sync::{Arc, OnceLock, atomic::AtomicBool},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -61,7 +61,8 @@ fn main() -> ExitCode {
                 io::stdout().lock(),
                 format_args!(
                     "{APP_NAME} {APP_VERSION}\n\
-                 Usage: bs-app [--isolated] [--data-root <path>] [--smoke-exit-ms <ms> | --smoke-tray-exit-ms <ms>]\n\
+                 Usage: bs-app [--autostart] [--isolated] [--data-root <path>] [--smoke-exit-ms <ms> | --smoke-tray-exit-ms <ms>]\n\
+                 --autostart                Start hidden if the system tray is available\n\
                  --isolated                 Require an explicit data directory\n\
                  --data-root <path>         Override the data directory\n\
                  --smoke-exit-ms <ms>       Report startup and RSS, then exit after the delay\n\
@@ -81,17 +82,20 @@ fn main() -> ExitCode {
             .map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS)
         }
         Ok(CliOptions::Run {
+            autostart,
             startup,
             smoke_exit_ms,
             smoke_tray_exit_ms,
         }) => match AppDataPaths::resolve(&startup) {
-            Ok(paths) => match run_app(paths, smoke_exit_ms, smoke_tray_exit_ms, started) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    let _ = write_cli(io::stderr().lock(), format_args!("{APP_NAME}: {error}"));
-                    ExitCode::FAILURE
+            Ok(paths) => {
+                match run_app(paths, autostart, smoke_exit_ms, smoke_tray_exit_ms, started) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(error) => {
+                        let _ = write_cli(io::stderr().lock(), format_args!("{APP_NAME}: {error}"));
+                        ExitCode::FAILURE
+                    }
                 }
-            },
+            }
             Err(error) => argument_error(&error.to_string()),
         },
         Err(error) => argument_error(&error),
@@ -139,23 +143,44 @@ fn attach_cli_console(_stderr: bool) {
     }
 }
 
+#[derive(Default)]
+struct PrimaryWindow {
+    window: Option<Weak<MainWindow>>,
+    wake_pending: bool,
+}
+
+impl PrimaryWindow {
+    fn request_wake(&mut self) -> Option<Weak<MainWindow>> {
+        self.wake_pending = self.window.is_none();
+        self.window.clone()
+    }
+
+    fn show_initially(&self, autostart: bool) -> bool {
+        !autostart || self.wake_pending
+    }
+}
+
 fn run_app(
     paths: AppDataPaths,
+    autostart: bool,
     smoke_exit_ms: Option<u64>,
     smoke_tray_exit_ms: Option<u64>,
     started: Instant,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let quitting = Arc::new(AtomicBool::new(false));
-    let primary_window = Arc::new(OnceLock::<Weak<MainWindow>>::new());
+    let primary_window = Arc::new(Mutex::new(PrimaryWindow::default()));
     let wake_window = primary_window.clone();
     let wake_quitting = quitting.clone();
     let outcome = acquire_single_instance(
         &paths.data_root,
         Arc::new(move || {
-            if let Some(window) = wake_window.get() {
-                desktop::wake(window, &wake_quitting);
+            let window = wake_window
+                .lock()
+                .expect("primary window poisoned")
+                .request_wake();
+            if let Some(window) = window {
+                desktop::wake(&window, &wake_quitting);
             }
-            // Earlier wake signals are covered by the primary's initial show.
         }),
     )?;
     let SingleInstanceOutcome::Primary(_instance) = outcome else {
@@ -167,7 +192,7 @@ fn run_app(
     let mut backend =
         BackendSelector::new().with_winit_window_attributes_hook(selection::window_attributes);
     #[cfg(all(test, windows))]
-    if update_review::active(&paths.data_root) {
+    if autostart || update_review::active(&paths.data_root) {
         backend = update_review::test_backend(backend);
     }
     if std::env::var_os("SLINT_BACKEND").is_none() {
@@ -199,13 +224,34 @@ fn run_app(
         quitting.clone(),
     );
     desktop::bind_close(&window, tray.clone(), quitting.clone());
-    desktop::show(&window, false, &quitting)?;
+    // Publish the window and consume early second-instance requests atomically.
+    let show = {
+        let mut primary = primary_window.lock().expect("primary window poisoned");
+        primary.window = Some(window.as_weak());
+        primary.show_initially(autostart)
+    };
+    if show {
+        desktop::show(&window, true, &quitting)?;
+    }
+    #[cfg(windows)]
+    if !show {
+        capture::schedule_tray_trim();
+    }
     #[cfg(all(test, windows))]
     let _update_review = update_review::attach(&window, &paths.data_root);
     let startup_ms = started.elapsed().as_millis();
-    let _ = primary_window.set(window.as_weak());
     let tray_setup =
-        desktop::start_tray(&window, tray.clone(), quitting.clone(), connection.sender())?;
+        match desktop::start_tray(&window, tray.clone(), quitting.clone(), connection.sender()) {
+            Ok(worker) => worker,
+            Err(error) => {
+                eprintln!("{APP_NAME}: {error}");
+                tray.lock().expect("tray state poisoned").initialized = true;
+                if !show {
+                    desktop::show(&window, true, &quitting)?;
+                }
+                None
+            }
+        };
     let _rss_timer = rss_timer(&window);
     let smoke = Rc::new(Cell::new(Ok(())));
     let _tray_smoke = if let Some(delay) = smoke_tray_exit_ms {
@@ -235,6 +281,17 @@ fn run_app(
         None
     };
     let result = slint::run_event_loop_until_quit();
+    #[cfg(all(test, windows))]
+    if autostart && smoke_exit_ms.is_some() {
+        let tray = tray.lock().unwrap();
+        assert!(tray.initialized && window.get_ready());
+        assert_eq!(window.window().is_visible(), !tray.is_supported());
+        eprintln!(
+            "tray={} visible={}",
+            tray.is_supported(),
+            window.window().is_visible()
+        );
+    }
     let hide = window.hide();
     drop(connection);
     if let Some(worker) = tray_setup {
@@ -261,6 +318,28 @@ fn rss_timer(window: &MainWindow) -> Timer {
         }
     });
     rss_timer
+}
+
+#[test]
+fn only_autostart_without_a_pending_wake_defers_the_window() {
+    let mut primary = PrimaryWindow::default();
+    assert!(primary.show_initially(false));
+    assert!(!primary.show_initially(true));
+    assert!(primary.request_wake().is_none());
+    assert!(primary.show_initially(true));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "runs the native controller and tray with an isolated profile"]
+fn autostart_initializes_services_and_only_shows_without_a_tray() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = AppDataPaths::resolve(&bs_core::StartupOptions {
+        isolated: true,
+        data_root: Some(root.path().into()),
+    })
+    .unwrap();
+    run_app(paths, true, Some(1500), None, Instant::now()).unwrap();
 }
 
 fn tray_smoke(

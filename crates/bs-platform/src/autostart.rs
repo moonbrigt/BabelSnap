@@ -14,7 +14,6 @@ pub struct OsAutoStart {
     app_name: String,
     executable: PathBuf,
     isolated: bool,
-    #[cfg(unix)]
     custom_dir: Option<PathBuf>,
 }
 
@@ -27,12 +26,12 @@ impl OsAutoStart {
             app_name: app_name.into(),
             executable,
             isolated,
-            #[cfg(unix)]
             custom_dir: None,
         }
     }
 
-    #[cfg(unix)]
+    /// Use an isolated directory instead of the live login configuration.
+    /// On Windows the directory holds a private registry hive.
     pub fn with_directory(mut self, directory: PathBuf) -> Self {
         self.custom_dir = Some(directory);
         self
@@ -65,6 +64,18 @@ impl OsAutoStart {
         }
         Ok(&self.executable)
     }
+
+    /// Only upgrade the exact entry previously generated for this executable.
+    /// A missing entry, another installation or user-supplied arguments win.
+    pub fn migrate_enabled(&self) -> Result<(), PlatformError> {
+        if !self.isolated
+            && let Some(current) = imp::read(self)?
+            && current == imp::entry(self.executable()?, false)?
+        {
+            self.set_enabled(true)?;
+        }
+        Ok(())
+    }
 }
 
 impl AutoStart for OsAutoStart {
@@ -88,20 +99,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn migration_only_replaces_our_legacy_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let startup = super::imp::test_entry(&dir);
+        startup.migrate_enabled().unwrap();
+        assert!(!startup.is_enabled().unwrap());
+        let path = startup.executable().unwrap();
+        let other = imp::entry(&dir.path().join("other app"), false).unwrap();
+        imp::write(&startup, Some(&other)).unwrap();
+        startup.migrate_enabled().unwrap();
+        assert!(imp::read(&startup).unwrap() == Some(other));
+        imp::write(&startup, Some(&imp::entry(path, false).unwrap())).unwrap();
+        for _ in 0..2 {
+            startup.migrate_enabled().unwrap();
+            assert!(imp::read(&startup).unwrap() == Some(imp::entry(path, true).unwrap()));
+        }
+    }
+
+    #[test]
     fn isolated_setting_never_touches_the_existing_startup_entry() {
         let dir = tempfile::tempdir().unwrap();
-        #[cfg(windows)]
-        let startup = super::imp::TestEntry::new(&dir);
-        #[cfg(unix)]
         let startup = super::imp::test_entry(&dir);
         let actual: &OsAutoStart = &startup;
         actual.set_enabled(true).unwrap();
         let mut isolated = OsAutoStart::new("BabelSnap", actual.executable.clone(), true);
         #[cfg(windows)]
         isolated.app_name.clone_from(&actual.app_name);
-        #[cfg(unix)]
         isolated.custom_dir.clone_from(&actual.custom_dir);
         assert!(!isolated.is_enabled().unwrap());
+        let legacy = imp::entry(actual.executable().unwrap(), false).unwrap();
+        imp::write(actual, Some(&legacy)).unwrap();
+        isolated.migrate_enabled().unwrap();
+        assert!(imp::read(actual).unwrap() == Some(legacy));
         isolated.set_enabled(false).unwrap();
         assert!(actual.is_enabled().unwrap());
         actual.set_enabled(false).unwrap();

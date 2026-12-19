@@ -20,6 +20,56 @@ fn cold_or_replaced_popup_ignores_unpaired_blur_and_monitored_blur() {
 }
 
 #[test]
+fn hidden_floating_window_regains_topmost_without_moving_or_activating() {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            windows_sys::w!("STATIC"),
+            windows_sys::w!(""),
+            WS_POPUP,
+            60,
+            70,
+            160,
+            110,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        );
+        assert!(!hwnd.is_null());
+        let style = || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        assert!(configure_noactivate_hwnd(hwnd));
+        for _ in 0..2 {
+            assert_ne!(style() & WS_EX_TOPMOST, 0);
+            assert_ne!(
+                SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
+                ),
+                0
+            );
+            assert_eq!(style() & WS_EX_TOPMOST, 0);
+            assert!(raise_hwnd(hwnd, 0));
+            assert_ne!(style() & WS_EX_TOPMOST, 0);
+            assert_eq!(style() & NONACTIVATING_EX_STYLE, NONACTIVATING_EX_STYLE);
+            let mut r = RECT::default();
+            assert_ne!(GetWindowRect(hwnd, &mut r), 0);
+            assert_eq!((r.left, r.top, r.right, r.bottom), (60, 70, 220, 180));
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            assert_ne!(GetForegroundWindow(), hwnd);
+        }
+        DestroyWindow(hwnd);
+    }
+}
+
+#[test]
 fn hover_mouseactivate_delivers_the_click_without_activation() {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -245,8 +295,8 @@ fn noactivate_hwnd(window: &slint::Window) -> Option<usize> {
             let hwnd = handle.hwnd.get() as _;
             unsafe {
                 (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32
-                    & (NONACTIVATING_EX_STYLE | WS_EX_APPWINDOW)
-                    == NONACTIVATING_EX_STYLE
+                    & (NONACTIVATING_EX_STYLE | WS_EX_TOPMOST | WS_EX_APPWINDOW)
+                    == NONACTIVATING_EX_STYLE | WS_EX_TOPMOST
                     && SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0) == MA_NOACTIVATE as isize)
                     .then_some(handle.hwnd.get() as usize)
             }
@@ -319,6 +369,28 @@ fn cold_busy_done_before_hwnd_matches_reopened_popup() {
         } else if id == 3 {
             pump();
             assert!(popup.component.get_busy());
+            // Simulate losing the native level while the Slint property is
+            // still true. Done must repair the HWND without another show.
+            use windows_sys::Win32::UI::WindowsAndMessaging::*;
+            let hwnd = noactivate_hwnd(popup.component.window()).unwrap() as _;
+            assert_ne!(
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    )
+                },
+                0
+            );
+            assert_eq!(
+                unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 } & WS_EX_TOPMOST,
+                0
+            );
         }
         windows.display(
             &ui,
@@ -391,6 +463,7 @@ fn cold_busy_done_before_hwnd_matches_reopened_popup() {
             pump();
             let replacement = &windows.popup.as_ref().unwrap().component;
             assert!(replacement.window().is_visible() && replacement.get_busy());
+            assert!(noactivate_hwnd(replacement.window()).is_some());
             assert_eq!(replacement.get_source(), "replacement");
             assert!(crate::selection::popup_dismiss::test_events::active());
         }

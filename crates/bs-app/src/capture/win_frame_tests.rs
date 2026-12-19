@@ -182,16 +182,20 @@ fn capture_session_benchmark() {
             let start = Instant::now();
             let samples = std::thread::spawn(move || {
                 bs_capture::overlay_ui::OverlayPainter::prepare_fonts();
-                let (snap, prepared) = if baseline {
-                    (PlatformBundle.capture_virtual_desktop_rgba().unwrap(), None)
+                let (snap, prepared, targets) = if baseline {
+                    (
+                        PlatformBundle.capture_virtual_desktop_rgba().unwrap(),
+                        None,
+                        None,
+                    )
                 } else {
-                    let (snap, surface) = Canvas::grab().unwrap();
-                    (snap, Some(surface))
+                    let (snap, surface, targets) = Canvas::grab(Trace::default()).unwrap();
+                    (snap, Some(surface), Some(targets))
                 };
                 let d = snap.bounds;
                 let grab = start.elapsed();
                 let mut e = Editor::new(Source::Desktop(snap), d, String::new());
-                e.candidates = bs_platform::capture_window_candidates(d);
+                e.candidates = targets.unwrap_or_else(|| bs_platform::capture_window_candidates(d));
                 let candidates = start.elapsed() - grab;
                 let window = NativeWindow::popup(d, WS_EX_NOACTIVATE).unwrap();
                 let created = start.elapsed() - grab - candidates;
