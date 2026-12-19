@@ -137,6 +137,7 @@ pub struct AppController<F> {
     history: Option<(i32, HistoryQuery)>,
     last_runtime: Option<LocalRuntimeStatus>,
     last_model_files: Option<ModelFiles>,
+    snapshot_revision: u64,
     snapshot_unavailable: bool,
     routes: BTreeMap<ModuleId, crate::controller::ModuleRoute>,
     updates: Updates,
@@ -201,6 +202,7 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             history: None,
             last_runtime: None,
             last_model_files: None,
+            snapshot_revision: 0,
             snapshot_unavailable: false,
             routes: BTreeMap::new(),
             updates: Updates::new(update_tx),
@@ -237,6 +239,11 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
         let mut progress = controller.service.downloads.subscribe();
         let mut rapid = controller.service.rapid_ocr.subscribe();
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        // Startup already inspected the files. Never replay missed disk polls.
+        ticker.reset();
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        controller.publish_runtime();
+        let mut file_poll = tokio::task::JoinSet::new();
         let mut update_schedule = Updates::schedule();
         loop {
             tokio::select! {
@@ -291,10 +298,19 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                 Ok(()) = rapid.changed() => (controller.publish)(Event::RapidRuntime(rapid.borrow_and_update().clone())),
                 _ = ticker.tick() => {
                     controller.publish_runtime();
-                    if controller.routes.is_empty() || controller.service.model_files().is_ok_and(|current|
-                        controller.last_model_files.as_ref() != Some(&current))
-                    {
+                    if controller.routes.is_empty() {
                         controller.refresh();
+                    } else if file_poll.is_empty() {
+                        let service = controller.service.clone();
+                        let revision = controller.snapshot_revision;
+                        file_poll.spawn_blocking(move || (revision, service.model_files()));
+                    }
+                }
+                Some(result) = file_poll.join_next(), if !file_poll.is_empty() => {
+                    let (revision, scan) = result.expect("model file inspection failed");
+                    // A command may have published a newer snapshot during the scan.
+                    if revision == controller.snapshot_revision {
+                        controller.finish_file_poll(scan);
                     }
                 }
             }
@@ -871,7 +887,28 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
     }
 
     fn refresh(&mut self) {
-        let event = match self.service.snapshot() {
+        self.apply_snapshot(self.service.snapshot());
+    }
+
+    fn finish_file_poll(&mut self, scan: AppResult<(bs_core::ModelPoolState, ModelFiles)>) {
+        let snapshot = scan.and_then(|(pool, files)| {
+            if self.last_model_files.as_ref() == Some(&files) {
+                return Ok(None);
+            }
+            // Downloads can change the pool independently of the command loop.
+            if self.service.settings.pool()? != pool {
+                return Ok(None);
+            }
+            self.service.snapshot_with_files(pool, files).map(Some)
+        });
+        if let Some(snapshot) = snapshot.transpose() {
+            self.apply_snapshot(snapshot);
+        }
+    }
+
+    fn apply_snapshot(&mut self, snapshot: AppResult<AppSnapshot>) {
+        self.snapshot_revision = self.snapshot_revision.wrapping_add(1);
+        let event = match snapshot {
             Ok(snapshot) => {
                 if std::mem::take(&mut self.snapshot_unavailable) {
                     // A pin or overlay may have started preparing pixels during

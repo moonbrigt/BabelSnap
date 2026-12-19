@@ -388,23 +388,60 @@ async fn connection_test_dispatches_translation_and_ocr_through_the_workbench() 
     controller.await.unwrap();
 }
 
-pub(crate) async fn next(
+// Budget for queued writes, SQLite initialization and export on busy runners.
+// Tests assert delivery and ordering independently of this deadlock guard.
+#[track_caller]
+pub(crate) fn next(
     events: &mut UnboundedReceiver<Event>,
     predicate: impl Fn(&Event) -> bool,
-) -> Event {
-    timeout(Duration::from_secs(4), async {
-        loop {
-            let event = events.recv().await.expect("controller stopped");
-            if predicate(&event) {
-                return event;
+) -> impl Future<Output = Event> {
+    let caller = std::panic::Location::caller();
+    async move {
+        timeout(Duration::from_secs(15), async {
+            loop {
+                let event = events.recv().await.expect("controller stopped");
+                if predicate(&event) {
+                    return event;
+                }
+                if let Event::Error(error) = event {
+                    panic!("unexpected controller error: {error}");
+                }
             }
-            if let Event::Error(error) = event {
-                panic!("unexpected controller error: {error}");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing controller event requested at {caller}"))
+    }
+}
+
+#[test]
+fn shared_rapid_files_are_rechecked_between_snapshots() {
+    use bs_core::catalog::{RAPID_BASE_FILES, RAPID_DIRECTORY, rapid_package};
+
+    let fixture = Fixture::new(false);
+    let service = &fixture.service;
+    let check = || {
+        let snapshot = service.snapshot().unwrap();
+        for asset in snapshot.pool.assets() {
+            if let Some(manifest) = rapid_package(&asset.id) {
+                assert_eq!(
+                    snapshot.model_files.rapid_missing[&asset.id],
+                    service
+                        .rapid_ocr
+                        .missing_files(manifest)
+                        .collect::<Vec<_>>()
+                );
             }
         }
-    })
-    .await
-    .expect("missing controller event")
+    };
+    check();
+    let dir = fixture.paths.models_dir.join(RAPID_DIRECTORY);
+    fs::create_dir_all(&dir).unwrap();
+    let shared = RAPID_BASE_FILES[1];
+    let file = fs::File::create(dir.join(shared.file_name)).unwrap();
+    file.set_len(shared.size).unwrap();
+    check();
+    file.set_len(shared.size - 1).unwrap();
+    check();
 }
 
 #[cfg(windows)]

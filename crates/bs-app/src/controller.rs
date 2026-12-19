@@ -280,20 +280,37 @@ impl AppService {
         Ok(history)
     }
 
-    pub(crate) fn model_files(&self) -> AppResult<ModelFiles> {
-        Ok(self.inspect_model_files(&self.settings.pool()?))
+    pub(crate) fn model_files(&self) -> AppResult<(ModelPoolState, ModelFiles)> {
+        let pool = self.settings.pool()?;
+        let files = self.inspect_model_files(&pool);
+        Ok((pool, files))
     }
 
     fn inspect_model_files(&self, pool: &ModelPoolState) -> ModelFiles {
+        // Packages share files. Reuse metadata within this scan only, so the
+        // next snapshot still detects external repairs and deletions.
+        let rapid_dir = self
+            .paths
+            .models_dir
+            .join(bs_core::catalog::RAPID_DIRECTORY);
+        let rapid_absent = matches!(rapid_dir.try_exists(), Ok(false));
+        let mut present = BTreeMap::new();
         let rapid_missing: BTreeMap<_, Vec<_>> = pool
             .assets()
             .iter()
             .filter_map(|asset| {
                 let manifest = bs_core::catalog::rapid_package(&asset.id)?;
-                Some((
-                    asset.id.clone(),
-                    self.rapid_ocr.missing_files(manifest).collect(),
-                ))
+                let missing = manifest
+                    .iter()
+                    .filter(|file| {
+                        rapid_absent
+                            || !*present
+                                .entry((file.file_name, file.size))
+                                .or_insert_with(|| bs_storage::rapid_file_present(&rapid_dir, file))
+                    })
+                    .map(|file| file.file_name)
+                    .collect();
+                Some((asset.id.clone(), missing))
             })
             .collect();
         let unavailable = pool
@@ -325,6 +342,9 @@ impl AppService {
                 .filter_map(|asset| {
                     let pair = asset.vision_package()?;
                     let dir = self.paths.models_dir.join(&asset.id);
+                    if matches!(dir.try_exists(), Ok(false)) {
+                        return None;
+                    }
                     [pair.model, pair.projector]
                         .iter()
                         .any(|file| {
@@ -348,8 +368,15 @@ impl AppService {
     }
 
     pub fn snapshot(&self) -> AppResult<AppSnapshot> {
-        let mut pool = self.settings.pool()?;
-        let model_files = self.inspect_model_files(&pool);
+        let (pool, files) = self.model_files()?;
+        self.snapshot_with_files(pool, files)
+    }
+
+    pub(crate) fn snapshot_with_files(
+        &self,
+        mut pool: ModelPoolState,
+        model_files: ModelFiles,
+    ) -> AppResult<AppSnapshot> {
         let mut assets = pool.assets().to_vec();
         for asset in &mut assets {
             if asset.is_downloadable() && self.downloads.is_downloading(&asset.id) {
