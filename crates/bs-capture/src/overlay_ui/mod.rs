@@ -93,7 +93,8 @@ pub const COLORS: [(u8, u8, u8); 6] = [
 ];
 const COLOR_NAMES: [&str; 6] = ["红色", "黄色", "绿色", "蓝色", "深灰色", "白色"];
 const COLOR_NAMES_EN: [&str; 6] = ["Red", "Yellow", "Green", "Blue", "Dark gray", "White"];
-pub const STROKES: [f32; 3] = [2., 4., 8.];
+pub const STROKES: [f32; 5] = [1., 2., 4., 8., 12.];
+pub const FONT_SIZES: [f32; STROKES.len()] = [14., 18., 22., 30., 38.];
 pub fn dark_input_background(c: bs_core::RgbaColor) -> bool {
     u32::from(c.r) * 299 + u32::from(c.g) * 587 + u32::from(c.b) * 114 > 146000
 }
@@ -323,16 +324,14 @@ impl Layout {
                         .map(|(i, &s)| (Emoji(i), s, true, 0)),
                 );
             } else {
-                secondary.extend(
-                    (if english {
-                        ["Small", "Medium", "Large"]
-                    } else {
-                        ["小", "中", "大"]
-                    })
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, s)| (Stroke(i), s, true, 0)),
-                );
+                let labels = [
+                    tr("极细", "Extra thin"),
+                    tr("小", "Small"),
+                    tr("中", "Medium"),
+                    tr("大", "Large"),
+                    tr("特大", "Extra large"),
+                ];
+                secondary.extend((0..STROKES.len()).map(|i| (Stroke(i), labels[i], true, 0)));
                 if matches!(t, self::Tool::Rectangle | self::Tool::Ellipse) {
                     secondary.push((
                         Fill,

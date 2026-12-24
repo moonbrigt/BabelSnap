@@ -114,7 +114,7 @@ pub(super) fn drag_started(start: IntPoint, point: IntPoint) -> bool {
 }
 
 pub(super) fn border_tolerance(scale: f32) -> i32 {
-    px(7., scale)
+    px(4., scale)
 }
 
 /// No window candidates or toolbar have been built yet. A snapped or edited
@@ -148,7 +148,8 @@ impl Selection {
     }
 
     fn measured(r: IntRect, monitor: IntRect, scale: f32) -> Self {
-        let pad = border_tolerance(scale);
+        // Startup input must still protect the larger resize handles.
+        let pad = px(7., scale);
         let bounds = IntRect::new(
             r.x - pad,
             r.y - pad,

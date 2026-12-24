@@ -3,6 +3,15 @@ use crate::capture::{win_input, win_text};
 use bs_core::apply_handle_drag;
 
 impl Editor {
+    fn active_width(&mut self) -> &mut f32 {
+        match self.tool {
+            Some(Tool::Brush) => &mut self.brush_width,
+            Some(Tool::Mosaic) => &mut self.mosaic_width,
+            Some(Tool::Text) => &mut self.text_width,
+            _ => &mut self.shape_width,
+        }
+    }
+
     pub(super) fn press(&mut self, hwnd: HWND) -> Result<Flow> {
         self.pressed = match self.hit() {
             Hit::Toolbar(button) => button,
@@ -72,14 +81,18 @@ impl Editor {
             Button::Undo => self.history(false),
             Button::Tool(t) => {
                 self.selected = None;
-                self.tool = if self.tool == Some(t) { None } else { Some(t) }
+                self.tool = if self.tool == Some(t) { None } else { Some(t) };
+                self.style.stroke_width = *self.active_width();
             }
             Button::Fill => self.style.filled = !self.style.filled,
             Button::Color(i) => self.style.color = color(i),
             Button::Emoji(i) => self.emoji = i,
             Button::Stroke(i) => {
+                *self.active_width() = STROKES[i];
                 self.style.stroke_width = STROKES[i];
-                self.style.font_size = 14. + STROKES[i] * 2.;
+                if self.tool == Some(Tool::Text) {
+                    self.style.font_size = FONT_SIZES[i];
+                }
             }
         }
         Flow::Continue

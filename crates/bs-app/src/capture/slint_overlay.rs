@@ -84,6 +84,11 @@ impl Editor {
                     style: AnnotationStyle {
                         color: annotations::color(ui.get_color_index() as usize),
                         stroke_width: STROKES[ui.get_stroke_index() as usize],
+                        font_size: if tool == Tool::Text {
+                            annotations::FONT_SIZES[ui.get_font_size_index() as usize]
+                        } else {
+                            AnnotationStyle::default().font_size
+                        },
                         ..Default::default()
                     },
                     content: content.to_string(),

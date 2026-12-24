@@ -1,6 +1,6 @@
 #[cfg(windows)]
 pub use bs_capture::overlay_ui::{EMOJI, color};
-pub use bs_capture::overlay_ui::{STROKES, Tool};
+pub use bs_capture::overlay_ui::{FONT_SIZES, STROKES, Tool};
 use bs_core::{AnnotationItem, AnnotationKind, AnnotationStyle, IntPoint, IntRect};
 #[cfg(not(windows))]
 mod slint_palette {
@@ -50,7 +50,7 @@ impl Gesture {
             },
             Tool::Mosaic => AnnotationKind::Mosaic {
                 points: self.points.clone(),
-                stroke_width: self.style.stroke_width * 6.,
+                stroke_width: self.style.stroke_width * 12.,
                 block_size: self.style.mosaic_block_size,
             },
             Tool::Text => AnnotationKind::Text {

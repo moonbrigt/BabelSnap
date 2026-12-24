@@ -19,6 +19,10 @@ struct Candidates {
 }
 
 impl Candidates {
+    fn covered(&self) -> bool {
+        self.regions.last() == Some(&IntRect::new(0, 0, self.desktop.width, self.desktop.height))
+    }
+
     fn append(&mut self, frame: RECT) {
         let rect = IntRect::new(
             frame.left,
@@ -87,9 +91,8 @@ fn visible_on_desktop(visible: bool, minimized: bool) -> bool {
     visible && !minimized
 }
 
-fn eligible(style: u32, extended: u32, cloaked: u32) -> bool {
-    cloaked == 0
-        && style & WS_DISABLED == 0
+fn eligible_style(style: u32, extended: u32) -> bool {
+    style & WS_DISABLED == 0
         && extended & (WS_EX_LAYERED | WS_EX_TRANSPARENT) != WS_EX_LAYERED | WS_EX_TRANSPARENT
         && extended & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
 }
@@ -100,6 +103,11 @@ fn window_frame(hwnd: HWND) -> Option<RECT> {
         if !visible_on_desktop(IsWindowVisible(hwnd) != 0, IsIconic(hwnd) != 0) {
             return None;
         }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let extended = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if !eligible_style(style, extended) {
+            return None;
+        }
         let mut cloak = 0u32;
         DwmGetWindowAttribute(
             hwnd,
@@ -107,11 +115,7 @@ fn window_frame(hwnd: HWND) -> Option<RECT> {
             (&raw mut cloak).cast(),
             size_of_val(&cloak) as _,
         );
-        if !eligible(
-            GetWindowLongW(hwnd, GWL_STYLE) as _,
-            GetWindowLongW(hwnd, GWL_EXSTYLE) as _,
-            cloak,
-        ) {
+        if !uncloaked(cloak) {
             return None;
         }
         let mut name = [0u16; 128];
@@ -137,21 +141,33 @@ fn window_frame(hwnd: HWND) -> Option<RECT> {
     }
 }
 
+fn uncloaked(cloak: u32) -> bool {
+    cloak == 0
+}
+
 /// Z-ordered visible window frames, then monitor fallbacks, in capture-local pixels.
 pub fn capture_window_candidates(desktop: IntRect) -> Vec<IntRect> {
     unsafe extern "system" fn window(hwnd: HWND, data: LPARAM) -> i32 {
         if let Some(frame) = window_frame(hwnd) {
             let candidates = unsafe { &mut *(data as *mut Candidates) };
+            let parent = IntRect::new(
+                frame.left,
+                frame.top,
+                frame.right - frame.left,
+                frame.bottom - frame.top,
+            );
+            if parent.intersect(candidates.desktop).is_none() {
+                return 1;
+            }
             if unsafe { IsZoomed(hwnd) } != 0 {
-                let parent = IntRect::new(
-                    frame.left,
-                    frame.top,
-                    frame.right - frame.left,
-                    frame.bottom - frame.top,
-                );
                 candidates.panels(hwnd, parent, 4);
             }
             candidates.append(frame);
+            // Hover picks the first containing region in Z order. Nothing below
+            // a desktop-covering frame can win, including its child panels.
+            if candidates.covered() {
+                return 0;
+            }
         }
         1
     }
@@ -187,12 +203,35 @@ mod tests {
 
     #[test]
     fn filters_hidden_cloaked_and_click_through_windows() {
-        assert!(eligible(0, WS_EX_LAYERED, 0));
+        assert!(eligible_style(0, WS_EX_LAYERED));
         assert!(!visible_on_desktop(false, false));
         assert!(!visible_on_desktop(true, true));
-        assert!(!eligible(0, 0, 2));
-        assert!(!eligible(WS_DISABLED, 0, 0));
-        assert!(!eligible(0, WS_EX_LAYERED | WS_EX_TRANSPARENT, 0));
+        assert!(!uncloaked(2));
+        assert!(!eligible_style(WS_DISABLED, 0));
+        assert!(!eligible_style(0, WS_EX_LAYERED | WS_EX_TRANSPARENT));
+    }
+
+    #[test]
+    fn only_a_frame_covering_the_entire_virtual_desktop_stops_enumeration() {
+        let mut c = Candidates {
+            desktop: IntRect::new(-1920, 0, 3840, 1080),
+            regions: vec![],
+            children_left: 0,
+        };
+        c.append(RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        });
+        assert!(!c.covered());
+        c.append(RECT {
+            left: -1922,
+            top: -2,
+            right: 1922,
+            bottom: 1082,
+        });
+        assert!(c.covered());
     }
 
     #[test]
