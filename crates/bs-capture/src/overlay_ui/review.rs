@@ -277,7 +277,7 @@ fn export_review_m45_pngs() {
                 edit: None,
                 edit_clip: None,
                 status: "",
-                toolbar: i < 3 || i >= 5,
+                toolbar: !(3..5).contains(&i),
                 magnifier: i == 3,
             };
             if i == 4 {
