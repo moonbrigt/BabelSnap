@@ -15,7 +15,12 @@ export component CaptureOverlay inherits Window {
     in property <[string]> glyphs;
     in-out property <int> tool: -1;
     in-out property <int> color-index;
-    in-out property <int> stroke-index;
+    private property <int> shape-index: 1;
+    private property <int> brush-index: 1;
+    private property <int> mosaic-index: 1;
+    in-out property <int> font-size-index: 2;
+    out property <int> stroke-index: root.tool == 3 ? root.brush-index :
+        root.tool == 4 ? root.mosaic-index : root.shape-index;
     in-out property <string> content;
     in-out property <string> emoji;
     private property <int> emoji-index;
@@ -97,9 +102,21 @@ export component CaptureOverlay inherits Window {
                                 I18n.t("蓝色","Blue"), I18n.t("白色","White"), I18n.t("黑色","Black")];
                             current-index <=> root.color-index;
                         }
-                        if root.tool >= 0 && root.tool < 5: SettingPicker {
+                        if root.tool >= 0 && root.tool < 3: SettingPicker {
                             width: 86px; field-label: I18n.t("线宽", "Stroke width");
-                            model: ["2 px","4 px","8 px"]; current-index <=> root.stroke-index;
+                            model: ["1 px","2 px","4 px","8 px","12 px"]; current-index <=> root.shape-index;
+                        }
+                        if root.tool == 3: SettingPicker {
+                            width: 86px; field-label: I18n.t("画笔粗细", "Brush width");
+                            model: ["1 px","2 px","4 px","8 px","12 px"]; current-index <=> root.brush-index;
+                        }
+                        if root.tool == 4: SettingPicker {
+                            width: 96px; field-label: I18n.t("打码宽度", "Mosaic width");
+                            model: ["12 px","24 px","48 px","96 px","144 px"]; current-index <=> root.mosaic-index;
+                        }
+                        if root.tool == 5: SettingPicker {
+                            width: 86px; field-label: I18n.t("字号", "Font size");
+                            model: ["14 px","18 px","22 px","30 px","38 px"]; current-index <=> root.font-size-index;
                         }
                         if root.tool == 5: SettingInput {
                             width: 140px; text <=> root.content;

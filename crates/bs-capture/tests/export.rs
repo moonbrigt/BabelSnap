@@ -128,7 +128,7 @@ fn grid(w: u32, h: u32) -> Vec<u8> {
         .collect()
 }
 #[test]
-fn seven_tools_draw_locally_with_antialiasing_and_true_cell_averages() {
+fn seven_tools_draw_locally_with_antialiasing_and_opaque_cells() {
     let (w, h) = (100, 50);
     let src = grid(w, h);
     let mut out = src.clone();
@@ -157,10 +157,41 @@ fn seven_tools_draw_locally_with_antialiasing_and_true_cell_averages() {
     );
     for y in 32..36 {
         for x in 28..32 {
-            assert_eq!(&out[index(x, y)..index(x, y) + 4], &[30, 34, 160, 255]);
+            assert_eq!(
+                &out[index(x, y)..index(x, y) + 4],
+                &out[index(28, 32)..index(28, 32) + 4]
+            );
         }
     }
     assert_eq!(&out[index(0, 42)..], &src[index(0, 42)..]);
+}
+#[test]
+fn mosaic_hides_source_color_and_alpha_across_band_boundaries() {
+    let mut doc = AnnotationDocument::default();
+    doc.push_gesture(AnnotationItem {
+        id: 1,
+        style: Default::default(),
+        kind: AnnotationKind::Mosaic {
+            points: vec![p(8, 64), p(88, 64)],
+            stroke_width: 28.,
+            block_size: 9,
+        },
+    });
+    let render = |pixel: [u8; 4]| {
+        let mut rgba = pixel.repeat(96 * 96);
+        CaptureRenderer::render_rgba(96, 96, &mut rgba, &doc).unwrap();
+        rgba
+    };
+    let dark = render([0, 0, 0, 0]);
+    let light = render([255; 4]);
+    for y in 52..76 {
+        for x in 8..88 {
+            let i = (y * 96 + x) * 4;
+            assert_eq!(dark[i..i + 4], light[i..i + 4]);
+            assert_eq!(dark[i + 3], 255);
+        }
+    }
+    assert_ne!(dark[..4], light[..4]);
 }
 #[test]
 fn cropped_scroll_export_preserves_every_annotated_pixel() {

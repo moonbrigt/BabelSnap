@@ -92,6 +92,10 @@ pub struct Editor {
     pub pointer: IntPoint,
     pub tool: Option<Tool>,
     pub style: AnnotationStyle,
+    brush_width: f32,
+    mosaic_width: f32,
+    shape_width: f32,
+    text_width: f32,
     pub gesture: Option<Gesture>,
     pub next_id: u64,
     pub emoji: usize,
@@ -150,10 +154,14 @@ impl Editor {
             tool: None,
             style: AnnotationStyle {
                 color: color(0),
-                stroke_width: STROKES[1],
-                font_size: 22.,
+                stroke_width: STROKES[2],
+                font_size: FONT_SIZES[2],
                 ..Default::default()
             },
+            brush_width: STROKES[2],
+            mosaic_width: STROKES[2],
+            shape_width: STROKES[2],
+            text_width: STROKES[2],
             gesture: None,
             drag: None,
             drag_origin: None,
@@ -464,6 +472,14 @@ impl Editor {
             return Hit::Toolbar(layout.hit(self.pointer).map(|cell| cell.button));
         }
         let point = self.point();
+        let region = self.image.rect;
+        // Repeated strokes must start on top of old ink, even near a crop handle.
+        if region.contains(point)
+            && matches!(self.tool, Some(Tool::Brush | Tool::Mosaic))
+            && !self.showing_translated
+        {
+            return Hit::Canvas;
+        }
         let selection = self.selection_handle(point);
         if self.crop_bounds.is_some()
             && let Some(handle) = selection
@@ -479,9 +495,23 @@ impl Editor {
         if let Some(handle) = selection {
             return Hit::Selection(handle);
         }
-        let region = self.image.rect;
         if let Some((item, handle)) = annotation_target(items, point, region, scale) {
             return Hit::Annotation(item, handle);
+        }
+        // Prefer visible strokes. Only use hollow interiors when not drawing.
+        if self.tool.is_none()
+            && region.contains(point)
+            && let Some(item) = items.iter().rev().find(|item| match item.kind {
+                AnnotationKind::Rectangle { rect } => rect.contains(point),
+                AnnotationKind::Ellipse { rect } if rect.contains(point) => {
+                    let x = 2. * f64::from(point.x - rect.x) / f64::from(rect.width) - 1.;
+                    let y = 2. * f64::from(point.y - rect.y) / f64::from(rect.height) - 1.;
+                    x * x + y * y <= 1.
+                }
+                _ => false,
+            })
+        {
+            return Hit::Annotation(item, EditHandle::Box(ResizeHandle::Move));
         }
         if !self.editing_image()
             && on_selection_border(region, point, super::win_input::border_tolerance(scale))
@@ -573,7 +603,7 @@ fn selected_annotation_handle(
 ) -> Option<(&AnnotationItem, EditHandle)> {
     let id = selected?;
     let item = items.iter().find(|item| item.id == id)?;
-    closest_annotation_handle(item, p, px(8., scale), false).map(|handle| (item, handle))
+    closest_annotation_handle(item, p, px(6., scale), false).map(|handle| (item, handle))
 }
 
 fn annotation_target(
@@ -587,11 +617,11 @@ fn annotation_target(
     }
     items.iter().rev().find_map(|item| {
         if matches!(item.kind, AnnotationKind::Arrow { .. })
-            && let Some(handle) = closest_annotation_handle(item, p, px(9., scale), true)
+            && let Some(handle) = closest_annotation_handle(item, p, px(7., scale), true)
         {
             return Some((item, handle));
         }
-        item.hits_with_slop(p, 6. * f64::from(scale), 8. * f64::from(scale))
+        item.hits_with_slop(p, 3. * f64::from(scale), 5. * f64::from(scale))
             .then_some((item, EditHandle::Box(ResizeHandle::Move)))
     })
 }

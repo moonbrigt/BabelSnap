@@ -63,9 +63,10 @@ fn annotation_hit_priority_and_dpi_slop() {
     assert_eq!(target(Some(1), point(85, 50), 1.), moved(2));
     assert_eq!(target(Some(1), point(100, 100), 1.), None);
     assert_eq!(target(None, point(145, 38), 1.), None);
-    assert!(target(None, point(145, 38), 2.).is_some());
-    assert_eq!(target(None, point(288, 136), 1.), moved(3));
-    assert_eq!(target(None, point(288, 138), 1.), None);
+    assert_eq!(target(None, point(145, 38), 2.), None);
+    assert_eq!(target(None, point(145, 40), 2.), moved(1));
+    assert_eq!(target(None, point(288, 134), 1.), moved(3));
+    assert_eq!(target(None, point(288, 135), 1.), None);
     assert_eq!(
         target(None, point(216, 97), 1.),
         Some((3, EditHandle::Endpoint(ArrowEndpoint::Start)))
@@ -91,6 +92,96 @@ fn fixture(screen: IntRect) -> Editor {
     editor.image.rect = IntRect::new(30, 60, screen.width - 90, screen.height - 175);
     editor.tool = Some(Tool::Rectangle);
     editor
+}
+
+#[test]
+fn switching_between_shape_and_text_preserves_both_sizes() {
+    let mut e = fixture(IntRect::new(0, 0, 900, 620));
+    e.activate(Button::Stroke(4));
+    e.activate(Button::Tool(Tool::Text));
+    assert_eq!((e.style.stroke_width, e.style.font_size), (4., 22.));
+    for (i, size) in [14., 18., 22., 30., 38.].into_iter().enumerate() {
+        e.activate(Button::Stroke(i));
+        assert_eq!(e.style.font_size, size);
+    }
+    e.activate(Button::Stroke(1));
+    e.activate(Button::Tool(Tool::Arrow));
+    assert_eq!(e.style.stroke_width, 12.);
+    e.activate(Button::Stroke(0));
+    e.activate(Button::Tool(Tool::Ellipse));
+    assert_eq!(e.style.stroke_width, 1.);
+    e.activate(Button::Tool(Tool::Text));
+    assert_eq!((e.style.stroke_width, e.style.font_size), (2., 18.));
+}
+
+#[test]
+fn freehand_sizes_are_independent_and_do_not_change_text_or_shape_sizes() {
+    let mut e = fixture(IntRect::new(0, 0, 900, 620));
+    let original = e.style;
+    for (tool, index, width) in [(Tool::Brush, 0, 1.), (Tool::Mosaic, 4, 144.)] {
+        e.activate(Button::Tool(tool));
+        e.activate(Button::Stroke(index));
+        let gesture = Gesture {
+            tool,
+            style: e.style,
+            points: vec![point(130, 140)],
+            content: String::new(),
+        };
+        assert_eq!(gesture.item(1).bounds().width as f32, width);
+    }
+    e.activate(Button::Tool(Tool::Brush));
+    assert_eq!(e.style.stroke_width, 1.);
+    e.activate(Button::Tool(Tool::Mosaic));
+    assert_eq!(e.style.stroke_width, 12.);
+    e.activate(Button::Tool(Tool::Rectangle));
+    assert_eq!(e.style, original);
+}
+
+#[test]
+fn overlapping_strokes_draw_until_the_tool_is_toggled_off() {
+    let screen = IntRect::new(0, 0, 900, 620);
+    let window = NativeWindow::editor(screen).unwrap();
+    for tool in [Tool::Brush, Tool::Mosaic] {
+        let mut e = fixture(screen);
+        e.tool = Some(tool);
+        let start = point(180, 160);
+        for end in [point(300, 160), point(180, 270)] {
+            e.pointer = start;
+            e.press(window.0).unwrap();
+            assert!(e.item_drag.is_none());
+            e.pointer = end;
+            e.up(window.0).unwrap();
+        }
+        assert_eq!(e.image.document.items().len(), 2);
+        e.activate(Button::Tool(tool));
+        e.pointer = point(260, 160);
+        assert_eq!(e.cursor(), IDC_SIZEALL);
+        e.press(window.0).unwrap();
+        e.pointer = point(260, 200);
+        e.up(window.0).unwrap();
+        assert_eq!(e.image.document.items()[0].bounds().y, 200);
+    }
+}
+
+#[test]
+fn hollow_shapes_move_from_inside_only_when_not_drawing() {
+    let rect = IntRect::new(120, 120, 200, 120);
+    for kind in [
+        AnnotationKind::Rectangle { rect },
+        AnnotationKind::Ellipse { rect },
+    ] {
+        let mut e = fixture(IntRect::new(0, 0, 900, 620));
+        e.image.document.push(item(1, kind));
+        e.pointer = point(220, 180);
+        assert!(matches!(e.hit(), Hit::Canvas));
+        e.tool = None;
+        assert!(matches!(
+            e.hit(),
+            Hit::Annotation(_, EditHandle::Box(ResizeHandle::Move))
+        ));
+        e.pointer = point(350, 180);
+        assert!(matches!(e.hit(), Hit::Canvas));
+    }
 }
 
 #[test]
@@ -810,9 +901,18 @@ fn win32_capture_loss_cancels_preview_and_restores_toolbar_and_pixels() {
     assert!(e.gesture.is_none());
     assert!(e.image.document.items().is_empty());
 
-    let crop = e.image.rect;
+    // Keep the test crop below the pinned editor's style row at any DPI.
+    let top = e.toolbar().secondary.bottom() + 12;
+    let crop = IntRect::new(
+        e.image.rect.x,
+        top,
+        e.image.rect.width,
+        e.image.rect.bottom() - top,
+    );
+    e.image.rect = crop;
     e.crop_bounds = Some(crop);
     e.pointer = point(crop.x + crop.width / 2, crop.y);
+    assert!(matches!(e.hit(), Hit::Selection(ResizeHandle::Top)));
     e.press(window.0).unwrap();
     e.pointer.y += 40;
     e.motion();

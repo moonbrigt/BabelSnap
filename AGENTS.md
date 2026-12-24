@@ -49,3 +49,10 @@ cargo run --release -p bs-app -- --isolated --data-root .tmp/dev-data
 - 模块启停要验证快捷键冲突、取消、资源释放与重启恢复。使用 `LatestJob` 丢弃被替代的工作，独立文档按各自任务号跟踪。见 [领域规则](docs/domain.md)。
 - 原生组件和 `cargo run -p bs-app --example controls` 共用实现，新增控件需在样板和真实窗口验证键盘、焦点、禁用、缩放和中英文。
 - 涉及语言、分片、提取、OCR 或回填的改动随附固定样本及相邻反例。运行 `python -B -m unittest discover -s quality -v` 检查评测工具，语义评分必须另行审校。
+
+## 分支与发布流程
+
+- 仓库长期仅维护两个分支：`main`（稳定发布版）与 `dev`（唯一开发分支），不再长期保留临时 `codex/*` 分支。
+- 日常开发与修复推送到 `dev` 分支（触发 `Rust CI`）；确认无误后发起 `dev -> main` 的 PR 经 Codex 审查与 CI 通过再合并。
+- `dev -> main` 合并建议使用普通 Merge Commit（若使用 Squash Merge，合并后需及时将 `dev` 对齐到最新 `main`，避免后续重复冲突）；不要开启合并后自动删除源分支，避免误删 `dev`。
+- 发布新版本时，在合并进 `main` 且 CI 通过后，再在 `main` 上打 `vX.Y.Z` 标签（与 `Cargo.toml` 版本一致）并推送，触发 `.github/workflows/release.yml`。

@@ -467,11 +467,15 @@ impl OverlayPainter {
         let screen = ui.screen;
         let d = |n| px(n, ui.scale);
         let key = ui.layout.shortcut(OverlayOp::Button(c.button));
-        let name = if key.is_empty() {
-            std::borrow::Cow::Borrowed(c.label)
-        } else {
-            std::borrow::Cow::Owned(format!("{} ({key})", c.label))
+        let mut name = match (ui.tool, c.button) {
+            (Some(Tool::Text), Button::Stroke(i)) => {
+                std::borrow::Cow::Owned(format!("{} px", FONT_SIZES[i]))
+            }
+            _ => std::borrow::Cow::Borrowed(c.label),
         };
+        if !key.is_empty() {
+            name = format!("{name} ({key})").into();
+        }
         let label = if matches!(c.button, Button::Tool(_)) {
             let hint = if ui.layout.english {
                 "Click again or right-click to exit"
@@ -683,7 +687,8 @@ impl OverlayPainter {
         let hovered = c.enabled && r.contains(ui.pointer);
         let active = (ui.layout.translation_active
             && c.button == Button::Action(Action::Translate))
-            || matches!(c.button,Button::Tool(t) if Some(t)==ui.tool);
+            || matches!(c.button, Button::Tool(t) if Some(t) == ui.tool)
+            || matches!(c.button, Button::Stroke(i) if ui.style.stroke_width == STROKES[i]);
         let (mut color, hover_fill) = match c.button {
             Button::Cancel => (CANCEL_RED, CANCEL_FILL),
             Button::Action(Action::Copy) => (CONFIRM_GREEN, CONFIRM_FILL),
@@ -703,15 +708,10 @@ impl OverlayPainter {
         }
         match c.button {
             Button::Stroke(i) => {
-                let color = if ui.style.stroke_width == STROKES[i] {
-                    ACCENT
-                } else {
-                    color
-                };
                 if ui.tool == Some(Tool::Text) {
-                    self.text(pm, r, "A", (16. + i as f32 * 4.) * s, color);
+                    self.text(pm, r, "A", (12. + i as f32 * 4.) * s, color);
                 } else {
-                    dot(pm, x, y, (3. + 2. * i as f32) * s, color);
+                    dot(pm, x, y, [1.75, 3., 5., 7., 9.5][i] * s, color);
                 }
             }
             Button::Fill => {

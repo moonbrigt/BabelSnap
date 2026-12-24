@@ -178,12 +178,15 @@ fn marked() -> AnnotationDocument {
     }
     d
 }
-const NAMES: [&str; 5] = [
+const NAMES: [&str; 8] = [
     "01-overlay-toolbar.png",
     "02-overlay-secondary-style.png",
     "03-overlay-emoji-panel.png",
     "04-overlay-magnifier.png",
     "05-scroll-control-bar.png",
+    "06-brush-widths.png",
+    "07-mosaic-widths.png",
+    "08-text-sizes.png",
 ];
 #[test]
 fn export_review_m45_pngs() {
@@ -207,6 +210,9 @@ fn export_review_m45_pngs() {
             let tool = match i {
                 1 => Some(Tool::Rectangle),
                 2 => Some(Tool::Emoji),
+                5 => Some(Tool::Brush),
+                6 => Some(Tool::Mosaic),
+                7 => Some(Tool::Text),
                 _ => None,
             };
             let options = Options {
@@ -243,6 +249,7 @@ fn export_review_m45_pngs() {
             let button = match i {
                 0 => Some(Button::Action(Action::Translate)),
                 2 => Some(Button::Emoji(5)),
+                7 => Some(Button::Stroke(4)),
                 _ => None,
             };
             let pointer = layout
@@ -270,7 +277,7 @@ fn export_review_m45_pngs() {
                 edit: None,
                 edit_clip: None,
                 status: "",
-                toolbar: i < 3,
+                toolbar: !(3..5).contains(&i),
                 magnifier: i == 3,
             };
             if i == 4 {
@@ -362,7 +369,11 @@ fn toolbar_placement_hits_and_source_visibility() {
             for tool in [
                 None,
                 Some(Tool::Rectangle),
+                Some(Tool::Ellipse),
+                Some(Tool::Arrow),
+                Some(Tool::Text),
                 Some(Tool::Emoji),
+                Some(Tool::Brush),
                 Some(Tool::Mosaic),
             ] {
                 let area = IntRect::new(120, -50, 1024, 720);
@@ -380,6 +391,18 @@ fn toolbar_placement_hits_and_source_visibility() {
                     },
                 );
                 assert!(l.main.intersect(l.secondary).is_none());
+                let widths: Vec<_> = l
+                    .cells
+                    .iter()
+                    .filter_map(|c| match c.button {
+                        Button::Stroke(i) => Some(STROKES[i]),
+                        _ => None,
+                    })
+                    .collect();
+                match tool {
+                    None | Some(Tool::Emoji) => assert!(widths.is_empty()),
+                    Some(_) => assert_eq!(widths, [1., 2., 4., 8., 12.]),
+                }
                 for c in &l.cells {
                     assert_eq!(c.area.intersect(area), Some(c.area));
                     assert_eq!(
@@ -505,7 +528,7 @@ fn narrow_capture_wraps_without_losing_hit_targets() {
         assert_eq!(layout.main.intersect(screen), Some(layout.main));
         assert_eq!(layout.secondary.intersect(screen), Some(layout.secondary));
         assert!(layout.main.intersect(layout.secondary).is_none());
-        assert_eq!(layout.cells.len(), 25);
+        assert_eq!(layout.cells.len(), 27);
         for cell in &layout.cells {
             assert_eq!(cell.area.intersect(screen), Some(cell.area));
             assert_eq!(

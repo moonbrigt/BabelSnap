@@ -106,9 +106,11 @@ pub static COMMANDS: LazyLock<Vec<CommandInfo>> = LazyLock::new(|| {
         "",
     );
     for (i, (id, zh, en)) in [
+        ("stroke-extra-small", "极细线", "Extra thin stroke"),
         ("stroke-small", "细线", "Thin stroke"),
         ("stroke-medium", "中线", "Medium stroke"),
         ("stroke-large", "粗线", "Thick stroke"),
+        ("stroke-extra-large", "特粗线", "Extra thick stroke"),
     ]
     .into_iter()
     .enumerate()

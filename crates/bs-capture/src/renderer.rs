@@ -13,6 +13,9 @@ use tiny_skia::{
 };
 
 pub struct CaptureRenderer;
+// Opaque mosaics don't sample neighboring pixels. A single band suffices for
+// all annotations, even when several mosaic strokes overlap.
+const BAND_ROWS: u32 = 64;
 impl CaptureRenderer {
     pub fn render_rgba(
         width: u32,
@@ -32,7 +35,6 @@ impl CaptureRenderer {
     }
 
     /// Rasterize a subregion in the same coordinates as the full annotation document.
-    /// The caller includes the mosaic sampling cells returned by `sample_bounds`.
     /// Keep the same font cache when compositing multiple regions of an editor.
     pub fn render_rgba_region(
         region: IntRect,
@@ -49,17 +51,17 @@ impl CaptureRenderer {
             return Err(CaptureError::InvalidInput);
         }
         Self::validate_annotations(document)?;
-        for stage in stages(document) {
+        if !document.items().is_empty() {
             let mut top = region.y as u32;
             let mut rest = &mut *rgba;
             while !rest.is_empty() {
-                let rows = (stage.rows - top % stage.rows).min((rest.len() / row) as u32);
+                let rows = (BAND_ROWS - top % BAND_ROWS).min((rest.len() / row) as u32);
                 let (band, tail) = rest.split_at_mut(rows as usize * row);
                 draw_band(
                     width,
                     IntPoint::new(region.x, top as _),
                     band,
-                    stage.items,
+                    document.items(),
                     fonts,
                 )?;
                 top += rows;
@@ -69,7 +71,7 @@ impl CaptureRenderer {
         Ok(())
     }
 
-    /// Walk mosaic stages backwards so each requested pixel has its complete input cells.
+    /// Conservative cell-aligned repaint bounds for partial previews.
     pub fn sample_bounds(
         mut region: IntRect,
         bounds: IntRect,
@@ -81,7 +83,7 @@ impl CaptureRenderer {
         region
     }
 
-    /// A changed pixel can affect its whole cell when a later mosaic samples it.
+    /// Expand damage to whole cells near a mosaic stroke.
     pub fn mosaic_damage(region: IntRect, bounds: IntRect, item: &AnnotationItem) -> IntRect {
         let AnnotationKind::Mosaic {
             ref points,
@@ -162,14 +164,14 @@ impl CaptureRenderer {
         Self::validate_annotations(document)?;
         let width = session.width();
         let row = stride(width)?;
-        let mut stages = stages(document);
+        let mut buffer = Vec::new();
         let mut fonts = Fonts::default();
         let mut top = 0;
         for strip in session.strips() {
             process(
-                &mut stages,
-                width,
-                session.total_height(),
+                document.items(),
+                &mut buffer,
+                session,
                 top,
                 &strip.pixels_rgba,
                 &mut fonts,
@@ -217,69 +219,31 @@ impl CaptureRenderer {
         Ok(())
     }
 }
-// Use identical raster clips for in-place and streamed drawing. Each mosaic reads
-// complete cells of its own grid from the already composited preceding stage.
-fn stages(document: &AnnotationDocument) -> Vec<Stage<'_>> {
-    let mut stages = Vec::new();
-    let mut begin = 0;
-    for (i, item) in document.items().iter().enumerate() {
-        if let AnnotationKind::Mosaic { block_size, .. } = item.kind {
-            stages.push(Stage::new(
-                &document.items()[begin..=i],
-                block_size * 64u32.div_ceil(block_size),
-            ));
-            begin = i + 1;
-        }
-    }
-    if begin < document.items().len() {
-        stages.push(Stage::new(&document.items()[begin..], 64));
-    }
-    stages
-}
-struct Stage<'a> {
-    items: &'a [AnnotationItem],
-    rows: u32,
-    buffer: Vec<u8>,
-}
-impl<'a> Stage<'a> {
-    fn new(items: &'a [AnnotationItem], rows: u32) -> Self {
-        Self {
-            items,
-            rows,
-            buffer: Vec::new(),
-        }
-    }
-}
 fn process(
-    stages: &mut [Stage<'_>],
-    width: u32,
-    height: u32,
+    items: &[AnnotationItem],
+    buffer: &mut Vec<u8>,
+    session: &ScrollSession,
     mut top: u32,
     mut input: &[u8],
     fonts: &mut Fonts,
     emit: &mut impl FnMut(u32, &[u8]) -> Result<(), CaptureError>,
 ) -> Result<(), CaptureError> {
-    let Some((stage, rest)) = stages.split_first_mut() else {
+    if items.is_empty() {
         return emit(top, input);
-    };
+    }
+    let width = session.width();
     let row = stride(width)?;
     while !input.is_empty() {
-        let start = top - (stage.buffer.len() / row) as u32;
-        let size = stage.rows.min(height - start) as usize * row;
-        let take = (size - stage.buffer.len()).min(input.len());
-        stage.buffer.extend_from_slice(&input[..take]);
+        let start = top - (buffer.len() / row) as u32;
+        let size = BAND_ROWS.min(session.total_height() - start) as usize * row;
+        let take = (size - buffer.len()).min(input.len());
+        buffer.extend_from_slice(&input[..take]);
         input = &input[take..];
         top += (take / row) as u32;
-        if stage.buffer.len() == size {
-            draw_band(
-                width,
-                IntPoint::new(0, start as _),
-                &mut stage.buffer,
-                stage.items,
-                fonts,
-            )?;
-            process(rest, width, height, start, &stage.buffer, fonts, emit)?;
-            stage.buffer.clear();
+        if buffer.len() == size {
+            draw_band(width, IntPoint::new(0, start as _), buffer, items, fonts)?;
+            emit(start, buffer)?;
+            buffer.clear();
         }
     }
     Ok(())
@@ -521,24 +485,13 @@ fn pixelate(width: u32, height: u32, rgba: &mut [u8], mask: &[u8], block: u32, o
             if !indices().any(|i| mask[i + 3] != 0) {
                 continue;
             }
-            let mut sums = [0u64; 4];
-            for i in indices() {
-                let a = u64::from(rgba[i + 3]);
-                for c in 0..3 {
-                    sums[c] += u64::from(rgba[i + c]) * a
-                }
-                sums[3] += a;
-            }
-            let count = ((bottom - y) * (right - x)) as u64;
-            let alpha = sums[3];
-            let mut avg = [0; 4];
-            for c in 0..3 {
-                avg[c] = ((sums[c] + alpha / 2) / alpha.max(1)) as u8
-            }
-            avg[3] = ((alpha + count / 2) / count) as u8;
+            // Never encode the underlying text in a cell's shade or alpha.
+            let col = (origin.x as usize + x) / block;
+            let row = (origin.y as usize + y) / block;
+            let shade = [64, 96, 80, 112][(col ^ row ^ (row >> 1)) & 3];
             for i in indices() {
                 if mask[i + 3] != 0 {
-                    rgba[i..i + 4].copy_from_slice(&avg)
+                    rgba[i..i + 4].copy_from_slice(&[shade, shade, shade, 255])
                 }
             }
         }
