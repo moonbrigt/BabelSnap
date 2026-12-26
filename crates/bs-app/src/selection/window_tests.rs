@@ -173,6 +173,14 @@ fn native_popup_dismisses_without_a_drag_listener_and_unhooks_when_pinned_or_hid
                     .as_ref()
                     .and_then(|w| noactivate_hwnd(w.component.window()))
                     == hover_hwnd;
+            let hover = windows.hover.as_ref().unwrap().component.clone_strong();
+            let tracking = hover.get_tracking_bounds();
+            hover
+                .window()
+                .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+            let stopped = !hover.get_tracking_bounds() && !hover.window().is_visible();
+            windows.display(&ui, Display::Hover(6, anchor));
+            let restarted = hover.get_tracking_bounds() && hover.window().is_visible();
             windows.display(
                 &ui,
                 Display::Busy(2, anchor, "fixture".into(), "en".into(), Default::default()),
@@ -256,6 +264,9 @@ fn native_popup_dismisses_without_a_drag_listener_and_unhooks_when_pinned_or_hid
                                 let closed = !popup.window().is_visible() && !test_events::active();
                                 check.set(
                                     hover_reused
+                                        && tracking
+                                        && stopped
+                                        && restarted
                                         && foreground_kept
                                         && click_inside
                                         && clicked

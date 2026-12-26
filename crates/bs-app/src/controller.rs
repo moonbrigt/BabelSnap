@@ -374,24 +374,22 @@ impl AppService {
 
     pub(crate) fn snapshot_with_files(
         &self,
-        mut pool: ModelPoolState,
+        pool: ModelPoolState,
         model_files: ModelFiles,
     ) -> AppResult<AppSnapshot> {
-        let mut assets = pool.assets().to_vec();
-        for asset in &mut assets {
+        let pool = pool.with_install_states(|asset| {
             if asset.is_downloadable() && self.downloads.is_downloading(&asset.id) {
-                asset.install_state = ModelInstallState::Downloading;
+                ModelInstallState::Downloading
             } else if asset.has_rapid_package() {
-                asset.install_state = if !model_files.unavailable.contains(&asset.id) {
-                    ModelInstallState::Ready
-                } else {
+                if model_files.unavailable.contains(&asset.id) {
                     ModelInstallState::NotInstalled
-                };
+                } else {
+                    ModelInstallState::Ready
+                }
+            } else {
+                asset.install_state
             }
-        }
-        if assets != pool.assets() {
-            pool = pool.with_assets(assets)?;
-        }
+        });
         let configured = self.secrets.configured_models(Some(pool.assets()))?;
         let verified_images = {
             let mut checks = self

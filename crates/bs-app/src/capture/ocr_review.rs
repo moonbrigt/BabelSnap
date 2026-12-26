@@ -20,6 +20,36 @@ fn settle(ms: u64) {
     slint::run_event_loop_until_quit().unwrap();
 }
 
+// Locate the rendered single-line labels in the fixed 1040 × 600 fixture.
+// No hover events are sent while searching for the text.
+fn row_centers(window: &slint::Window) -> Vec<f32> {
+    let frame = slint_frame(window);
+    let dpi = window.scale_factor();
+    let px = |logical: f32| (logical * dpi).round() as usize;
+    let mut bands: Vec<(usize, usize)> = Vec::new();
+    let rows = frame
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .chunks_exact(frame.width as usize);
+    for (y, row) in rows.enumerate().take(px(390.)).skip(px(65.)) {
+        if !row[px(626.)..px(950.)].iter().any(|p| p[0] < 128) {
+            continue;
+        }
+        if let Some((_, end)) = bands.last_mut()
+            && y - *end < px(10.)
+        {
+            *end = y;
+        } else {
+            bands.push((y, y));
+        }
+    }
+    bands
+        .into_iter()
+        .map(|(a, b)| (a + b) as f32 / (2. * dpi))
+        .collect()
+}
+
 pub(super) fn window_pixels(hwnd: HWND) -> CapturedFrame {
     let mut r = RECT::default();
     assert_ne!(unsafe { GetWindowRect(hwnd, &mut r) }, 0);
@@ -303,6 +333,22 @@ fn installed_rapid_window_interactions() {
         tx,
     )
     .unwrap();
+    // Install the test sink before dispatching any window events. Only the
+    // explicitly armed full-text action can reach the system clipboard.
+    let received = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let sink = received.clone();
+    let system_copy = std::rc::Rc::new(std::cell::Cell::new(None::<slint::SharedString>));
+    let armed = system_copy.clone();
+    ocr_window::bind_copy(&ui, move |s| {
+        s.clone_into(&mut sink.borrow_mut());
+        if let Some(expected) = armed.take() {
+            assert_eq!(s, expected.as_str());
+            crate::ui_bridge::write_clipboard_text(s).expect("copy OCR fixture to clipboard");
+            let matches = crate::ui_bridge::with_clipboard(|c| c.get_text().map(|text| text == s));
+            assert!(matches.unwrap(), "system copy did not match OCR fixture");
+        }
+        true
+    });
     let window = ui.window();
     window.set_size(LogicalSize::new(1040., 600.));
     settle(500);
@@ -340,39 +386,58 @@ fn installed_rapid_window_interactions() {
         });
         settle(40);
     };
-    let mut row_point = None;
-    for y in (62..390).step_by(6) {
-        hover(710., y as f32);
-        if ui.get_active_line() == 1 {
-            row_point = Some(y);
-            break;
+    let centers = row_centers(window);
+    assert_eq!(centers.len(), ui.get_rows().row_count());
+    let hover_line = |x, y, expected| {
+        let started = std::time::Instant::now();
+        loop {
+            hover(x, y);
+            if ui.get_active_line() == expected {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "expected OCR row {expected} at ({x}, {y}), got {}",
+                ui.get_active_line()
+            );
         }
-    }
-    let y = row_point.expect("second OCR row receives pointer events") as f32;
+    };
+    hover_line(710., centers[1], 1);
+    assert_eq!(ui.get_active_line(), 1);
     let target = ui.get_rows().row_data(1).unwrap();
-    let received = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
-    let sink = received.clone();
-    let real_copy = feedback_review.is_some();
-    ocr_window::bind_copy(&ui, move |s| {
-        s.clone_into(&mut sink.borrow_mut());
-        !real_copy || crate::ui_bridge::write_clipboard_text(s).is_ok()
-    });
-    click(1000., y + 10.);
+    click(1000., centers[1]);
     assert_eq!(received.borrow().as_str(), target.text.as_str());
-    // Drive the image hit test too. Coordinates are relative to the fitted preview.
+    // The untranslated preview fills the card down to its bottom padding.
+    // Anchor there so a taller title cannot shift the probe into a different row.
+    const INSET: f32 = 12. + 10.; // outer layout + card padding
     let preview_w = ui.get_preview_width();
     let preview_h = ui.get_preview_height();
     let dpi = window.scale_factor();
     let photo = ui.get_original().size();
-    let w = photo.width as f32 / dpi;
-    let h = photo.height as f32 / dpi;
-    let row = ui.get_rows().row_data(2).unwrap();
-    hover(
-        22. + (preview_w - w) / 2. + (row.left + row.w / 2.) * w,
-        57. + (preview_h - h) / 2. + (row.top + row.h / 2.) * h,
-    );
+    let aspect = photo.width as f32 / photo.height.max(1) as f32;
+    let w = preview_w
+        .min(preview_h * aspect)
+        .min(photo.width as f32 / dpi);
+    let h = w / aspect;
+    let left = INSET + (preview_w - w) / 2.;
+    let top = window.size().height as f32 / dpi - INSET - (preview_h + h) / 2.;
+    let hover_box = |i| {
+        let row = ui.get_rows().row_data(i).unwrap();
+        hover_line(
+            left + (row.left + row.w / 2.) * w,
+            top + (row.top + row.h / 2.) * h,
+            i as i32,
+        );
+    };
+    hover_box(2);
     assert_eq!(ui.get_active_line(), 2);
-    hover(710., y);
+    hover_box(3);
+    assert_eq!(ui.get_active_line(), 3);
+    hover_box(1);
+    assert_eq!(ui.get_active_line(), 1);
+    hover_box(2);
+    assert_eq!(ui.get_active_line(), 2);
+    hover_line(710., centers[1], 1);
     assert_eq!(ui.get_active_line(), 1);
     if legacy_review {
         save(&dir, "02-ocr-window-line-by-line.png", &window_pixels(hwnd));
@@ -438,20 +503,17 @@ fn installed_rapid_window_interactions() {
     assert_eq!(ring_pixels(), 0);
     key(Key::Return);
     assert!(ui.get_comparing());
-    let third_y = (62..400)
-        .step_by(5)
-        .find(|y| {
-            hover(710., *y as f32);
-            ui.get_active_line() == 2
-        })
-        .unwrap();
-    click(1000., third_y as f32 + 10.);
+    hover_line(710., centers[2], 2);
+    assert_eq!(ui.get_active_line(), 2);
+    click(1000., centers[2]);
     assert_eq!(received.borrow().as_str(), "ORT_DYLIB_PAT");
-    if feedback_review.is_some() {
+    if feedback_review.is_some() || sync_review.is_some() {
+        received.borrow_mut().clear();
+        system_copy.set(feedback_review.as_ref().map(|_| edited.clone()));
         click(880., 564.);
         settle(160);
-        let copied = crate::ui_bridge::with_clipboard(|c| c.get_text()).unwrap();
-        assert_eq!(copied, edited.as_str());
+        assert!(system_copy.take().is_none());
+        assert_eq!(received.borrow().as_str(), edited.as_str());
         save(&dir, "04-ocr-copy-microfeedback.png", &window_pixels(hwnd));
     }
     if sync_review.is_some() {

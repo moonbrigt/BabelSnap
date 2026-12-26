@@ -25,7 +25,7 @@ component Passage inherits Rectangle {
             wrap: word-wrap;
             vertical-alignment: top;
             color: root.prominent ? Palette.ink : Palette.muted;
-            font-size: root.prominent ? 17px : Metrics.section-type;
+            font-size: root.prominent ? 18px : Metrics.section-type;
             font-weight: root.prominent ? 500 : 400;
         }
     }
@@ -60,7 +60,8 @@ export component SelectionPopup inherits Window {
     callback select-model(int);
     callback check-bounds();
     callback pin-changed();
-    Timer { interval: 1s; running: true; triggered => { root.check-bounds(); } }
+    in property <bool> tracking-bounds;
+    Timer { interval: 1s; running: root.tracking-bounds; triggered => { root.check-bounds(); } }
     callback drag(); callback dismiss(); callback copy() -> bool; callback retry(); callback save(); callback target(int);
     public function reset-session() {
         model-picker.close-menu();
@@ -83,7 +84,7 @@ export component SelectionPopup inherits Window {
         }
         Rectangle {
             background: Palette.paper;
-            border-color: Palette.line-strong; border-width: 1px; border-radius: Metrics.r-md; clip: true;
+            border-color: Palette.line-strong; border-width: 1px; border-radius: Metrics.r-lg; clip: true;
             VerticalLayout {
                 padding: 1px;
                 Rectangle {
@@ -96,6 +97,7 @@ export component SelectionPopup inherits Window {
                     HorizontalLayout {
                         padding-left: 10px; padding-right: 10px; spacing: 5px; cross-axis-alignment: center;
                         model-picker := ChoiceField {
+                            quiet: true;
                             min-width: 72px; horizontal-stretch: 1; height: Metrics.h-sm;
                             field-label: I18n.t("翻译模型", "Translation model");
                             model: root.translation-models;
@@ -105,6 +107,7 @@ export component SelectionPopup inherits Window {
                             chosen(i) => { root.select-model(i); }
                         }
                         language-picker := SettingPicker {
+                            quiet: true;
                             width: 104px; height: Metrics.h-sm;
                             field-label: I18n.t("本次目标语言", "Target for this selection");
                             model: I18n.target-languages;
@@ -119,7 +122,7 @@ export component SelectionPopup inherits Window {
                             activated => { root.pinned = !root.pinned; root.pin-changed(); }
                         }
                         copy-button := CopyButton {
-                            outlined: true; label: I18n.t("复制","Copy");
+                            primary: true; label: I18n.t("复制","Copy");
                             enabled: !root.busy && root.translated != "";
                             copy-requested => { return root.copy(); }
                         }
@@ -174,7 +177,7 @@ export component SelectionPopup inherits Window {
                         activated => { if root.busy { root.cancel(); } else { root.retry(); } }
                     }
                     IconChoiceButton {
-                        glyph: Glyph.save; outlined: true;
+                        glyph: Glyph.save;
                         label: I18n.t("保存 .md","Save .md");
                         enabled: !root.busy && root.translated != "";
                         activated => { root.save(); }

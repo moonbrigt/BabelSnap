@@ -39,6 +39,8 @@ pub(crate) use ocr_window::open_for as open_ocr_result;
 mod frame_stats;
 #[cfg(windows)]
 mod overlay_jobs;
+#[cfg(windows)]
+mod overlay_thread;
 #[cfg(target_os = "windows")]
 mod painting;
 mod pin_window;

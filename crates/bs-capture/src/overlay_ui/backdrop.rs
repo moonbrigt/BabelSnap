@@ -1,4 +1,4 @@
-use super::{IntPoint, IntRect, Pixmap};
+use super::{IntPoint, IntRect, Pixmap, PixmapMut};
 use crate::CaptureError;
 
 /// Read-only viewport. Borrow the desktop and dim only exposed pixels, avoiding
@@ -83,6 +83,11 @@ impl<P: AsRef<[u8]>> Backdrop<P> {
 
     /// Restore a rectangle of an unannotated frame before redrawing decorations.
     pub fn restore(&self, frame: &mut Pixmap, area: IntRect, region: IntRect) {
+        self.restore_into(&mut frame.as_mut(), area, region);
+    }
+
+    /// Restore the covered pixels in a borrowed native surface.
+    pub fn restore_into(&self, frame: &mut PixmapMut<'_>, area: IntRect, region: IntRect) {
         let stride = frame.width() as usize;
         let visible = area.intersect(region).and_then(|r| self.clip(r));
         let original = self.original.as_ref().as_chunks::<4>().0;

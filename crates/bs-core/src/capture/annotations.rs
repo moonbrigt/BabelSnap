@@ -1,4 +1,5 @@
 use super::{IntPoint, IntRect, ResizeHandle, apply_handle_drag};
+use std::sync::Arc;
 
 pub const MAX_ANNOTATION_SIZE: f32 = 2048.;
 
@@ -491,16 +492,18 @@ impl Change {
 }
 #[derive(Default, Debug)]
 pub struct AnnotationDocument {
-    items: Vec<AnnotationItem>,
+    items: Arc<Vec<AnnotationItem>>,
     undo: Vec<Change>,
     redo: Vec<Change>,
 }
 impl AnnotationDocument {
-    /// Copy committed gestures into a viewport or cropped output coordinate system.
+    /// An unshifted preview shares the committed geometry but owns no history.
+    /// Mutating either document detaches its items, including freehand points.
     pub fn offset_copy(&self, dx: i32, dy: i32) -> Self {
         let mut result = Self {
             items: self.items.clone(),
-            ..Self::default()
+            undo: Vec::new(),
+            redo: Vec::new(),
         };
         result.offset(dx, dy);
         result
@@ -511,7 +514,7 @@ impl AnnotationDocument {
         if dx == 0 && dy == 0 {
             return;
         }
-        for item in &mut self.items {
+        for item in Arc::make_mut(&mut self.items) {
             item.translate(dx, dy);
         }
         for change in self.undo.iter_mut().chain(&mut self.redo) {
@@ -521,7 +524,7 @@ impl AnnotationDocument {
 
     pub fn scaled_copy(&self, factor: f32) -> Self {
         let mut result = self.offset_copy(0, 0);
-        for item in &mut result.items {
+        for item in Arc::make_mut(&mut result.items) {
             item.kind.map(
                 |p| {
                     IntPoint::new(
@@ -631,7 +634,7 @@ impl AnnotationDocument {
         }
     }
     fn commit(&mut self, change: Change) {
-        self.undo.push(change.apply(&mut self.items));
+        self.undo.push(change.apply(Arc::make_mut(&mut self.items)));
         self.redo.clear();
     }
 
@@ -639,7 +642,7 @@ impl AnnotationDocument {
         let Some(change) = self.undo.pop() else {
             return false;
         };
-        self.redo.push(change.apply(&mut self.items));
+        self.redo.push(change.apply(Arc::make_mut(&mut self.items)));
         true
     }
 
@@ -647,7 +650,7 @@ impl AnnotationDocument {
         let Some(change) = self.redo.pop() else {
             return false;
         };
-        self.undo.push(change.apply(&mut self.items));
+        self.undo.push(change.apply(Arc::make_mut(&mut self.items)));
         true
     }
 }

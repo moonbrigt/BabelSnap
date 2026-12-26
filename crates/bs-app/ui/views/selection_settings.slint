@@ -1,6 +1,5 @@
-import { ScrollView } from "std-widgets.slint";
 import { ActiveBindingInfo, PoolKind } from "../types.slint";
-import { SettingPicker, SettingInput, I18n, Metrics, SettingCard, SettingRow, PageHeader, Hint, Divider, ActionButton, TabStrip, SegmentedTab, ToggleSwitch } from "../theme.slint";
+import { SettingPicker, SettingInput, I18n, Metrics, SettingsPane, SettingCard, SettingRow, PageHeader, Hint, Divider, ActionButton, TabStrip, SegmentedTab, ToggleSwitch } from "../theme.slint";
 import { HotkeyRecorder } from "hotkey_recorder.slint";
 import { ModuleBindingView } from "module_binding.slint";
 
@@ -19,92 +18,90 @@ export component SelectionSettingsView inherits VerticalLayout {
     callback pool(PoolKind); callback target(int);
     spacing: Metrics.group-gap;
     PageHeader { title: I18n.t("划词翻译", "Selection translation"); }
-    ScrollView {
-        VerticalLayout {
-            alignment: start;
-            spacing: Metrics.group-gap;
-            SettingCard {
-                title: I18n.t("触发方式与快捷键", "Trigger and shortcut");
-                HorizontalLayout {
-                    alignment: start;
-                    TabStrip {
-                        for mode[i] in [I18n.t("修饰键", "Modifier"), I18n.t("快捷键", "Shortcut"), I18n.t("悬浮按钮", "Hover button"), I18n.t("双击复制", "Copy twice"), I18n.t("自动翻译", "Automatic")]: SegmentedTab {
-                            enabled: root.editable;
-                            label: mode;
-                            selected: root.mode == i;
-                            activated => { root.choose(i); }
-                        }
-                    }
-                }
-                if root.mode == 0: SettingRow {
-                    label: I18n.t("按住修饰键划选", "Hold modifier while selecting");
-                    TabStrip {
-                        for key[i] in ["Ctrl", "Alt", "Shift"]: SegmentedTab {
-                            enabled: root.editable;
-                            label: key; selected: root.modifier == i; activated => { root.hold(i); }
-                        }
-                    }
-                }
-                if root.mode == 1: SettingRow {
-                    label: I18n.t("划选后按快捷键", "Shortcut after selection");
-                    details: root.recording ? I18n.t("按 Esc 取消录制", "Press Esc to cancel") : root.warning;
-                    HotkeyRecorder { enabled: root.editable; shortcut: root.hotkey; active-dot: root.registered; recording <=> root.recording; recorded(k) => { root.record(k); } }
-                }
-                if root.mode >= 2: HorizontalLayout {
-                    padding-top: 8px; padding-bottom: 8px;
-                    Hint {
-                        text: root.mode == 2 ? I18n.t("划选文字后，点击悬浮按钮翻译。", "Select text and click the floating button to translate.")
-                            : root.mode == 3 ? I18n.t("划选文字后，连按两次 Ctrl+C 翻译。", "Select text and press Ctrl+C twice to translate.")
-                            : I18n.t("划选文字后自动显示译文。", "Show the translation automatically after selection.");
-                    }
-                }
-                Divider {}
-                SettingRow {
-                    label: I18n.t("划词监听", "Selection monitoring");
-                    details: root.editable ? root.status : "";
-                    ToggleSwitch {
+    SettingsPane {
+        SettingCard {
+            title: I18n.t("触发方式", "Trigger");
+            HorizontalLayout {
+                alignment: start;
+                TabStrip {
+                    for mode[i] in [I18n.t("修饰键", "Modifier"), I18n.t("快捷键", "Shortcut"), I18n.t("悬浮按钮", "Hover button"), I18n.t("双击复制", "Copy twice"), I18n.t("自动翻译", "Automatic")]: SegmentedTab {
                         enabled: root.editable;
-                        label: I18n.t("划词监听", "Selection monitoring");
-                        checked: root.editable && !root.paused;
-                        toggled(value) => { root.pause(!value); }
+                        label: mode;
+                        selected: root.mode == i;
+                        activated => { root.choose(i); }
                     }
                 }
             }
-            ModuleBindingView { editable: root.editable; binding: root.binding; pool(k) => { root.pool(k); } target(i) => { root.target(i); } }
-            SettingCard {
-                title: I18n.t("排除的应用", "Excluded apps");
-                for name in root.blacklist: SettingRow {
-                    label: name;
-                    ActionButton { enabled: root.editable; label: I18n.t("移除", "Remove"); activated => { root.remove(name); } }
-                }
-                HorizontalLayout {
-                    spacing: 8px; min-height: Metrics.row-h;
-                    cross-axis-alignment: center;
-                    manual := SettingInput {
+            if root.mode == 0: SettingRow {
+                label: I18n.t("按住修饰键划选", "Hold modifier while selecting");
+                TabStrip {
+                    for key[i] in ["Ctrl", "Alt", "Shift"]: SegmentedTab {
                         enabled: root.editable;
-                        placeholder-text: I18n.t("进程名或应用名称", "Process or app name");
-                        field-label: self.placeholder-text;
-                        accepted => { if self.text != "" { root.add(self.text); self.text = ""; } }
-                    }
-                    ActionButton {
-                        large: true; label: I18n.t("添加", "Add");
-                        enabled: root.editable && manual.text != "";
-                        activated => { root.add(manual.text); manual.text = ""; }
+                        label: key; selected: root.modifier == i; activated => { root.hold(i); }
                     }
                 }
-                Divider {}
-                SettingRow {
-                    label: I18n.t("运行中的应用", "Running apps");
-                    SettingPicker {
-                        width: 180px;
-                        field-label: I18n.t("运行中的应用", "Running apps");
-                        model: root.apps.length == 0 ? [I18n.t("暂无可选应用", "No apps available")] : root.apps;
-                        current-index <=> root.app-index;
-                        enabled: root.editable && root.apps.length > 0;
-                        selected => { if self.current-index >= 0 { root.pick(self.current-index); } }
-                    }
-                    ActionButton { enabled: root.editable; label: I18n.t("刷新", "Refresh"); activated => { root.refresh(); } }
+            }
+            if root.mode == 1: SettingRow {
+                label: I18n.t("划选后按快捷键", "Shortcut after selection");
+                details: root.recording ? I18n.t("按 Esc 取消录制", "Press Esc to cancel") : root.warning;
+                warning: !root.recording && root.warning != "";
+                HotkeyRecorder { enabled: root.editable; shortcut: root.hotkey; active-dot: root.registered; recording <=> root.recording; recorded(k) => { root.record(k); } }
+            }
+            if root.mode >= 2: HorizontalLayout {
+                padding-top: 8px; padding-bottom: 8px;
+                Hint {
+                    text: root.mode == 2 ? I18n.t("划选文字后，点击悬浮按钮翻译。", "Select text and click the floating button to translate.")
+                        : root.mode == 3 ? I18n.t("划选文字后，连按两次 Ctrl+C 翻译。", "Select text and press Ctrl+C twice to translate.")
+                        : I18n.t("划选文字后自动显示译文。", "Show the translation automatically after selection.");
                 }
+            }
+            Divider {}
+            SettingRow {
+                label: I18n.t("监听选中文本", "Monitor selections");
+                details: root.editable ? root.status : "";
+                warning: root.paused;
+                ToggleSwitch {
+                    enabled: root.editable;
+                    label: I18n.t("划词监听", "Selection monitoring");
+                    checked: root.editable && !root.paused;
+                    toggled(value) => { root.pause(!value); }
+                }
+            }
+        }
+        ModuleBindingView { editable: root.editable; binding: root.binding; pool(k) => { root.pool(k); } target(i) => { root.target(i); } }
+        SettingCard {
+            title: I18n.t("排除的应用", "Excluded apps");
+            for name in root.blacklist: SettingRow {
+                label: name;
+                ActionButton { enabled: root.editable; label: I18n.t("移除", "Remove"); activated => { root.remove(name); } }
+            }
+            HorizontalLayout {
+                spacing: 8px; min-height: Metrics.row-h;
+                cross-axis-alignment: center;
+                manual := SettingInput {
+                    enabled: root.editable;
+                    placeholder-text: I18n.t("进程名或应用名称", "Process or app name");
+                    field-label: self.placeholder-text;
+                    accepted => { if self.text != "" { root.add(self.text); self.text = ""; } }
+                }
+                ActionButton {
+                    large: true; label: I18n.t("添加", "Add");
+                    enabled: root.editable && manual.text != "";
+                    activated => { root.add(manual.text); manual.text = ""; }
+                }
+            }
+            Divider {}
+            SettingRow {
+                label: I18n.t("运行中的应用", "Running apps");
+                SettingPicker {
+                    width: 180px;
+                    field-label: I18n.t("运行中的应用", "Running apps");
+                    model: root.apps.length == 0 ? [I18n.t("暂无可选应用", "No apps available")] : root.apps;
+                    current-index <=> root.app-index;
+                    enabled: root.editable && root.apps.length > 0;
+                    selected => { if self.current-index >= 0 { root.pick(self.current-index); } }
+                }
+                ActionButton { enabled: root.editable; label: I18n.t("刷新", "Refresh"); activated => { root.refresh(); } }
             }
         }
     }

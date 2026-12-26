@@ -5,9 +5,11 @@ export component SelectionHover inherits Window {
     in property <string> cjk-font-family;
     default-font-family: root.cjk-font-family;
     callback check-bounds();
-    Timer { interval: 1s; running: true; triggered => { root.check-bounds(); } }
+    in property <bool> tracking-bounds;
+    Timer { interval: 1s; running: root.tracking-bounds; triggered => { root.check-bounds(); } }
     callback translate();
     accessible-role: button; accessible-label: I18n.t("翻译选中文本","Translate selection");
+    accessible-action-default => { root.translate(); }
     Rectangle {
         border-radius: 8px; border-width: 1px; border-color: Palette.dark-edge;
         background: pointer.has-hover ? Palette.primary-hover : Palette.ink;

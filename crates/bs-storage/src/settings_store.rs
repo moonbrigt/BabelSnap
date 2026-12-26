@@ -112,29 +112,42 @@ fn save_json(path: &Path, value: &impl Serialize) -> Result<(), StorageError> {
     atomic_write(path, &serde_json::to_vec_pretty(value)?)
 }
 
-fn restore_after_corruption(path: &Path, value: &impl Serialize) -> Result<(), StorageError> {
-    if !path.try_exists()? && newest_backup(path)?.is_some() {
-        save_json(path, value)?
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSource {
+    Present,
+    Missing,
+    Recovered,
+}
+
+impl SettingsSource {
+    fn restore(self, path: &Path, value: &impl Serialize) -> Result<(), StorageError> {
+        // The settings lock is held from the first read through this write.
+        // Only a damaged file or an interrupted recovery needs publishing.
+        if self == Self::Recovered && !path.try_exists()? {
+            save_json(path, value)?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn load_settings<T: DeserializeOwned>(
     path: &Path,
     validate: impl FnOnce(T) -> Result<T, CoreError>,
     recover: impl FnOnce(Option<&[u8]>) -> T,
-) -> Result<T, StorageError> {
+) -> Result<(T, SettingsSource), StorageError> {
     if let Some(bytes) = read_optional(path)? {
         if let Ok(settings) = serde_json::from_slice::<T>(&bytes)
             && let Ok(valid) = validate(settings)
         {
-            return Ok(valid);
+            return Ok((valid, SettingsSource::Present));
         }
         backup_corrupt_file(path)?;
-        return Ok(recover(Some(&bytes)));
+        return Ok((recover(Some(&bytes)), SettingsSource::Recovered));
     }
-    let backup = newest_backup(path)?.map(fs::read).transpose()?;
-    Ok(recover(backup.as_deref()))
+    match newest_backup(path)? {
+        Some(path) => Ok((recover(Some(&fs::read(path)?)), SettingsSource::Recovered)),
+        None => Ok((recover(None), SettingsSource::Missing)),
+    }
 }
 
 #[derive(Deserialize)]
@@ -212,7 +225,7 @@ impl JsonSettingsStore {
         let general_path = directory.join(GENERAL);
         let defaults =
             GeneralSettings::for_results_directory(paths.results_dir.clone()).validate()?;
-        let mut general = load_versioned(
+        let (general_file, general_source) = load_versioned(
             &general_path,
             |value: GeneralSettings| value.validate(),
             |damaged| {
@@ -223,25 +236,41 @@ impl JsonSettingsStore {
                 settings
             },
         )?;
-        restore_after_corruption(&general_path, &general)?;
+        let mut general = general_file.settings;
+        general_source.restore(&general_path, &general)?;
 
-        let labs = load_settings(&directory.join(LABS), Ok, |_| LabsState::default())?;
+        let (labs, _) = load_settings(&directory.join(LABS), Ok, |_| LabsState::default())?;
         let capture_path = directory.join(CAPTURE);
         let selection_path = directory.join(SELECTION);
-        let mut capture = load_versioned(&capture_path, CaptureSettings::validate, |_| {
-            CaptureSettings::default()
-        })?;
-        let selection = load_settings(&selection_path, SelectionSettings::validate, |damaged| {
-            SelectionSettings {
-                is_paused: damaged.is_some(),
-                ..Default::default()
-            }
-        })?;
-        let flag = read_hide_flag(&directory)?.hide_main_window_on_capture;
+        let (capture_file, capture_source) =
+            load_versioned(&capture_path, CaptureSettings::validate, |_| {
+                CaptureSettings::default()
+            })?;
+        let mut capture = capture_file.settings;
+        let (selection, selection_source) =
+            load_settings(&selection_path, SelectionSettings::validate, |damaged| {
+                SelectionSettings {
+                    is_paused: damaged.is_some(),
+                    ..Default::default()
+                }
+            })?;
+        // Legacy files tie at revision zero. A restored general file is
+        // already present, while capture recovery publishes the chosen flag below.
+        let flag = HideFlag::newest(
+            (general_source != SettingsSource::Missing).then_some(HideFlag {
+                hide_window_revision: general_file.hide_window_revision,
+                hide_main_window_on_capture: general.hide_main_window_on_capture,
+            }),
+            (capture_source == SettingsSource::Present).then_some(HideFlag {
+                hide_window_revision: capture_file.hide_window_revision,
+                hide_main_window_on_capture: capture.hide_main_window_on_capture,
+            }),
+        )
+        .hide_main_window_on_capture;
         general.hide_main_window_on_capture = flag;
         capture.hide_main_window_on_capture = flag;
-        restore_after_corruption(&capture_path, &capture)?;
-        restore_after_corruption(&selection_path, &selection)?;
+        capture_source.restore(&capture_path, &capture)?;
+        selection_source.restore(&selection_path, &selection)?;
         let pool_path = directory.join(MODEL_POOL);
         let pool = read_pool(&pool_path, general.silent_ocr_engine_id.as_deref())?;
         // Only a fresh profile has no pool after recovery. Discover a preinstalled
@@ -498,8 +527,8 @@ fn load_versioned<T: DeserializeOwned>(
     path: &Path,
     validate: impl FnOnce(T) -> Result<T, CoreError>,
     recover: impl FnOnce(Option<&[u8]>) -> T,
-) -> Result<T, StorageError> {
-    let record = load_settings(
+) -> Result<(Versioned<T>, SettingsSource), StorageError> {
+    load_settings(
         path,
         |record: Versioned<T>| {
             Ok(Versioned {
@@ -511,8 +540,7 @@ fn load_versioned<T: DeserializeOwned>(
             settings: recover(bytes),
             hide_window_revision: 0,
         },
-    )?;
-    Ok(record.settings)
+    )
 }
 #[derive(Deserialize)]
 struct HideFlag {
@@ -525,6 +553,18 @@ fn default_hide() -> bool {
     CaptureSettings::default().hide_main_window_on_capture
 }
 impl HideFlag {
+    fn newest(general: Option<Self>, capture: Option<Self>) -> Self {
+        match (general, capture) {
+            (Some(g), Some(c)) if c.hide_window_revision > g.hide_window_revision => c,
+            (Some(g), _) => g,
+            (None, Some(c)) => c,
+            (None, None) => Self {
+                hide_window_revision: 0,
+                hide_main_window_on_capture: default_hide(),
+            },
+        }
+    }
+
     fn updated(mut self, previous: bool, requested: bool) -> io::Result<Self> {
         if requested != previous && requested != self.hide_main_window_on_capture {
             self.hide_window_revision = self
@@ -537,22 +577,13 @@ impl HideFlag {
     }
 }
 fn read_hide_flag(directory: &Path) -> Result<HideFlag, StorageError> {
-    let mut newest = None::<HideFlag>;
-    for name in [GENERAL, CAPTURE] {
-        if let Some(bytes) = read_optional(&directory.join(name))? {
-            let flag: HideFlag = serde_json::from_slice(&bytes)?;
-            if newest
-                .as_ref()
-                .is_none_or(|old| flag.hide_window_revision > old.hide_window_revision)
-            {
-                newest = Some(flag);
-            }
-        }
-    }
-    Ok(newest.unwrap_or(HideFlag {
-        hide_window_revision: 0,
-        hide_main_window_on_capture: default_hide(),
-    }))
+    // Saving may race another instance. Re-read both revisions under the file lock.
+    let read = |name: &str| -> Result<Option<HideFlag>, StorageError> {
+        Ok(read_optional(&directory.join(name))?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?)
+    };
+    Ok(HideFlag::newest(read(GENERAL)?, read(CAPTURE)?))
 }
 
 fn lock_settings(directory: &Path) -> io::Result<fs::File> {

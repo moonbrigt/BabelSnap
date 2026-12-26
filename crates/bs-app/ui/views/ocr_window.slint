@@ -8,9 +8,9 @@ export struct OcrRow {
 component PanelHeader inherits HorizontalLayout {
     in property <Glyph> glyph;
     in property <string> label;
-    spacing: 6px; height: 22px; alignment: start; cross-axis-alignment: center;
-    ActionIcon { glyph: root.glyph; ink: Palette.muted; width: 13px; height: 13px; }
-    Text { text: root.label; color: Palette.muted; font-size: Metrics.hint-type; }
+    spacing: 8px; height: Metrics.h-md; alignment: start; cross-axis-alignment: center;
+    ActionIcon { glyph: root.glyph; ink: Palette.tool-ink; width: 15px; height: 15px; }
+    Text { text: root.label; color: Palette.ink; font-weight: 600; font-size: Metrics.body-type; }
 }
 
 export component OcrResultWindow inherits Window {
@@ -68,7 +68,7 @@ export component OcrResultWindow inherits Window {
     title: (root.full-translation ? I18n.t("翻译结果", "Translation") : root.has-translation ? I18n.t("原位译图", "Translated image") : I18n.t("提取文字", "Extract text")) + " · BabelSnap";
     preferred-width: 1040px; preferred-height: 600px;
     min-width: 720px; min-height: 400px;
-    background: Palette.canvas;
+    background: Palette.shell;
     HorizontalLayout {
         x: 0px; width: root.width; height: root.height;
         padding: 12px; spacing: 12px;
@@ -79,7 +79,7 @@ export component OcrResultWindow inherits Window {
                 PanelHeader { glyph: Glyph.picture; label: root.has-translation && root.show-translation ? I18n.t("译图预览", "Translated image") : I18n.t("原图预览", "Original image"); }
                 Divider {}
                 preview := Rectangle {
-                    background: Palette.canvas;
+                    background: Palette.shell;
                     vertical-stretch: 1;
                     photo := Image {
                         private property <float> aspect: max(1, self.source.width) / max(1, self.source.height);
@@ -95,8 +95,8 @@ export component OcrResultWindow inherits Window {
                         x: photo.x + line.left * photo.width; y: photo.y + line.top * photo.height;
                         width: line.w * photo.width; height: line.h * photo.height;
                         border-width: root.active-line == i ? 2px : 1px;
-                        border-color: root.active-line == i ? Palette.accent : #54565038;
-                        background: root.active-line == i ? #ccd7a94d : transparent;
+                        border-color: root.active-line == i ? Palette.dark-edge : #22282944;
+                        background: root.active-line == i ? #bbcecf54 : transparent;
                         // A light inner edge keeps the active box visible on dark screenshots.
                         if root.active-line == i: Rectangle {
                             width: max(0px, parent.width - 4px);
@@ -163,7 +163,7 @@ export component OcrResultWindow inherits Window {
                             }
                             Rectangle {
                                 y: row.gap; height: parent.height - row.gap; border-radius: 6px;
-                                background: root.active-line == i ? Palette.tint : transparent;
+                                background: root.active-line == i ? Palette.hover : transparent;
                                 border-width: keys.has-focus ? 2px : 0px;
                                 border-color: Palette.accent;
                                 label := Text {

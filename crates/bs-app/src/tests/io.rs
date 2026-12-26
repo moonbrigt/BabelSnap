@@ -238,6 +238,77 @@ async fn an_io_pin_uses_only_io_models_and_writes_an_io_history_entry() {
     );
 }
 
+async fn reply_image_pair(server: &TcpListener) {
+    let mut ocr = accept_request(server, "data:image/png;base64").await;
+    reply(&mut ocr, OCR_REPLY).await;
+    let (first, first_body) = mock::accept_request_body(server).await;
+    // Both translations must start before either reply is returned.
+    let (second, second_body) = mock::accept_request_body(server).await;
+    let (mut alpha, mut beta) = if first_body.contains("Alpha") {
+        assert!(second_body.contains("Beta"));
+        (first, second)
+    } else {
+        assert!(second_body.contains("Alpha") && first_body.contains("Beta"));
+        (second, first)
+    };
+    reply(&mut beta, "Second").await;
+    reply(&mut alpha, "First").await;
+}
+
+/// Includes file read, decode, loopback OCR, two concurrent translations,
+/// rendering, export preparation and delivery to the controller event stream.
+/// Excludes GUI rendering and the user-initiated save.
+#[tokio::test]
+#[ignore = "release image workspace timing with loopback providers"]
+async fn image_workspace_timing() {
+    let fixture = Fixture::new(false);
+    let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    configure(
+        &fixture,
+        &format!("http://{}", server.local_addr().unwrap()),
+        true,
+    );
+    let path = fixture.paths.data_root.join("workspace.png");
+    let rgba = [245, 245, 245, 255].repeat(1920 * 1080);
+    fs::write(
+        &path,
+        InPlaceImageRenderer::encode_rgba(1920, 1080, rgba.clone()).unwrap(),
+    )
+    .unwrap();
+    let (commands, mut events, controller) = fixture.start();
+    for ticket in 1..=22 {
+        let start = std::time::Instant::now();
+        commands
+            .send(Command::Io(IoCommand::TranslateImage(
+                ticket,
+                ImageInput::File {
+                    bytes: crate::io_work::read_image_file(&path).unwrap().into(),
+                    path: path.clone(),
+                },
+                languages(),
+            )))
+            .unwrap();
+        reply_image_pair(&server).await;
+        let event = next(&mut events, |event| {
+            matches!(event, Event::Io(IoEvent::Image(_, _)))
+        })
+        .await;
+        let elapsed = start.elapsed();
+        let Event::Io(IoEvent::Image(id, outcome)) = event else {
+            unreachable!()
+        };
+        let outcome = outcome.unwrap();
+        assert_eq!(id, ticket);
+        assert_eq!(outcome.result.translated_text, "First\nSecond");
+        assert_eq!(outcome.result.original_rgba, rgba);
+        assert_ne!(outcome.result.translated_rgba, rgba);
+        assert!(!outcome.export.png.is_empty());
+        eprintln!("image_workspace ticket={ticket} us={}", elapsed.as_micros());
+    }
+    commands.send(Command::Stop).unwrap();
+    controller.await.unwrap();
+}
+
 #[tokio::test]
 async fn image_file_runs_ocr_and_ordered_translation_then_saves_and_links_history() {
     let fixture = Fixture::new(false);
@@ -255,26 +326,13 @@ async fn image_file_runs_ocr_and_ordered_translation_then_saves_and_links_histor
         .send(Command::Io(IoCommand::TranslateImage(
             1,
             ImageInput::File {
-                bytes: crate::io_work::read_image_file(&input).unwrap(),
+                bytes: crate::io_work::read_image_file(&input).unwrap().into(),
                 path: input,
             },
             languages(),
         )))
         .unwrap();
-    let mut ocr = accept_request(&server, "data:image/png;base64").await;
-    reply(&mut ocr, OCR_REPLY).await;
-    let (first, first_body) = mock::accept_request_body(&server).await;
-    // Both translations must start before either reply is returned.
-    let (second, second_body) = mock::accept_request_body(&server).await;
-    let (mut alpha, mut beta) = if first_body.contains("Alpha") {
-        assert!(second_body.contains("Beta"));
-        (first, second)
-    } else {
-        assert!(second_body.contains("Alpha") && first_body.contains("Beta"));
-        (second, first)
-    };
-    reply(&mut beta, "Second").await;
-    reply(&mut alpha, "First").await;
+    reply_image_pair(&server).await;
     let event = next(&mut events, |event| {
         matches!(event, Event::Io(IoEvent::Image(1, _)))
     })
@@ -285,6 +343,8 @@ async fn image_file_runs_ocr_and_ordered_translation_then_saves_and_links_histor
     let outcome = outcome.unwrap();
     assert_eq!(outcome.result.translated_text, "First\nSecond");
     assert_eq!(outcome.result.original_rgba.len(), 160 * 80 * 4);
+    assert!(outcome.result.original_png.is_empty());
+    assert!(!outcome.export.png.is_empty());
     assert_ne!(outcome.result.original_rgba, outcome.result.translated_rgba);
     commands
         .send(Command::Io(IoCommand::SaveImage(outcome.export.clone())))
@@ -679,7 +739,7 @@ async fn disabling_window_cancels_active_and_waiting_files_and_text_without_deta
         3,
         ImageInput::File {
             path: "preview.png".into(),
-            bytes: image(),
+            bytes: image().into(),
         },
         languages(),
     )))
@@ -823,7 +883,7 @@ async fn disabled_window_rejects_new_ocr_image_and_file_requests_until_reenabled
         3,
         ImageInput::File {
             path: path.clone(),
-            bytes: image(),
+            bytes: image().into(),
         },
         languages(),
     )))
@@ -929,17 +989,17 @@ async fn deferred_io_rejects_an_endpoint_edit_even_before_route_cancellation() {
             2,
             ImageInput::File {
                 path: "deferred.png".into(),
-                bytes: image(),
+                bytes: image().into(),
             },
             languages(),
         ),
         IoCommand::TranslateImage(
             3,
-            ImageInput::Clipboard {
-                width: 160,
-                height: 80,
-                rgba: [245, 245, 245, 255].repeat(160 * 80),
-            },
+            ImageInput::Clipboard(slint::SharedPixelBuffer::clone_from_slice(
+                &[245u8, 245, 245, 255].repeat(160 * 80),
+                160,
+                80,
+            )),
             languages(),
         ),
     ] {
@@ -997,7 +1057,7 @@ async fn confirming_a_recovered_pool_cannot_authorize_already_submitted_io() {
             1,
             ImageInput::File {
                 path: "unconfirmed.png".into(),
-                bytes: image(),
+                bytes: image().into(),
             },
             languages(),
         ),

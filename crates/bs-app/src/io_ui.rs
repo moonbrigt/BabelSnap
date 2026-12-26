@@ -1,6 +1,7 @@
 use std::{
     path::{Component, Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 
 use bs_docs::{DocsError, DocumentJobProgress, DocumentRequest, DocumentStage, MAX_DOCUMENT_JOBS};
@@ -27,7 +28,7 @@ use crate::{
 
 #[derive(Default)]
 pub(crate) struct FileUiState {
-    image_file: Option<(PathBuf, Vec<u8>)>,
+    image_file: Option<(PathBuf, Arc<Vec<u8>>)>,
     image_ticket: i32,
     document_ticket: i32,
     image_export: Option<ImageExport>,
@@ -429,7 +430,7 @@ impl Bridge {
         let mut state = self.state.lock().expect("UI state poisoned");
         let files = ui.global::<IoFiles>();
         clear_image(&files, &mut state.files);
-        state.files.image_file = file;
+        state.files.image_file = file.map(|(path, bytes)| (path, Arc::new(bytes)));
         files.set_original_image(original);
         files.set_image_selected(true);
         drop(state);
@@ -535,12 +536,8 @@ impl Bridge {
                 path: path.clone(),
                 bytes: bytes.clone(),
             }
-        } else if let Some(frame) = captured_frame(files.get_original_image()) {
-            ImageInput::Clipboard {
-                width: frame.width,
-                height: frame.height,
-                rgba: frame.rgba,
-            }
+        } else if let Some(pixels) = files.get_original_image().to_rgba8() {
+            ImageInput::Clipboard(pixels)
         } else {
             return;
         };
@@ -651,7 +648,7 @@ pub(crate) fn image_key(
 // Fit to physical pixels off the UI thread, coalescing resize and zoom requests.
 fn bind_preview(ui: &MainWindow) {
     use std::sync::{
-        Arc, Mutex,
+        Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc,
     };
@@ -659,6 +656,9 @@ fn bind_preview(ui: &MainWindow) {
     // Only the newest pending frame owns pixels. Clearing the selection also
     // releases it synchronously, even while the worker is resizing another.
     let pending = Arc::new(Mutex::new(None::<Request>));
+    // Posted callbacks hold only the slot. A new selection can discard even
+    // a completed 8 MP preview while the UI thread is still processing events.
+    let ready = Arc::new(Mutex::new(None));
     let worker = std::cell::OnceCell::new();
     let serial = Arc::new(AtomicU64::new(0));
     let weak = ui.as_weak();
@@ -673,6 +673,7 @@ fn bind_preview(ui: &MainWindow) {
             }
             let ticket = serial.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             pending.lock().expect("preview slot poisoned").take();
+            ready.lock().expect("preview result poisoned").take();
             files.set_fitted_preview(Image::default());
             let size = frame.size();
             if w <= 0 || h <= 0 || size.width == 0 || size.height == 0 {
@@ -692,6 +693,7 @@ fn bind_preview(ui: &MainWindow) {
             let sender = worker.get_or_init(|| {
                 let (tx, rx) = mpsc::sync_channel(1);
                 let pending = pending.clone();
+                let ready = ready.clone();
                 let weak = weak.clone();
                 let serial = serial.clone();
                 std::thread::Builder::new()
@@ -716,17 +718,29 @@ fn bind_preview(ui: &MainWindow) {
                             if serial.load(Ordering::Relaxed) != ticket {
                                 continue;
                             }
+                            let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                                &rgba, width, height,
+                            );
+                            drop(rgba);
+                            {
+                                let mut slot = ready.lock().expect("preview result poisoned");
+                                if serial.load(Ordering::Relaxed) != ticket {
+                                    continue;
+                                }
+                                *slot = Some(buffer);
+                            }
+                            let ready = ready.clone();
                             let serial = serial.clone();
                             let _ = weak.upgrade_in_event_loop(move |ui| {
                                 let files = ui.global::<IoFiles>();
-                                if files.get_image_selected()
-                                    && serial.load(Ordering::Relaxed) == ticket
+                                if !files.get_image_selected()
+                                    || serial.load(Ordering::Relaxed) != ticket
                                 {
-                                    files.set_fitted_preview(Image::from_rgba8(
-                                        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-                                            &rgba, width, height,
-                                        ),
-                                    ));
+                                    return;
+                                }
+                                let result = ready.lock().expect("preview result poisoned").take();
+                                if let Some(buffer) = result {
+                                    files.set_fitted_preview(Image::from_rgba8(buffer));
                                 }
                             });
                         }
@@ -831,6 +845,9 @@ pub(crate) fn on_io_event(ui: &MainWindow, state: &mut FileUiState, event: IoEve
             match outcome {
                 Ok(outcome) => {
                     let result = outcome.result;
+                    // The view already owns the original. Release the worker's
+                    // pixels before allocating Slint's translated buffer.
+                    drop(result.original_rgba);
                     files.set_translated_image(preview(
                         &result.translated_rgba,
                         result.translated_width,

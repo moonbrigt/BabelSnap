@@ -44,7 +44,8 @@ pub enum FrameOutput {
 }
 
 enum ImageSource {
-    Encoded(Vec<u8>),
+    Encoded(Arc<Vec<u8>>),
+    Workspace(Arc<Vec<u8>>),
     Frame(Arc<CapturedFrame>, FrameOutput),
 }
 
@@ -91,7 +92,7 @@ impl<'a> ImageTranslationService<'a> {
         stop: &CancellationToken,
     ) -> Result<ImageTranslationResult, DocsError> {
         self.run(
-            ImageSource::Encoded(bytes),
+            ImageSource::Encoded(Arc::new(bytes)),
             (source, target),
             ImageJob::Preview(module, None),
             stop,
@@ -109,7 +110,26 @@ impl<'a> ImageTranslationService<'a> {
         stop: &CancellationToken,
     ) -> Result<ImageTranslationResult, DocsError> {
         self.run(
-            ImageSource::Encoded(bytes),
+            ImageSource::Encoded(Arc::new(bytes)),
+            (&request.source_language, &request.target_language),
+            ImageJob::Preview(ModuleId::IoTranslate, Some(submitted)),
+            stop,
+        )
+        .await
+        .map(|(result, _)| result)
+    }
+
+    /// The file workspace retains the original for retry and Save Original.
+    /// Return both pixel buffers and just the PNG it needs for translated export.
+    pub async fn translate_workspace(
+        &self,
+        bytes: Arc<Vec<u8>>,
+        request: &crate::DocumentRequest,
+        submitted: &bs_core::ModelPoolState,
+        stop: &CancellationToken,
+    ) -> Result<ImageTranslationResult, DocsError> {
+        self.run(
+            ImageSource::Workspace(bytes),
             (&request.source_language, &request.target_language),
             ImageJob::Preview(ModuleId::IoTranslate, Some(submitted)),
             stop,
@@ -162,7 +182,7 @@ impl<'a> ImageTranslationService<'a> {
         stop: &CancellationToken,
     ) -> Result<(ImageTranslationResult, Vec<String>), DocsError> {
         self.run(
-            ImageSource::Encoded(bytes),
+            ImageSource::Encoded(Arc::new(bytes)),
             (&request.source_language, &request.target_language),
             ImageJob::Pdf { model, ocr },
             stop,
@@ -203,8 +223,9 @@ impl<'a> ImageTranslationService<'a> {
             }
         };
         let overlay = matches!(&input, ImageSource::Frame(_, FrameOutput::Overlay));
+        let workspace = matches!(&input, ImageSource::Workspace(_));
         let (image, ocr) = match input {
-            ImageSource::Encoded(bytes) => {
+            ImageSource::Encoded(bytes) | ImageSource::Workspace(bytes) => {
                 let (bytes, image) =
                     tokio::task::spawn_blocking(move || decode(&bytes).map(|image| (bytes, image)))
                         .await??;
@@ -299,9 +320,13 @@ impl<'a> ImageTranslationService<'a> {
         let (original, translated, omitted, source_lines) =
             tokio::task::spawn_blocking(move || {
                 check_cancel(&render_stop)?;
-                let original = (preview && !overlay)
-                    .then(|| encode(image.clone()))
-                    .transpose()?;
+                let original = if workspace {
+                    Some(pixels_only(image.clone()))
+                } else if preview && !overlay {
+                    Some(encode(image.clone())?)
+                } else {
+                    None
+                };
                 let (pixels, omitted) = InPlaceImageRenderer::overlay_pixels(
                     image,
                     &lines,
@@ -312,12 +337,7 @@ impl<'a> ImageTranslationService<'a> {
                 )?;
                 check_cancel(&render_stop)?;
                 let translated = if overlay {
-                    RenderedImage {
-                        width: pixels.width(),
-                        height: pixels.height(),
-                        rgba_bytes: pixels.into_raw(),
-                        png_bytes: Vec::new(),
-                    }
+                    pixels_only(pixels)
                 } else {
                     encode(pixels)?
                 };
@@ -350,6 +370,15 @@ impl<'a> ImageTranslationService<'a> {
             latency_ms: started.elapsed().as_millis() as u64,
         };
         Ok((result, omitted))
+    }
+}
+
+fn pixels_only(pixels: image::RgbaImage) -> RenderedImage {
+    RenderedImage {
+        width: pixels.width(),
+        height: pixels.height(),
+        rgba_bytes: pixels.into_raw(),
+        png_bytes: Vec::new(),
     }
 }
 

@@ -290,7 +290,7 @@ export component MainWindow inherits Window {
                             Text {
                                 text: "BabelSnap";
                                 color: Palette.ink;
-                                font-size: 17px;
+                                font-size: 18px;
                                 font-weight: 600;
                                 vertical-alignment: center;
                             }
@@ -306,6 +306,7 @@ export component MainWindow inherits Window {
                         }
                         if root.navigation.length > 0: VerticalLayout {
                             padding-top: 6px; padding-bottom: 6px;
+                            padding-left: 10px; padding-right: 10px;
                             Divider {}
                         }
                         FeatureItem {
@@ -359,7 +360,10 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
-                        Divider {}
+                        HorizontalLayout {
+                            padding-left: 10px; padding-right: 10px;
+                            Divider {}
+                        }
                         VerticalLayout {
                             padding-left: 4px;
                             padding-right: 2px;

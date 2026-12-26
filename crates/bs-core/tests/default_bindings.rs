@@ -10,6 +10,50 @@ const OCR_MODULES: [ModuleId; 3] = [
 ];
 
 #[test]
+fn snapshots_share_unchanged_data_and_isolate_transient_status_and_binding_edits() {
+    use bs_core::ModelInstallState;
+    let original = ModelPoolState::default()
+        .into_module_bindings()
+        .with_unconfirmed([ModuleId::Capture].into())
+        .unwrap()
+        .with_unconfirmed_ocr([ModuleId::SilentOcr].into())
+        .unwrap();
+    let snapshot = original.clone().with_install_states(|a| a.install_state);
+    assert!(std::ptr::eq(snapshot.assets(), original.assets()));
+    assert!(std::ptr::eq(snapshot.bindings(), original.bindings()));
+
+    let mut binding = snapshot.bindings()[&ModuleId::IoTranslate].clone();
+    binding.target_language = "de".into();
+    let edited = snapshot.bind_module(binding).unwrap();
+    assert!(std::ptr::eq(edited.assets(), original.assets()));
+    assert_ne!(edited.bindings(), original.bindings());
+    let busy = snapshot.with_install_states(|a| {
+        if a.id == RAPID_DEFAULT {
+            ModelInstallState::Downloading
+        } else {
+            a.install_state
+        }
+    });
+    assert_eq!(
+        busy.asset(RAPID_DEFAULT).unwrap().install_state,
+        ModelInstallState::Downloading
+    );
+    assert_ne!(
+        original.asset(RAPID_DEFAULT).unwrap().install_state,
+        ModelInstallState::Downloading
+    );
+    assert!(std::ptr::eq(busy.bindings(), original.bindings()));
+    for state in [&original, &edited, &busy] {
+        assert!(
+            state
+                .resolve_module_translation(ModuleId::Capture)
+                .is_none()
+        );
+        assert!(state.resolve_module_ocr(ModuleId::SilentOcr).is_none());
+    }
+}
+
+#[test]
 fn language_choices_are_valid_independently_in_every_translation_module() {
     let pool = ModelPoolState::default();
     assert_eq!(TRANSLATION_LANGUAGES[0], "auto");

@@ -262,6 +262,22 @@ impl Editor {
             r.height,
         )
     }
+    /// The toolbar is hidden while dragging. Keep the color-picker shortcut
+    /// for the magnifier, without constructing all of its invisible cells.
+    pub(super) fn paint_layout(&self) -> Layout {
+        if self.dragging()
+            && self.mode == Mode::Normal
+            && !self.editing_image()
+            && self.status.is_empty()
+        {
+            let mut layout = Layout::empty(self.english);
+            layout.shortcut_labels = Some(self.bindings.labels.clone());
+            layout
+        } else {
+            self.toolbar()
+        }
+    }
+
     pub fn toolbar(&self) -> Layout {
         if self.mode != Mode::Normal {
             return Layout::empty(self.english);

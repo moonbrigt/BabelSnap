@@ -324,6 +324,9 @@ fn fit_popup(popup: &SelectionPopup, anchor: Option<IntPoint>) {
         (size.width * window.scale_factor()).round() as u32,
         (size.height * window.scale_factor()).round() as u32,
     );
+    // On a rapid reopen the new HWND can still have the busy size while
+    // Slint reports the *previous* result size. Always apply the measured
+    // size before placing the popup, including when those cached sizes match.
     window.set_size(size);
     if let Some(p) = anchor {
         place(window, p, 12);
@@ -493,6 +496,7 @@ impl Floating {
                 self.hide_hover();
                 self.popup_id = 0;
                 if let Some(popup) = &mut self.popup {
+                    popup.component.set_tracking_bounds(false);
                     #[cfg(windows)]
                     super::popup_dismiss::stop_for(&popup.component);
                     popup.hide();
@@ -613,6 +617,7 @@ impl Floating {
     }
     fn hide_hover(&mut self) {
         if let Some(hover) = &mut self.hover {
+            hover.component.set_tracking_bounds(false);
             hover.hide();
         }
     }
@@ -633,6 +638,13 @@ impl Floating {
                 {
                     reclamp(w.window());
                 }
+            });
+            let closing = w.as_weak();
+            w.window().on_close_requested(move || {
+                if let Some(w) = closing.upgrade() {
+                    w.set_tracking_bounds(false);
+                }
+                slint::CloseRequestResponse::HideWindow
             });
             self.hover = Some(FloatingWindow::new(w));
         }
@@ -655,6 +667,7 @@ impl Floating {
         let tx = self.sender.clone();
         w.on_translate(move || {
             if let Some(w) = weak.upgrade() {
+                w.set_tracking_bounds(false);
                 let _ = w.hide();
             }
             let _ = tx.send(Command::Selection(Operation::Hover(id)));
@@ -664,7 +677,7 @@ impl Floating {
             move |w| place(w.window(), p, 12),
             timing,
             "hover_first_show",
-            |_| {},
+            |w| w.set_tracking_bounds(true),
         )
     }
     fn show_popup(
@@ -726,6 +739,7 @@ impl Floating {
         let tx = self.sender.clone();
         w.on_dismiss(move || {
             if let Some(w) = weak.upgrade() {
+                w.set_tracking_bounds(false);
                 #[cfg(windows)]
                 super::popup_dismiss::stop_for(&w);
                 let _ = w.hide();
@@ -771,9 +785,10 @@ impl Floating {
     }
 }
 
-fn popup_shown(_w: &SelectionPopup) {
+fn popup_shown(w: &SelectionPopup) {
+    w.set_tracking_bounds(true);
     #[cfg(windows)]
-    super::popup_dismiss::refresh(_w);
+    super::popup_dismiss::refresh(w);
 }
 
 fn bind_copy(w: &SelectionPopup, write: impl Fn(&str) -> bool + 'static) {

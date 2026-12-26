@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -187,8 +188,10 @@ pub struct ResolvedBinding<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelPoolState {
-    assets: Vec<ModelAsset>,
-    bindings: BTreeMap<ModuleId, ModuleBinding>,
+    // Readers own a stable snapshot while settings or download state can change.
+    // A binding edit never has to copy the catalog, or vice versa.
+    assets: Arc<Vec<ModelAsset>>,
+    bindings: Arc<BTreeMap<ModuleId, ModuleBinding>>,
     defaults: ModelDefaults,
     unconfirmed: BTreeSet<ModuleId>,
     unconfirmed_ocr: BTreeSet<ModuleId>,
@@ -224,8 +227,8 @@ impl ModelPoolState {
             }
         }
         let pool = Self {
-            assets,
-            bindings,
+            assets: Arc::new(assets),
+            bindings: Arc::new(bindings),
             defaults,
             unconfirmed: BTreeSet::new(),
             unconfirmed_ocr: BTreeSet::new(),
@@ -249,7 +252,7 @@ impl ModelPoolState {
                 return Err(CoreError::InvalidBinding);
             }
         }
-        for (&module, binding) in &self.bindings {
+        for (&module, binding) in self.bindings.iter() {
             if module != binding.module_id {
                 return Err(CoreError::InvalidBinding);
             }
@@ -308,7 +311,9 @@ impl ModelPoolState {
                 .resolve_module_translation(module)
                 .map(|b| b.asset.id.clone());
             let ocr = self.resolve_module_ocr(module).map(|b| b.asset.id.clone());
-            let binding = self.bindings.get_mut(&module).expect("validated module");
+            let binding = Arc::make_mut(&mut self.bindings)
+                .get_mut(&module)
+                .expect("validated module");
             if binding.translation_model_id.is_none() {
                 binding.translation_model_id = text;
             }
@@ -350,13 +355,27 @@ impl ModelPoolState {
     }
 
     pub fn with_assets(&self, assets: Vec<ModelAsset>) -> Result<Self, CoreError> {
-        Self::from_settings(
-            assets,
-            self.bindings.clone(),
-            self.defaults.clone(),
-            self.unconfirmed.clone(),
-        )?
-        .with_unconfirmed_ocr(self.unconfirmed_ocr.clone())
+        let pool = Self {
+            assets: Arc::new(assets),
+            ..self.clone()
+        };
+        pool.validate()?;
+        Ok(pool)
+    }
+
+    /// Project transient download/file status without changing persisted bindings
+    /// or copying any catalog data when the status is already up to date.
+    pub fn with_install_states(
+        mut self,
+        mut state: impl FnMut(&ModelAsset) -> ModelInstallState,
+    ) -> Self {
+        for i in 0..self.assets.len() {
+            let next = state(&self.assets[i]);
+            if self.assets[i].install_state != next {
+                Arc::make_mut(&mut self.assets)[i].install_state = next;
+            }
+        }
+        self
     }
 
     pub fn resolve_module_translation(&self, module: ModuleId) -> Option<ResolvedBinding<'_>> {
@@ -440,12 +459,12 @@ impl ModelPoolState {
             binding.allow_native_fallback = false;
         }
         let mut pool = self.clone();
-        pool.bindings.insert(binding.module_id, binding);
+        Arc::make_mut(&mut pool.bindings).insert(binding.module_id, binding);
         Ok(pool)
     }
 
     pub fn upsert_asset(&self, asset: ModelAsset) -> Result<Self, CoreError> {
-        let mut assets = self.assets.clone();
+        let mut assets = self.assets.to_vec();
         if let Some(existing) = assets.iter_mut().find(|existing| existing.id == asset.id) {
             if existing.is_built_in != asset.is_built_in
                 || (existing.is_built_in
@@ -464,7 +483,7 @@ impl ModelPoolState {
             assets.push(asset);
         }
         let mut pool = self.with_assets(assets)?;
-        if let Some(binding) = pool.bindings.get_mut(&ModuleId::Capture)
+        if let Some(binding) = pool.bindings.get(&ModuleId::Capture)
             && let Some(id) = binding.vision_model_id.as_deref()
             && let (Ok(old), Some(new)) = (self.asset(id), pool.assets.iter().find(|a| a.id == id))
             && (old.endpoint != new.endpoint
@@ -473,7 +492,10 @@ impl ModelPoolState {
                 || old.remote_model_name != new.remote_model_name
                 || old.image_input != new.image_input)
         {
-            binding.vision_model_id = None;
+            Arc::make_mut(&mut pool.bindings)
+                .get_mut(&ModuleId::Capture)
+                .expect("validated module")
+                .vision_model_id = None;
         }
         Ok(pool)
     }
@@ -485,7 +507,7 @@ impl ModelPoolState {
         }
         let kind = asset.kind;
         let mut pool = self.clone();
-        pool.assets.retain(|asset| asset.id != id);
+        Arc::make_mut(&mut pool.assets).retain(|asset| asset.id != id);
         let default = match kind {
             ModelKind::Translation => &mut pool.defaults.default_translation_binding,
             ModelKind::Ocr => &mut pool.defaults.default_ocr_binding,
@@ -507,7 +529,7 @@ impl ModelPoolState {
                     == id)
                 .then_some(binding.module_id)
         }));
-        for binding in pool.bindings.values_mut() {
+        for binding in Arc::make_mut(&mut pool.bindings).values_mut() {
             if binding.vision_model_id.as_deref() == Some(id) {
                 binding.vision_model_id = None;
             }

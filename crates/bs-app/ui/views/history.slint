@@ -1,5 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
-import { HistoryDetail, HistoryRowItem } from "../types.slint";
+import { PageIcon } from "../page_icon.slint";
+import { HistoryDetail, HistoryRowItem, UiPage } from "../types.slint";
 import { I18n, Palette, Metrics, Card, ChoiceButton, ActionButton, PageHeader, SearchField, ChoiceField, SettingPicker, Divider, WorkbenchText, SectionTitle, Badge, Hint, CopyButton } from "../theme.slint";
 
 component ReadingWell inherits Rectangle {
@@ -118,16 +119,20 @@ export component HistoryView inherits VerticalLayout {
     if root.rows.length == 0: VerticalLayout {
         vertical-stretch: 1;
         alignment: center; spacing: 8px;
+        HorizontalLayout {
+            alignment: center;
+            PageIcon { page: UiPage.history; width: 32px; height: 32px; ink: Palette.tool-ink; }
+        }
         SectionTitle {
             text: root.filtered ? I18n.t("没有匹配的记录", "No matching entries")
-                : I18n.t("暂无历史记录", "No history entries");
+                : I18n.t("暂无历史记录", "No translations yet");
             horizontal-alignment: center;
         }
         Hint {
             text: root.filtered ? I18n.t("试试其他关键词或类别。", "Try a different search or category.")
-                : root.retention-index == 0 ? I18n.t("历史记录已关闭。选择保留期后，将开始记录新的翻译。",
+                : root.retention-index == 0 ? I18n.t("历史记录已关闭，选择保留期即可开启。",
                     "History is off. Choose a retention period to save future translations.")
-                : I18n.t("完成的翻译会显示在这里。", "Completed translations appear here.");
+                : I18n.t("翻译后可在这里搜索原文和译文。", "Search past translations by source or result.");
             horizontal-alignment: center;
         }
         if root.filtered: HorizontalLayout {
