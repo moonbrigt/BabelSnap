@@ -41,83 +41,6 @@ impl ImageInput {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::{
-        sync::oneshot,
-        time::{Duration, timeout},
-    };
-
-    #[tokio::test]
-    async fn image_replacements_release_waiters_but_never_overlap_a_running_codec() {
-        let lane = Arc::new(Mutex::new(()));
-        let first = CancellationToken::new();
-        let (started, active) = oneshot::channel();
-        let (release, blocked) = oneshot::channel();
-        let old = tokio::spawn({
-            let lane = lane.clone();
-            let stop = first.clone();
-            async move {
-                run_image(&lane, &stop, async {
-                    tokio::task::spawn_blocking(move || {
-                        started.send(()).unwrap();
-                        blocked.blocking_recv().unwrap();
-                    })
-                    .await
-                    .unwrap()
-                })
-                .await
-            }
-        });
-        active.await.unwrap();
-        first.cancel();
-
-        timeout(Duration::from_secs(5), async {
-            for _ in 0..256 {
-                let stop = CancellationToken::new();
-                let queued = run_image(&lane, &stop, async { panic!("cancelled codec ran") });
-                let cancel = async {
-                    tokio::task::yield_now().await;
-                    stop.cancel();
-                };
-                let (result, ()) = tokio::join!(queued, cancel);
-                assert!(result.is_none());
-            }
-        })
-        .await
-        .unwrap();
-
-        let latest = CancellationToken::new();
-        let job = run_image(&lane, &latest, async { 42 });
-        tokio::pin!(job);
-        tokio::select! {
-            biased;
-            _ = &mut job => panic!("started before old pixels were released"),
-            () = tokio::task::yield_now() => (),
-        }
-        release.send(()).unwrap();
-        assert!(old.await.unwrap().is_none());
-        assert_eq!(job.await, Some(42));
-    }
-
-    #[tokio::test]
-    async fn clipboard_png_preserves_shared_pixels_and_rejects_invalid_lengths() {
-        let rgba = [12u8, 37, 189, 255, 32, 240, 121, 11];
-        let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, 2, 1);
-        let encoded = ImageInput::Clipboard(pixels.clone())
-            .into_bytes()
-            .await
-            .unwrap();
-        assert_eq!(
-            encoded.as_slice(),
-            InPlaceImageRenderer::encode_rgba(2, 1, rgba.to_vec()).unwrap()
-        );
-        assert_eq!(pixels.as_bytes(), rgba);
-        assert!(InPlaceImageRenderer::encode_rgba_slice(2, 1, &rgba[..7]).is_err());
-    }
-}
-
 /// Read one bounded snapshot for both the initial preview and the OCR request.
 pub fn read_image_file(path: &Path) -> AppResult<Vec<u8>> {
     use std::io::Read;
@@ -532,5 +455,82 @@ impl AppService {
         if let Some(queue) = self.documents.get() {
             queue.cancel(job);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        sync::oneshot,
+        time::{Duration, timeout},
+    };
+
+    #[tokio::test]
+    async fn image_replacements_release_waiters_but_never_overlap_a_running_codec() {
+        let lane = Arc::new(Mutex::new(()));
+        let first = CancellationToken::new();
+        let (started, active) = oneshot::channel();
+        let (release, blocked) = oneshot::channel();
+        let old = tokio::spawn({
+            let lane = lane.clone();
+            let stop = first.clone();
+            async move {
+                run_image(&lane, &stop, async {
+                    tokio::task::spawn_blocking(move || {
+                        started.send(()).unwrap();
+                        blocked.blocking_recv().unwrap();
+                    })
+                    .await
+                    .unwrap()
+                })
+                .await
+            }
+        });
+        active.await.unwrap();
+        first.cancel();
+
+        timeout(Duration::from_secs(5), async {
+            for _ in 0..256 {
+                let stop = CancellationToken::new();
+                let queued = run_image(&lane, &stop, async { panic!("cancelled codec ran") });
+                let cancel = async {
+                    tokio::task::yield_now().await;
+                    stop.cancel();
+                };
+                let (result, ()) = tokio::join!(queued, cancel);
+                assert!(result.is_none());
+            }
+        })
+        .await
+        .unwrap();
+
+        let latest = CancellationToken::new();
+        let job = run_image(&lane, &latest, async { 42 });
+        tokio::pin!(job);
+        tokio::select! {
+            biased;
+            _ = &mut job => panic!("started before old pixels were released"),
+            () = tokio::task::yield_now() => (),
+        }
+        release.send(()).unwrap();
+        assert!(old.await.unwrap().is_none());
+        assert_eq!(job.await, Some(42));
+    }
+
+    #[tokio::test]
+    async fn clipboard_png_preserves_shared_pixels_and_rejects_invalid_lengths() {
+        let rgba = [12u8, 37, 189, 255, 32, 240, 121, 11];
+        let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, 2, 1);
+        let encoded = ImageInput::Clipboard(pixels.clone())
+            .into_bytes()
+            .await
+            .unwrap();
+        assert_eq!(
+            encoded.as_slice(),
+            InPlaceImageRenderer::encode_rgba(2, 1, rgba.to_vec()).unwrap()
+        );
+        assert_eq!(pixels.as_bytes(), rgba);
+        assert!(InPlaceImageRenderer::encode_rgba_slice(2, 1, &rgba[..7]).is_err());
     }
 }
