@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 license = "MIT"
 
@@ -51,4 +51,27 @@ opt-level = 3
 
 # Keep the screenshot overlay's software raster loops optimized for throughput.
 [profile.release.package.tiny-skia]
+opt-level = 3
+
+# Keep hot text, stitching and pixel loops fast without increasing the
+# optimization level for the rest of the executable.
+[profile.release.package.bs-core]
+opt-level = 3
+
+[profile.release.package.bs-capture]
+opt-level = 3
+
+[profile.release.package.bs-platform]
+opt-level = 3
+
+[profile.release.package.bs-docs]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.i-slint-renderer-software]
 opt-level = 3

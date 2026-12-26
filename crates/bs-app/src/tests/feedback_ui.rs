@@ -17,6 +17,9 @@ use crate::{MainWindow, OcrResultWindow, OcrRow, SelectionPopup, UiPage};
 #[path = "overlay_shortcuts.rs"]
 mod overlay_shortcuts;
 
+const DARK_EDGE: [u8; 3] = [34, 40, 41];
+const SWITCH_TRACK_OFF: [u8; 3] = [129, 138, 140];
+
 struct TestClock(Rc<Cell<u64>>, Option<&'static str>);
 
 impl Platform for TestClock {
@@ -404,9 +407,14 @@ fn monitoring_switch_waits_for_the_saved_setting_and_inverts_pause() {
     clock.advance(1);
     let switch = || {
         let frame = window.take_snapshot().unwrap();
-        pixels(&frame, [65, 67, 62], 940..1010, 198..247)
+        pixels(&frame, DARK_EDGE, 940..1010, 198..247)
     };
     assert_eq!(switch(), 0);
+    let off = || {
+        let frame = window.take_snapshot().unwrap();
+        pixels(&frame, SWITCH_TRACK_OFF, 940..1010, 198..247)
+    };
+    assert!(off() > 50);
     click(window, 976., 222.);
     assert_eq!(&*requests.borrow(), &[false], "Switch on requests a resume");
     window.dispatch_event(WindowEvent::PointerMoved {
@@ -420,6 +428,7 @@ fn monitoring_switch_waits_for_the_saved_setting_and_inverts_pause() {
     ui.set_selection_paused(false);
     clock.advance(1);
     assert!(switch() > 50);
+    assert_eq!(off(), 0);
     key(window, Key::Space);
     assert_eq!(
         &*requests.borrow(),
@@ -696,8 +705,8 @@ fn tab_focus_and_pointer_focus_paint_different_switch_rings() {
         .iter()
         .enumerate()
         .find(|(index, p)| {
-            // The primary action uses the same graphite fill above the form.
-            index % 1040 > 900 && index / 1040 > 120 && [p.r, p.g, p.b] == [65, 67, 62]
+            // Limit the sample to the settings form, excluding the sidebar.
+            index % 1040 > 900 && index / 1040 > 120 && [p.r, p.g, p.b] == DARK_EDGE
         })
         .map(|(index, _)| index)
         .expect("checked track");
@@ -1226,6 +1235,45 @@ async fn auto_swap_commits_only_after_save_and_only_for_the_unedited_source() {
         assert!(ui.get_translated_text().is_empty() && ui.get_result_summary().is_empty());
         bus.send(Command::Stop).unwrap();
         controller.await.unwrap();
+    }
+}
+
+#[test]
+fn document_picker_reserves_the_full_localized_label_at_minimum_width() {
+    slint::slint! {
+        #[edition = "1.19"]
+        import { ActionButton } from "ui/theme.slint";
+        export component NaturalAction inherits Window {
+            in property <string> label;
+            out property <length> required: button.min-width;
+            button := ActionButton { label: root.label; primary: true; large: true; }
+        }
+    }
+
+    let clock = TestClock::install();
+    let ui = MainWindow::new().unwrap();
+    let reference = NaturalAction::new().unwrap();
+    ui.set_ready(true);
+    ui.set_active_page(UiPage::Io);
+    ui.set_io_tab(2);
+    show(&ui);
+    ui.window().set_size(LogicalSize::new(820., 560.));
+    for (english, label) in [(true, "Choose document"), (false, "选择文档")] {
+        ui.global::<crate::I18n>().set_english(english);
+        reference.set_label(label.into());
+        clock.advance(1);
+        let frame = ui.window().take_snapshot().unwrap();
+        // The empty drop area contains a single filled action. Measure its
+        // uninterrupted background above/below the text, excluding navigation.
+        let actual = (180..490)
+            .map(|y| pixels(&frame, DARK_EDGE, 220..820, y..y + 1))
+            .max()
+            .unwrap();
+        let required = reference.get_required().floor() as usize;
+        assert!(
+            required > 0 && actual >= required,
+            "{label}: {actual} < {required}"
+        );
     }
 }
 
@@ -2141,6 +2189,7 @@ fn rapid_ocr_pool_and_file_navigation() {
         std::fs::write(&file, b"recognizer").unwrap();
         let present = row(true);
         assert_eq!(present.status, "Needs base package");
+        assert!(present.needs_base);
         assert!(
             present.reason.contains("standalone") && present.downloadable && !present.selectable
         );
@@ -2150,6 +2199,7 @@ fn rapid_ocr_pool_and_file_navigation() {
         std::fs::remove_file(&file).unwrap();
         let missing = row(false);
         assert_eq!(missing.status, "未安装");
+        assert!(!missing.needs_base);
         assert!(missing.reason.is_empty() && missing.downloadable && !missing.selectable);
     }
     std::fs::write(&file, b"recognizer").unwrap();

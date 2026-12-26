@@ -47,7 +47,6 @@ use bs_platform::{
 };
 use bs_storage::AppDataPaths;
 use slint::{BackendSelector, ComponentHandle, SharedString, Timer, TimerMode, Weak};
-use {bs_capture as _, bs_docs as _, bs_ocr as _};
 
 slint::include_modules!();
 

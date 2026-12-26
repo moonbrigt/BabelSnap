@@ -21,23 +21,23 @@ export global I18n {
     ];
 }
 export global Palette {
-    out property <color> shell: #f6f5f2;
-    out property <color> sidebar: #f3f2ef;
-    out property <color> canvas: #faf9f6;
-    out property <color> paper: #fefdfb;
-    out property <color> hover: #ebeae5;
-    out property <color> pressed: #dfdfd9;
+    out property <color> shell: #f5f6f6;
+    out property <color> sidebar: #f0f2f2;
+    out property <color> canvas: #ffffff;
+    out property <color> paper: #ffffff;
+    out property <color> hover: #e6e9e9;
+    out property <color> pressed: #d8dddd;
     out property <color> selected-neutral: Palette.pressed;
-    out property <color> line: #deded8;
-    out property <color> line-strong: #cccac4;
-    out property <color> ink: #2d2d2b;
-    out property <color> tool-ink: #53544f;
-    out property <color> muted: #686863;
-    out property <color> subtle: #696964;
-    out property <color> dark-edge: #393b37;
+    out property <color> line: #e1e5e5;
+    out property <color> line-strong: #c9cece;
+    out property <color> ink: #1e2224;
+    out property <color> tool-ink: #454c50;
+    out property <color> muted: #5c6367;
+    out property <color> subtle: #60676a;
+    out property <color> dark-edge: #222829;
     out property <color> primary-bg: #41433e;
-    out property <color> primary-hover: #51534e;
-    out property <color> primary-pressed: #2d2d2b;
+    out property <color> primary-hover: #363d40;
+    out property <color> primary-pressed: #111517;
     out property <color> primary-fg: Palette.paper;
     out property <color> accent: #545650;
     out property <color> accent-hover: #383a34;
@@ -56,10 +56,10 @@ export global Metrics {
     out property <length> h-md: 32px;
     out property <length> h-lg: 36px;
     out property <length> row-h: 48px;
-    out property <length> r-sm: 7px;
+    out property <length> r-sm: 8px;
     out property <length> r-md: 10px;
     out property <length> r-lg: 12px;
-    out property <length> page-type: 22px;
+    out property <length> page-type: 24px;
     out property <length> section-type: 14px;
     out property <length> body-type: 13px;
     out property <length> hint-type: 12px;
@@ -143,17 +143,14 @@ export component ChoiceButton inherits Rectangle {
         : root.confirmed ? #B7DCC3 : root.primary ? Palette.dark-edge
         : root.selected && root.accent-selection ? Palette.tint-border
         : root.selected ? Palette.line
-        : root.outlined ? (pointer.has-hover ? #aeada7 : Palette.line-strong) : transparent;
+        : root.outlined ? (pointer.has-hover ? Palette.muted : Palette.line-strong) : transparent;
     background: !root.enabled ? Palette.sidebar : root.confirmed ? Palette.success-fill
-        : root.primary ? (pointer.pressed ? Palette.primary-pressed : pointer.has-hover ? Palette.primary-hover : Palette.primary-bg)
+        : root.primary ? (pointer.pressed ? Palette.primary-pressed : pointer.has-hover ? Palette.primary-hover : Palette.dark-edge)
         : root.selected && root.accent-selection ? Palette.tint
         : root.danger-hover && pointer.has-hover ? Palette.danger-fill
         : pointer.pressed ? Palette.pressed : root.selected ? Palette.paper
         : pointer.has-hover ? (root.outlined ? Palette.shell : Palette.hover)
         : root.outlined ? Palette.paper : transparent;
-    drop-shadow-blur: 2px;
-    drop-shadow-offset-y: 1px;
-    drop-shadow-color: root.enabled && !pointer.pressed && (root.primary || root.outlined || root.selected) ? #211e1612 : transparent;
     forward-focus: keys;
     accessible-role: button;
     accessible-label: confirmed ? I18n.t("已复制", "Copied") : label;
@@ -271,13 +268,12 @@ export component ToggleSwitch inherits Rectangle {
     border-width: keyboard && enabled ? 2px : 0px; border-color: Palette.accent;
     Rectangle {
         width: 42px; height: 24px; border-radius: 12px;
-        background: !root.enabled ? Palette.line : root.checked ? (touch.has-hover ? #555752 : Palette.primary-bg)
-            : touch.has-hover ? #c3c3bc : #d2d2cc;
+        background: !root.enabled ? Palette.line : root.checked ? (touch.has-hover ? Palette.primary-hover : Palette.dark-edge)
+            : touch.has-hover ? #727d80 : #818a8c;
         Rectangle {
             width: 18px; height: 18px; border-radius: 9px;
             x: 3px + clamp(root.offset, 0px, root.travel);
             background: Palette.paper;
-            drop-shadow-color: #221e1930; drop-shadow-blur: 2px; drop-shadow-offset-y: 1px;
         }
     }
     keys := FocusScope {
@@ -368,13 +364,14 @@ component FieldFrame inherits Rectangle {
     in property <string> field-label;
     in property <bool> enabled: true;
     in property <bool> focused;
+    in property <bool> quiet;
     border-radius: Metrics.r-sm;
     background: enabled ? Palette.paper : Palette.sidebar;
     clip: true;
     @children
     Rectangle {
         border-radius: Metrics.r-sm;
-        border-width: root.focused ? 2px : 1px;
+        border-width: root.focused ? 2px : root.quiet ? 0px : 1px;
         border-color: root.focused ? Palette.accent : Palette.line-strong;
     }
 }
@@ -414,9 +411,9 @@ export component SearchField inherits Rectangle {
     horizontal-stretch: 1;
     min-width: 120px;
     border-radius: Metrics.r-sm;
-    border-width: field.has-focus ? 2px : 1px;
-    border-color: field.has-focus ? Palette.accent : Palette.line-strong;
-    background: Palette.paper;
+    border-width: field.has-focus ? 2px : 0px;
+    border-color: Palette.accent;
+    background: field.has-focus ? Palette.paper : Palette.shell;
     forward-focus: field;
     public function clear() {
         root.text = "";
@@ -500,8 +497,8 @@ export component ChoiceField inherits FieldFrame {
             root.chosen(i);
         }
     }
-    background: !root.available ? Palette.sidebar : touch.pressed ? Palette.pressed
-        : touch.has-hover ? Palette.shell : Palette.paper;
+    background: !root.available ? (root.quiet ? transparent : Palette.sidebar) : touch.pressed ? Palette.pressed
+        : touch.has-hover ? Palette.hover : root.quiet ? transparent : Palette.paper;
     Text {
         x: 11px; width: max(0px, parent.width - 38px); height: parent.height;
         vertical-alignment: center; overflow: elide;
@@ -616,14 +613,40 @@ export component PageHeader inherits HorizontalLayout {
     @children
 }
 
-export component SettingCard inherits Card {
+// The Fluent scrollbar overlays 14 logical pixels. Keep it in the page gutter
+// so that scrolling never covers the controls at the right edge of a row.
+export component SettingsPane inherits Rectangle {
+    vertical-stretch: 1;
+    private property <length> gutter: 14px;
+    ScrollView {
+        x: 0px; y: 0px; width: root.width + root.gutter; height: root.height;
+        content-width: max(self.visible-width, sections.min-width + root.gutter);
+        content-height: max(self.visible-height, sections.min-height);
+        sections := VerticalLayout {
+            x: 0px; y: 0px; width: max(root.width, self.min-width);
+            alignment: start;
+            spacing: Metrics.group-gap;
+            @children
+        }
+    }
+}
+
+export component SettingCard inherits VerticalLayout {
     in property <string> title;
     vertical-stretch: 0;
-    VerticalLayout {
-        padding: Metrics.card-inset;
-        SectionTitle { text: root.title; }
-        Rectangle { height: 8px; }
-        @children
+    padding-top: 4px;
+    spacing: 9px;
+    SectionTitle { text: root.title; font-size: 15px; }
+    Rectangle {
+        background: Palette.shell;
+        border-radius: Metrics.r-lg;
+        VerticalLayout {
+            padding-left: Metrics.card-inset;
+            padding-right: Metrics.card-inset;
+            padding-top: 10px;
+            padding-bottom: 12px;
+            @children
+        }
     }
 }
 
@@ -637,6 +660,7 @@ export component RowLabel inherits Text {
 export component SettingRow inherits HorizontalLayout {
     in property <string> label;
     in property <string> details;
+    in property <bool> warning;
     min-height: Metrics.row-h;
     spacing: 12px;
     VerticalLayout {
@@ -644,7 +668,10 @@ export component SettingRow inherits HorizontalLayout {
         alignment: center;
         spacing: 2px;
         RowLabel { text: root.label; font-weight: 500; }
-        if root.details != "": Hint { text: root.details; }
+        if root.details != "": Hint {
+            text: root.details;
+            color: root.warning ? Palette.warning : Palette.muted;
+        }
     }
     HorizontalLayout {
         alignment: end;
@@ -657,7 +684,7 @@ export component SettingRow inherits HorizontalLayout {
 export component TabStrip inherits Rectangle {
     vertical-stretch: 0;
     horizontal-stretch: 0;
-    border-radius: 8px;
+    border-radius: Metrics.r-md;
     background: Palette.hover;
     HorizontalLayout { padding: 3px; spacing: 2px; @children }
 }

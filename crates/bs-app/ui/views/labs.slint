@@ -12,23 +12,24 @@ component FeatureRow inherits VerticalLayout {
     callback open();
     private property <bool> navigable: item.has-settings || (item.enabled && item.page != UiPage.silent-ocr);
     spacing: 6px;
-    padding-top: 14px; padding-bottom: 14px;
+    padding-top: 15px; padding-bottom: 15px;
     HorizontalLayout {
         spacing: 12px;
         cross-axis-alignment: center;
-        PageIcon { page: root.item.page; ink: root.item.enabled ? Palette.ink : Palette.muted; }
+        PageIcon { page: root.item.page; ink: root.item.enabled ? Palette.tool-ink : Palette.muted; }
         VerticalLayout {
             horizontal-stretch: 1;
             spacing: 4px;
             SectionTitle {
                 text: root.item.title;
+                color: root.item.enabled ? Palette.ink : Palette.muted;
                 wrap: word-wrap;
             }
             Hint {
                 text: root.item.enabled && root.paused
-                    ? I18n.t("划词监听已暂停。在设置中打开监听后即可继续取词。",
-                        "Selection monitoring is paused. Resume it in Settings to translate selected text.")
+                    ? I18n.t("监听已暂停，可在设置中恢复", "Monitoring paused. Resume in Settings.")
                     : root.item.description;
+                color: root.item.enabled && root.paused ? Palette.warning : Palette.muted;
             }
             if root.item.enabled && root.warning != "": Hint {
                 text: root.warning;
@@ -36,17 +37,15 @@ component FeatureRow inherits VerticalLayout {
             }
         }
         if root.navigable: ChoiceButton {
-            label: root.item.has-settings ? I18n.t("查看设置", "Settings") : I18n.t("打开", "Open");
+            min-width: 100px;
+            label: root.item.has-settings ? I18n.t("设置", "Settings") : I18n.t("打开", "Open");
             accessible-label: self.label + " · " + root.item.title;
             activated => { root.open(); }
         }
-        Hint {
-            text: root.item.enabled ? I18n.t("已启用", "On") : I18n.t("已关闭", "Off");
-            horizontal-alignment: right;
-            width: I18n.english ? 48px : 40px;
-        }
         ToggleSwitch {
             label: root.item.title;
+            accessible-description: root.item.enabled && root.paused
+                ? I18n.t("功能已启用，监听已暂停", "Enabled, monitoring paused") : root.item.description;
             checked: root.item.enabled;
             toggled(value) => { root.toggled(value); }
         }
@@ -148,7 +147,10 @@ export component LabsView inherits VerticalLayout {
                 }
             }
             for item[i] in root.cards: VerticalLayout {
-                if i > 0: Divider {}
+            if i > 0: HorizontalLayout {
+                padding-left: 28px;
+                Divider {}
+            }
                 FeatureRow {
                     item: item;
                     warning: item.page == UiPage.capture ? root.capture-warning

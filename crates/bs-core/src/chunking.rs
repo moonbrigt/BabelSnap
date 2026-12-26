@@ -20,6 +20,18 @@ pub fn split_for_translation(
     }
     let mut chunks = Vec::new();
     while !text.is_empty() {
+        // A UTF-8 byte count bounds UTF-16 units from above. Percent-encoding
+        // costs at most three bytes per input byte, even for non-ASCII text.
+        if text.len() <= limit
+            && (budget != ChunkBudgetKind::GoogleEncodedQuery
+                || text.len() <= GOOGLE_ENCODED_QUERY_LIMIT / 3)
+        {
+            chunks.push(TranslationChunk {
+                text: text.into(),
+                forced: false,
+            });
+            break;
+        }
         let (fit, boundary) = fit_chunk(text, limit, budget);
         if fit == 0 {
             return Err(CoreError::ChunkBudgetTooSmall);
@@ -75,25 +87,26 @@ fn fit_chunk(text: &str, limit: usize, budget: ChunkBudgetKind) -> (usize, Optio
     let mut boundaries = [None; 4];
     let mut fit = 0;
     let mut previous_newline = false;
-    let mut chars = text.char_indices().peekable();
+    let mut chars = text.char_indices();
     while let Some((offset, ch)) = chars.next() {
-        let crlf = ch == '\r' && chars.peek().is_some_and(|&(_, next)| next == '\n');
+        let crlf = ch == '\r' && chars.as_str().starts_with('\n');
         let bytes = ch.len_utf8() + usize::from(crlf);
         let units = match budget {
             ChunkBudgetKind::Utf8Bytes => bytes,
             _ => ch.len_utf16() + usize::from(crlf),
         };
-        let unreserved = ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~');
-        let encoded = if unreserved { 1 } else { bytes * 3 };
-        if units > remaining
-            || (budget == ChunkBudgetKind::GoogleEncodedQuery && encoded > encoded_remaining)
-        {
+        if units > remaining {
             break;
         }
-        remaining -= units;
         if budget == ChunkBudgetKind::GoogleEncodedQuery {
+            let unreserved = ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~');
+            let encoded = if unreserved { 1 } else { bytes * 3 };
+            if encoded > encoded_remaining {
+                break;
+            }
             encoded_remaining -= encoded;
         }
+        remaining -= units;
         if crlf {
             chars.next();
         }
@@ -104,8 +117,13 @@ fn fit_chunk(text: &str, limit: usize, budget: ChunkBudgetKind) -> (usize, Optio
             if previous_newline {
                 boundaries[0] = Some(fit);
             }
-        } else if "。！？；".contains(ch)
-            || (".!?;".contains(ch) && chars.peek().is_none_or(|&(_, next)| next.is_whitespace()))
+        } else if matches!(ch, '。' | '！' | '？' | '；')
+            || (matches!(ch, '.' | '!' | '?' | ';')
+                && chars
+                    .as_str()
+                    .chars()
+                    .next()
+                    .is_none_or(char::is_whitespace))
         {
             boundaries[2] = Some(fit);
         } else if ch.is_whitespace() {
@@ -119,6 +137,36 @@ fn fit_chunk(text: &str, limit: usize, budget: ChunkBudgetKind) -> (usize, Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn punctuation_and_encoded_limits_preserve_exact_boundaries() {
+        for (text, first) in [
+            ("a.b.\u{2005}cd", "a.b."),
+            ("ab。cde", "ab。"),
+            ("a\r\n😀x", "a\r\n"),
+            ("a\r\nb。c", "a\r\n"),
+            ("a\nb\ncd", "a\nb\n"),
+        ] {
+            let parts = split_for_translation(text, 5, ChunkBudgetKind::Characters).unwrap();
+            assert_eq!(parts[0].text, first, "{text:?}");
+            assert!(!parts[0].forced);
+            assert_eq!(
+                parts.iter().map(|p| p.text.as_str()).collect::<String>(),
+                text
+            );
+        }
+        for count in [2333, 2334] {
+            let parts = split_for_translation(
+                &"%".repeat(count),
+                count,
+                ChunkBudgetKind::GoogleEncodedQuery,
+            )
+            .unwrap();
+            assert_eq!(parts[0].text.len(), 2333);
+            assert_eq!(parts[0].forced, count > 2333);
+            assert_eq!(parts.len(), 1 + usize::from(count > 2333));
+        }
+    }
+
     #[test]
     fn short_tail_keeps_neighboring_sentences_and_exact_text_within_the_limit() {
         let intro = "First note. ".repeat(5);

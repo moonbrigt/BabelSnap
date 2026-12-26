@@ -350,6 +350,33 @@ fn joined_bounds(group: &[Detection]) -> OcrQuad {
     })
 }
 
+// An elongated text component can have a slight tilt, making its axis-aligned
+// height much larger than the glyphs. Compare the two facing edges instead.
+// Only join across a stroke: whitespace and solid column dividers are not ink.
+fn touching_fragments(left: OcrQuad, right: OcrQuad, image: &RgbImage) -> bool {
+    let [a, b, c, _] = left.points;
+    let [d, e, _, f] = right.points;
+    let height = (c.y - b.y).min(f.y - d.y);
+    if height <= 0.
+        || (b.x - a.x).min(e.x - d.x) < 6. * height
+        || (a.y - b.y).abs() * 30. > b.x - a.x
+        || (d.y - e.y).abs() * 30. > e.x - d.x
+        || (b.y - d.y).abs().max((c.y - f.y).abs()) > 0.2 * height
+        || (b.x - d.x).abs().max((c.x - f.x).abs()) > 0.1 * height
+    {
+        return false;
+    }
+    let top = b.y.max(d.y).floor() as u32;
+    let bottom = (c.y.min(f.y).ceil() as u32).min(image.height());
+    let start = b.x.min(d.x).floor() as u32;
+    let end = b.x.max(d.x).floor() as u32;
+    end < image.width()
+        && (top..bottom).any(|y| {
+            (start..=end)
+                .all(|x| contrast(&image.get_pixel(x, y).0, &image.get_pixel(x, top).0) > 48)
+        })
+}
+
 fn same_line(left: Detection, right: Detection, image: &RgbImage) -> bool {
     let (x, y, w, h) = left.raw.bounding_rect();
     let (u, v, a, b) = right.raw.bounding_rect();
@@ -376,18 +403,16 @@ fn same_line(left: Detection, right: Detection, image: &RgbImage) -> bool {
     {
         return true;
     }
-    if unit <= 0.0
-        || !horizontal(left)
+    if unit <= 0.0 || u <= x || u + a <= x + w || gap < -0.6 * unit || gap > 1.6 * unit {
+        return false;
+    }
+    if !horizontal(left)
         || !horizontal(right)
-        || u <= x
-        || u + a <= x + w
-        || gap < -0.6 * unit
-        || gap > 1.6 * unit
         || (y - v).abs() > 0.3 * unit
         || (y + h - v - b).abs() > 0.3 * unit
         || h.max(b) > 1.3 * unit
     {
-        return false;
+        return touching_fragments(left.raw, right.raw, image);
     }
     if gap <= unit * 0.35 {
         return true;
@@ -400,14 +425,8 @@ fn same_line(left: Detection, right: Detection, image: &RgbImage) -> bool {
     let mut blank = 0;
     let mut has_ink = false;
     for col in (x + w).floor() as u32..(u.ceil() as u32).min(image.width()) {
-        let ink = (top..bottom).any(|row| {
-            let pixel = image.get_pixel(col, row);
-            pixel
-                .0
-                .iter()
-                .zip(image.get_pixel(col, top).0)
-                .any(|(&a, b)| a.abs_diff(b) > 48)
-        });
+        let ink = (top..bottom)
+            .any(|row| contrast(&image.get_pixel(col, row).0, &image.get_pixel(col, top).0) > 48);
         has_ink |= ink;
         blank = if ink { 0 } else { blank + 1 };
         if f64::from(blank) > 1.1 * unit {
@@ -772,6 +791,50 @@ mod tests {
             join(vec![word, next, column, lower]),
             [OcrQuad::from_rect(0., 0., 53., 12.), column, lower]
         );
+    }
+
+    #[test]
+    fn split_long_words_need_touching_ink_and_matching_edges_even_when_skewed() {
+        // A fitted baseline can drift nine pixels along 320 px of text while
+        // its height at the join remains close to its neighbour's.
+        let piece = |x, y, w, h, tilt| {
+            let mut raw = OcrQuad::from_rect(x, y, w, h);
+            raw.points[1].y += tilt;
+            raw.points[2].y += tilt;
+            Detection {
+                raw,
+                bounds: OcrQuad::from_rect(x - 15., y - 15., w + 30., h + tilt + 30.),
+            }
+        };
+        let left = piece(46., 130., 385., 20., 0.);
+        let right = piece(432., 127., 321., 23., 9.);
+        let mut image = RgbImage::new(800, 230);
+        // Padding overlap alone cannot connect columns or the cells of a table.
+        assert!(!same_line(left, right, &image));
+        for y in 130..150 {
+            image.put_pixel(431, y, image::Rgb([245; 3]));
+        }
+        assert!(!same_line(left, right, &image));
+        for x in 431..=432 {
+            for y in 130..134 {
+                image.put_pixel(x, y, image::Rgb([20; 3]));
+            }
+            for y in 134..150 {
+                image.put_pixel(x, y, image::Rgb([245; 3]));
+            }
+        }
+        assert_eq!(
+            join_word_fragments(vec![left, right], &image),
+            [joined_bounds(&[left, right])]
+        );
+        for other in [
+            piece(438., 127., 321., 23., 9.),  // column gap
+            piece(432., 137., 321., 23., 9.),  // another baseline
+            piece(432., 127., 321., 23., 42.), // oblique
+            piece(432., 127., 45., 23., 9.),   // compact cell
+        ] {
+            assert!(!same_line(left, other, &image));
+        }
     }
 
     #[test]

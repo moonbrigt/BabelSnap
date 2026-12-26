@@ -313,46 +313,56 @@ pub(crate) fn ocr_binding_label(
         })
 }
 
-fn vision_note(snapshot: &AppSnapshot, asset: &ModelAsset, english: bool) -> &'static str {
+fn vision_note(
+    issue: Option<bs_core::VisionIssue>,
+    ready: bool,
+    managed: bool,
+    verified: bool,
+    english: bool,
+) -> &'static str {
     use bs_core::VisionIssue::*;
-    match ProviderRegistry::vision_support(asset) {
-        Err(OcrOnly) => tr(
+    match issue {
+        Some(OcrOnly) => tr(
             english,
             "只识别文字，不能直接翻译图片",
             "OCR only. Cannot translate an image directly.",
         ),
-        Err(TextOnly) => tr(
+        Some(TextOnly) => tr(
             english,
             "仅支持文字，请切换到 OCR 翻译",
             "Text only. Switch to OCR translation.",
         ),
-        Err(Undeclared) => tr(
+        Some(Undeclared) => tr(
             english,
             "尚未声明图片输入能力，请在配置中确认",
             "Image support unknown. Confirm it in Settings.",
         ),
-        Err(UnsupportedBackend) => tr(
+        Some(UnsupportedBackend) => tr(
             english,
             "当前接口未接入图片翻译",
             "This backend has no image translation adapter.",
         ),
-        Err(RemoteEndpoint) => tr(
+        Some(RemoteEndpoint) => tr(
             english,
             "视觉翻译仅接入本机服务",
             "Vision translation requires a local endpoint.",
         ),
-        Ok(_) if asset.vision_package().is_some() && !snapshot.model_ready(asset) => "",
-        Ok(_) if !snapshot.model_ready(asset) => tr(
+        None if !ready && managed => tr(
+            english,
+            "需同时安装模型和视觉投影文件",
+            "Requires both the model and its vision projector.",
+        ),
+        None if !ready => tr(
             english,
             "请先完成模型配置",
             "Finish setting up this model first.",
         ),
-        Ok(_) if snapshot.verified_images.contains(&asset.id) => tr(
+        None if verified => tr(
             english,
             "本次启动已读对样图文字 · 仅输出文字",
             "Sample text matched this session · text output only",
         ),
-        Ok(_) => tr(
+        None => tr(
             english,
             "已声明图片输入，尚未验证 · 仅输出文字",
             "Image input declared, unverified · text output only",
@@ -423,16 +433,24 @@ pub(crate) fn pool_groups(
                         let mut row =
                             model_row(snapshot, asset, active_id, needs_confirmation, english);
                         if vision {
-                            row.reason = vision_note(snapshot, asset, english).into();
-                            row.selectable =
-                                row.ready && ProviderRegistry::vision_support(asset).is_ok();
+                            let issue = ProviderRegistry::vision_support(asset).err();
+                            let managed = asset.vision_package().is_some();
+                            row.selectable = row.ready && issue.is_none();
+                            row.reason = vision_note(
+                                issue,
+                                row.ready,
+                                managed,
+                                snapshot.verified_images.contains(&asset.id),
+                                english,
+                            )
+                            .into();
                             row.current &= row.selectable;
                             row.image_test = row.selectable;
                             row.testable = row.image_test;
-                            if asset.vision_package().is_none() {
+                            if !managed {
                                 row.summary = SharedString::default();
                             }
-                            if !row.selectable && asset.vision_package().is_none() {
+                            if !row.selectable && !managed {
                                 row.badge = SharedString::default();
                                 row.downloadable = false;
                             }
@@ -550,6 +568,7 @@ fn model_row(
         status: status.into(),
         ready,
         selectable: ready,
+        needs_base,
         reason: if needs_base {
             tr(english, "需先安装 RapidOCR 离线基础包，或改用独立的高精度包。", "Install the RapidOCR base package first, or use the standalone high-accuracy package.").into()
         } else {

@@ -1,7 +1,7 @@
 use super::{native::*, win_overlay::Editor, win_text::edit_viewport};
 use bs_capture::CaptureRenderer;
-use bs_capture::overlay_ui::{Backdrop, Layout, OverlayPainter, Pixmap, Scene};
-use bs_core::{AnnotationItem, IntPoint, IntRect};
+use bs_capture::overlay_ui::{Backdrop, Layout, OverlayPainter, PixmapMut, Scene};
+use bs_core::{AnnotationDocument, IntPoint, IntRect};
 use bs_platform::{
     CaptureSurface, PlatformBundle, ScreenCapturer,
     diagnostics::{Stage, Trace},
@@ -15,7 +15,7 @@ struct Painted {
     preview: IntRect,
     selection: IntRect,
     initial_drag: bool,
-    items: BTreeMap<u64, AnnotationItem>,
+    layers: AnnotationDocument,
 }
 
 /// The frozen window border and its handles do not change when only the lens
@@ -28,14 +28,14 @@ struct LensPatch {
 }
 
 impl LensPatch {
-    fn remember(&mut self, frame: &Pixmap, area: IntRect) {
+    fn remember(&mut self, frame: &PixmapMut<'_>, area: IntRect) {
         self.area = area;
         let stride = frame.width() as usize * 4;
         self.pixels.clear();
         for y in area.y..area.bottom() {
             let start = y as usize * stride + area.x as usize * 4;
             self.pixels
-                .extend_from_slice(&frame.data()[start..start + area.width as usize * 4]);
+                .extend_from_slice(&frame.as_ref().data()[start..start + area.width as usize * 4]);
         }
     }
 }
@@ -44,7 +44,8 @@ pub struct Canvas {
     painter: OverlayPainter,
     offset: Option<(i32, i32)>,
     preview_pixels: Vec<u8>,
-    frame: Pixmap,
+    // Disjoint damage in the shared DIB. Keep the original regions for GDI invalidation.
+    tiles: Vec<IntRect>,
     surface: CaptureSurface,
     raw_desktop: bool,
     previous: Option<Painted>,
@@ -79,10 +80,10 @@ impl Canvas {
                     .map(|bounds| (bounds, bs_platform::capture_window_candidates(bounds)));
                 let mut painter = OverlayPainter::default();
                 if let Some(p) = bs_platform::cursor_position() {
-                    painter.prepare_lens(monitor_scale(windows_sys::Win32::Foundation::POINT {
-                        x: p.x,
-                        y: p.y,
-                    }));
+                    let scale =
+                        monitor_scale(windows_sys::Win32::Foundation::POINT { x: p.x, y: p.y });
+                    let screen = monitor_bounds(IntRect::new(p.x, p.y, 1, 1), IntRect::default());
+                    painter.prepare_desktop(screen, scale);
                 }
                 (painter, targets)
             });
@@ -116,9 +117,8 @@ impl Canvas {
         if surface.size() != (area.width, area.height) {
             return Err("截图画布尺寸无效".into());
         }
-        let frame = Pixmap::new(area.width as _, area.height as _).ok_or("截图画布不可用")?;
         Ok(Self {
-            frame,
+            tiles: Vec::with_capacity(48),
             painter: Default::default(),
             offset: None,
             preview_pixels: Vec::new(),
@@ -160,11 +160,18 @@ impl Canvas {
     }
 
     #[cfg(test)]
-    pub(super) fn review_frame(&self) -> bs_platform::CapturedFrame {
+    pub(super) fn review_frame(&mut self) -> bs_platform::CapturedFrame {
+        let (width, height) = self.surface.size();
+        let mut rgba = self.surface.pixels().to_vec();
+        swap_channels(
+            &mut rgba,
+            width as usize * 4,
+            IntRect::new(0, 0, width, height),
+        );
         bs_platform::CapturedFrame {
-            width: self.frame.width(),
-            height: self.frame.height(),
-            rgba: self.frame.data().to_vec(),
+            width: width as u32,
+            height: height as u32,
+            rgba,
         }
     }
     pub(super) fn needs_full_exposure(&self, s: &Editor) -> bool {
@@ -203,8 +210,7 @@ impl Canvas {
                 if dc.is_null() {
                     return Err("截图画布不可用".into());
                 }
-                let bounds =
-                    IntRect::new(0, 0, self.frame.width() as i32, self.frame.height() as i32);
+                let bounds = IntRect::new(0, 0, self.surface.size().0, self.surface.size().1);
                 #[cfg(test)]
                 let timer = std::time::Instant::now();
                 let displayed = self.present(dc, bounds);
@@ -216,8 +222,7 @@ impl Canvas {
                 if displayed {
                     ValidateRect(hwnd, std::ptr::null());
                     if initial {
-                        // Exposure checks need the complete initial damage,
-                        // not just the decorations copied from the pixmap.
+                        // Include the masked desktop in the first exposure check.
                         self.damage.clear();
                         self.damage.push(bounds);
                     }
@@ -282,7 +287,7 @@ impl Canvas {
     }
 
     pub(super) fn repair_exposure(&mut self, dc: HDC) -> Result<bool> {
-        let bounds = IntRect::new(0, 0, self.frame.width() as i32, self.frame.height() as i32);
+        let bounds = IntRect::new(0, 0, self.surface.size().0, self.surface.size().1);
         let Some(previous) = &self.previous else {
             return Ok(false);
         };
@@ -301,15 +306,15 @@ impl Canvas {
             .max_by_key(|a| i64::from(a.width) * i64::from(a.height))
             .filter(|&&area| area != bounds)
             .map(|a| IntPoint::new(a.x + a.width / 2, a.y + a.height / 2));
-        // The DIB is the complete presentation cache. On a fresh grab
-        // the RGBA scratch pixmap only contains the decoration footprints.
+        // Re-exposure must use the entire BGRA presentation cache, even
+        // if the most recent update only touched a decoration.
         let data = self.surface.pixels();
         let stale = probes
             .into_iter()
             .chain(changed)
             .filter(|p| bounds.contains(*p))
             .any(|p| {
-                let offset = (p.y as usize * self.frame.width() as usize + p.x as usize) * 4;
+                let offset = (p.y as usize * bounds.width as usize + p.x as usize) * 4;
                 let actual = unsafe { GetPixel(dc, p.x, p.y) };
                 actual != CLR_INVALID
                     && actual != rgb(data[offset + 2], data[offset + 1], data[offset])
@@ -338,8 +343,8 @@ impl Canvas {
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: self.frame.width() as i32,
-                    biHeight: -(self.frame.height() as i32),
+                    biWidth: self.surface.size().0,
+                    biHeight: -(self.surface.size().1),
                     biPlanes: 1,
                     biBitCount: 32,
                     ..Default::default()
@@ -355,8 +360,8 @@ impl Canvas {
                 0 => false,
                 NULLREGION => true,
                 _ => {
-                    let width = self.frame.width() as i32;
-                    let height = self.frame.height() as i32;
+                    let width = self.surface.size().0;
+                    let height = self.surface.size().1;
                     let lines = StretchDIBits(
                         dc,
                         0,
@@ -404,10 +409,11 @@ impl Canvas {
             }
         } else {
             // The original Win32 presentation path for the full repaint reference.
-            for pixel in self.frame.data_mut().as_chunks_mut::<4>().0 {
+            let pixels = self.surface.pixels();
+            for pixel in pixels.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
             }
-            dib(dc, s.screen.width, s.screen.height, self.frame.data());
+            dib(dc, s.screen.width, s.screen.height, pixels);
         }
         assert_ne!(unsafe { GdiFlush() }, 0);
     }
@@ -437,7 +443,7 @@ impl Canvas {
         let preview = s.preview_region();
         let doc = s.preview_doc();
         let translated = s.visible_translation();
-        let layout = s.toolbar();
+        let layout = s.paint_layout();
         let local = doc.offset_copy(-s.offset_x, -s.offset);
         let scale = s.scale();
         let mut scene = Scene {
@@ -473,11 +479,7 @@ impl Canvas {
             selection: r,
             initial_drag: s.dragging_selection()
                 && self.previous.as_ref().is_none_or(|old| old.initial_drag),
-            items: local
-                .items()
-                .iter()
-                .map(|item| (item.id, item.clone()))
-                .collect(),
+            layers: local.offset_copy(0, 0),
         };
         let partial = allow_partial && translated.is_none();
         self.damage.clear();
@@ -499,11 +501,16 @@ impl Canvas {
             && !s.dragging()
             && scene.status.is_empty()
             && scene.edit.is_none()
-            && current.items.is_empty()
+            && local.items().is_empty()
             && matches!(s.image.source, super::image::Source::Desktop(_));
         let lens = hover
             .then(|| OverlayPainter::lens_damage(&scene).intersect(bounds))
             .flatten();
+        // GDI has been flushed before the CPU touches the DIB. Only the
+        // dirty patches are temporarily RGBA; present() sees BGRA again.
+        let (width, height) = self.surface.size();
+        let mut target = PixmapMut::from_bytes(self.surface.pixels(), width as u32, height as u32)
+            .ok_or("截图画布不可用")?;
         if let Some(area) = lens
             && let Some(patch) = &mut self.lens
             && patch.monitor == scene.screen
@@ -515,30 +522,31 @@ impl Canvas {
         {
             self.damage.clear();
             self.damage.extend([patch.area, area]);
-            // The new lens may move over pixels never touched by tiny-skia.
-            // Read the previous display before restoring the overlapping patch.
-            swizzle_area(
-                self.frame.data_mut(),
-                self.surface.pixels(),
-                bounds.width as usize * 4,
-                area,
-            );
-            copy_marked(&mut self.frame, patch.area, patch.area, &patch.pixels);
-            patch.remember(&self.frame, area);
+            disjoint_damage(&self.damage, &mut self.tiles);
+            // Reveal the old lens underlay before caching its replacement.
+            // The lens rectangles may overlap, including on a stationary pointer.
+            swap_channels(target.data_mut(), bounds.width as usize * 4, area);
+            copy_marked(&mut target, patch.area, patch.area, &patch.pixels);
+            patch.remember(&target, area);
             self.painter
-                .lens(&mut self.frame, &scene, |p| backdrop.sample(p));
+                .lens_into(&mut target, &scene, |p| backdrop.sample(p));
             return Ok(());
         }
-        #[cfg(test)]
-        let timer = std::time::Instant::now();
         let mask_grab = std::mem::take(&mut self.raw_desktop)
             && partial
             && view == bounds
             && local.items().is_empty()
             && matches!(s.image.source, super::image::Source::Desktop(_));
         if mask_grab {
-            // Pixels outside the chrome already have the right channel order.
-            // Future damage restores its own background from the immutable snapshot.
+            #[cfg(test)]
+            let timer = std::time::Instant::now();
+            bs_capture::overlay_ui::mask_desktop_bgra(
+                target.data_mut(),
+                bounds.width as usize,
+                preview,
+            );
+            #[cfg(test)]
+            super::win_overlay::frame_tests::stage("mask", timer);
             self.damage.extend_from_slice(&self.decorations);
         } else if let Some(previous) = self.previous.as_ref().filter(|_| partial) {
             self.damage.extend_from_slice(&self.decorations);
@@ -551,15 +559,9 @@ impl Canvas {
                     ))
                     .filter_map(|r| r.intersect(bounds)),
             );
-            annotation_damage(
-                &mut self.painter,
-                previous,
-                &current,
-                local.items(),
-                |area| {
-                    self.damage.extend(area.intersect(bounds));
-                },
-            );
+            annotation_damage(&mut self.painter, previous, &current, |area| {
+                self.damage.extend(area.intersect(bounds));
+            });
         } else {
             self.damage.clear();
             self.damage.push(bounds);
@@ -577,17 +579,24 @@ impl Canvas {
                 .collect::<Vec<_>>()
         });
         let clip = backdrop.clip(r);
-        for &area in &self.damage {
-            backdrop.restore(
-                &mut self.frame,
-                area,
-                if s.pinned() { bounds } else { preview },
-            );
+        #[cfg(test)]
+        let timer = std::time::Instant::now();
+        disjoint_damage(&self.damage, &mut self.tiles);
+        // Annotation sampling must keep the original damage extents. Splitting
+        // them at decoration edges can change the rasterizer's clipping and
+        // mosaic sampling grid. The final channel conversion stays disjoint.
+        let patches = if local.items().is_empty() {
+            &self.tiles
+        } else {
+            &self.damage
+        };
+        for &area in patches {
+            backdrop.restore_into(&mut target, area, if s.pinned() { bounds } else { preview });
             let Some(repaint) = clip.and_then(|clip| clip.intersect(area)) else {
                 continue;
             };
             if let Some(frame) = translated {
-                copy_marked(&mut self.frame, repaint, r, &frame.rgba);
+                copy_marked(&mut target, repaint, r, &frame.rgba);
             } else if !doc.items().is_empty()
                 && marked_areas
                     .as_ref()
@@ -615,70 +624,38 @@ impl Canvas {
                     sample.width,
                     sample.height,
                 );
-                copy_marked(&mut self.frame, repaint, sample, &pixels);
+                copy_marked(&mut target, repaint, sample, &pixels);
             }
         }
         #[cfg(test)]
         super::win_overlay::frame_tests::stage("restore", timer);
         #[cfg(test)]
         let timer = std::time::Instant::now();
-        let mut draw = || {
-            if let Some(full) = s.crop_bounds {
-                self.painter
-                    .crop_edges(&mut self.frame, full, r, scene.scale);
-            }
-            if let Some(area) = lens {
-                scene.magnifier = false;
-                self.painter
-                    .overlay(&mut self.frame, &scene, |p| backdrop.sample(p));
-                let mut patch = LensPatch {
-                    monitor: scene.screen,
-                    scale,
-                    area,
-                    pixels: Vec::new(),
-                };
-                patch.remember(&self.frame, area);
-                self.lens = Some(patch);
-                self.painter
-                    .lens(&mut self.frame, &scene, |p| backdrop.sample(p));
-            } else {
-                self.lens = None;
-                self.painter
-                    .overlay(&mut self.frame, &scene, |p| backdrop.sample(p));
-            }
-            #[cfg(test)]
-            super::win_overlay::frame_tests::stage("chrome", timer);
-        };
-        if mask_grab {
-            // The worker owns only the flushed BGRA slice. The overlay thread
-            // draws into a separate pixmap and joins before updating the DIB.
-            let pixels = self.surface.pixels();
-            let mask = |data: &mut [u8]| {
-                bs_capture::overlay_ui::mask_desktop_bgra(data, bounds.width as usize, preview)
-            };
-            #[cfg(test)]
-            let mut elapsed = std::time::Duration::ZERO;
-            let started = std::thread::scope(|scope| {
-                let worker = std::thread::Builder::new().spawn_scoped(scope, || {
-                    #[cfg(test)]
-                    let start = std::time::Instant::now();
-                    mask(pixels);
-                    #[cfg(test)]
-                    {
-                        elapsed = start.elapsed();
-                    }
-                });
-                draw();
-                worker.is_ok()
-            });
-            #[cfg(test)]
-            super::win_overlay::frame_tests::elapsed_stage("mask", elapsed);
-            if !started {
-                mask(pixels);
-            }
-        } else {
-            draw();
+        if let Some(full) = s.crop_bounds {
+            self.painter
+                .crop_edges_into(&mut target, full, r, scene.scale);
         }
+        if let Some(area) = lens {
+            scene.magnifier = false;
+            self.painter
+                .overlay_into(&mut target, &scene, |p| backdrop.sample(p));
+            let mut patch = LensPatch {
+                monitor: scene.screen,
+                scale,
+                area,
+                pixels: Vec::new(),
+            };
+            patch.remember(&target, area);
+            self.lens = Some(patch);
+            self.painter
+                .lens_into(&mut target, &scene, |p| backdrop.sample(p));
+        } else {
+            self.lens = None;
+            self.painter
+                .overlay_into(&mut target, &scene, |p| backdrop.sample(p));
+        }
+        #[cfg(test)]
+        super::win_overlay::frame_tests::stage("chrome", timer);
         if scene.toolbar {
             self.toolbar = Some((r, layout));
         }
@@ -696,29 +673,51 @@ impl Canvas {
     }
 
     fn update_surface(&mut self) {
-        let stride = self.frame.width() as usize * 4;
-        let src = self.frame.data();
-        let dst = self.surface.pixels();
-        for &area in &self.damage {
-            swizzle_area(dst, src, stride, area);
+        let stride = self.surface.size().0 as usize * 4;
+        let pixels = self.surface.pixels();
+        for &area in &self.tiles {
+            swap_channels(pixels, stride, area);
         }
     }
 }
 
-// RGBA ↔ BGRA. Both directions preserve alpha.
-fn swizzle_area(dst: &mut [u8], src: &[u8], stride: usize, area: IntRect) {
+// In-place RGBA/BGRA conversion must never toggle a pixel twice, even when
+// a lens, handles, a selection and its decorations cover the same spot.
+fn disjoint_damage(regions: &[IntRect], tiles: &mut Vec<IntRect>) {
+    tiles.clear();
+    for (index, &area) in regions.iter().enumerate() {
+        let start = tiles.len();
+        tiles.push(area);
+        for &previous in &regions[..index] {
+            if tiles.len() == start {
+                break;
+            }
+            if area.intersect(previous).is_none() {
+                continue;
+            }
+            // Only fragments of the current area need clipping. New strips
+            // are already disjoint from this previous rectangle.
+            for i in (start..tiles.len()).rev() {
+                if let Some(covered) = tiles[i].intersect(previous) {
+                    let tile = tiles.swap_remove(i);
+                    tiles.extend(
+                        bs_platform::compute_dim_mask_rects(tile, covered)
+                            .into_iter()
+                            .filter(|r| !r.is_empty()),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn swap_channels(pixels: &mut [u8], stride: usize, area: IntRect) {
     let x = area.x as usize * 4;
     let width = area.width as usize * 4;
     for y in area.y as usize..area.bottom() as usize {
         let start = y * stride + x;
-        let row = start..start + width;
-        for (dst, src) in dst[row.clone()]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(src[row].as_chunks::<4>().0)
-        {
-            *dst = u32::from_le_bytes(*src)
+        for pixel in pixels[start..start + width].as_chunks_mut::<4>().0 {
+            *pixel = u32::from_le_bytes(*pixel)
                 .swap_bytes()
                 .rotate_right(8)
                 .to_le_bytes();
@@ -726,7 +725,7 @@ fn swizzle_area(dst: &mut [u8], src: &[u8], stride: usize, area: IntRect) {
     }
 }
 
-fn copy_marked(frame: &mut Pixmap, area: IntRect, clip: IntRect, pixels: &[u8]) {
+fn copy_marked(frame: &mut PixmapMut<'_>, area: IntRect, clip: IntRect, pixels: &[u8]) {
     let frame_stride = frame.width() as usize * 4;
     let width = area.width as usize * 4;
     for y in area.y..area.bottom() {
@@ -740,10 +739,10 @@ fn annotation_damage(
     painter: &mut OverlayPainter,
     previous: &Painted,
     current: &Painted,
-    layers: &[AnnotationItem],
     mut add: impl FnMut(IntRect),
 ) {
-    if previous.items.is_empty() && current.items.is_empty() {
+    let layers = current.layers.items();
+    if previous.layers.items().is_empty() && layers.is_empty() {
         return;
     }
     let old = previous.selection;
@@ -762,7 +761,7 @@ fn annotation_damage(
         for painted in [previous, current] {
             let selection = painted.selection;
             let bounds = IntRect::new(0, 0, selection.width, selection.height);
-            for item in painted.items.values() {
+            for item in painted.layers.items() {
                 if let Some(area) = painter.annotation_damage(item).intersect(selection) {
                     if !matches!(item.kind, bs_core::AnnotationKind::Mosaic { .. }) {
                         merge_annotation_region(&mut regions, area);
@@ -785,6 +784,9 @@ fn annotation_damage(
         regions.into_iter().for_each(add);
         return;
     }
+    if std::ptr::eq(previous.layers.items(), layers) {
+        return;
+    }
     let selection = current.selection;
     let bounds = IntRect::new(0, 0, selection.width, selection.height);
     let mosaics: Vec<_> = layers
@@ -797,8 +799,9 @@ fn annotation_damage(
         })
         .collect();
     for (painted, other) in [(previous, current), (current, previous)] {
-        for item in painted.items.values() {
-            if other.items.get(&item.id) != Some(item)
+        let by_id: BTreeMap<_, _> = other.layers.items().iter().map(|i| (i.id, i)).collect();
+        for item in painted.layers.items() {
+            if by_id.get(&item.id).copied() != Some(item)
                 && let Some(area) = painter.annotation_damage(item).intersect(selection)
             {
                 let mut area = translate_rect(area, -selection.x, -selection.y);
@@ -858,24 +861,52 @@ mod tests {
     }
 
     #[test]
+    fn in_place_damage_covers_exactly_the_union_once() {
+        let mut tiles = Vec::new();
+        let mut regions = Vec::new();
+        let bounds = IntRect::new(0, 0, 50, 30);
+        for i in 0..48 {
+            let area = IntRect::new((i * 13) % 49, (i * 17) % 29, 1 + i % 19, 1 + i % 13);
+            regions.push(area.intersect(bounds).unwrap());
+            disjoint_damage(&regions, &mut tiles);
+            let mut counts = [0u8; 50 * 30];
+            for tile in &tiles {
+                assert_eq!(tile.intersect(bounds), Some(*tile));
+                for y in tile.y..tile.bottom() {
+                    for x in tile.x..tile.right() {
+                        counts[(y * 50 + x) as usize] += 1;
+                    }
+                }
+            }
+            for (index, count) in counts.into_iter().enumerate() {
+                let p = IntPoint::new(index as i32 % 50, index as i32 / 50);
+                assert_eq!(
+                    count,
+                    u8::from(regions.iter().any(|r| r.contains(p))),
+                    "{p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn surface_reorders_only_damaged_pixels_without_changing_alpha() {
         let mut canvas = Canvas::new(IntRect::new(0, 0, 259, 6)).unwrap();
-        for (i, p) in canvas
-            .frame
-            .data_mut()
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
+        let patch = IntRect::new(1, 1, 257, 4);
+        let pixels = canvas.surface.pixels();
+        pixels.fill(7);
+        for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if !patch.contains(IntPoint::new((i % 259) as i32, (i / 259) as i32)) {
+                continue;
+            }
             let v = i as u8;
             *p = [v, v.rotate_left(2), !v, v.reverse_bits()];
         }
-        let patch = IntRect::new(1, 1, 257, 4);
-        canvas.damage.push(patch);
-        canvas.surface.pixels().fill(7);
+        let source = pixels.to_vec();
+        let source = source.as_chunks::<4>().0;
+        let overlap = IntRect::new(94, 2, 64, 2);
+        disjoint_damage(&[overlap, patch, overlap], &mut canvas.tiles);
         canvas.update_surface();
-        let source = canvas.frame.data().as_chunks::<4>().0;
         let pixels = canvas.surface.pixels().as_chunks::<4>().0;
         for (i, pixel) in pixels.iter().enumerate() {
             let p = IntPoint::new((i % 259) as i32, (i / 259) as i32);

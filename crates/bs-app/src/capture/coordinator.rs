@@ -559,6 +559,8 @@ impl Drop for SessionLease {
     }
 }
 pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
+    #[cfg(windows)]
+    let worker = super::overlay_thread::OverlayThread::default();
     ui.on_launch_capture(bridge.listen(move |b, ui, mode: crate::CaptureMode| {
         #[cfg(windows)]
         let launch = HOTKEY.take().unwrap_or_default();
@@ -623,35 +625,38 @@ pub fn bind(bridge: &Rc<Bridge>, ui: &MainWindow) {
         #[cfg(windows)]
         let hiding = guard.is_some();
         let english = crate::ui_bridge::english(ui);
-        if std::thread::Builder::new()
+        let run = move || {
+            #[cfg(windows)]
+            {
+                launch
+                    .trace
+                    .step(bs_platform::diagnostics::Stage::CaptureDispatch);
+                let _ = tx.send(capture(
+                    launch,
+                    hiding,
+                    dest,
+                    capture_sender,
+                    mode,
+                    english,
+                    bindings,
+                ));
+            }
+            #[cfg(not(windows))]
+            let _ = bindings;
+            #[cfg(not(windows))]
+            let _ = tx.send(
+                PlatformBundle
+                    .capture_virtual_desktop_rgba()
+                    .map_err(|e| e.to_string()),
+            );
+        };
+        #[cfg(windows)]
+        let launched = worker.start(run);
+        #[cfg(not(windows))]
+        let launched = std::thread::Builder::new()
             .name("capture-overlay".into())
-            .spawn(move || {
-                #[cfg(windows)]
-                {
-                    launch
-                        .trace
-                        .step(bs_platform::diagnostics::Stage::CaptureDispatch);
-                    let _ = tx.send(capture(
-                        launch,
-                        hiding,
-                        dest,
-                        capture_sender,
-                        mode,
-                        english,
-                        bindings,
-                    ));
-                }
-                #[cfg(not(windows))]
-                let _ = bindings;
-                #[cfg(not(windows))]
-                let _ = tx.send(
-                    PlatformBundle
-                        .capture_virtual_desktop_rgba()
-                        .map_err(|e| e.to_string()),
-                );
-            })
-            .is_err()
-        {
+            .spawn(run);
+        if launched.is_err() {
             #[cfg(not(windows))]
             if restore {
                 let _ = ui.show();

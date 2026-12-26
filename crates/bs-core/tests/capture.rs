@@ -131,8 +131,15 @@ fn undo_tracks_gestures_and_edits_in_paint_order() {
             kind,
         };
         assert!(doc.push_gesture(item.clone()));
+        let mut preview = doc.offset_copy(0, 0);
+        assert!(std::ptr::eq(doc.items(), preview.items()));
+        assert!(!preview.can_undo());
         assert_eq!(doc.hit_test(point), Some(id));
         assert!(doc.translate_item(id, 60, 30));
+        assert_eq!(preview.items().last(), Some(&item));
+        assert!(preview.remove_item(id));
+        assert!(preview.undo());
+        assert_eq!(preview.items().last(), Some(&item));
         assert_eq!(doc.hit_test(p(point.x + 60, point.y + 30)), Some(id));
         assert!(doc.undo());
         assert_eq!(doc.items().last(), Some(&item));
@@ -154,7 +161,9 @@ fn undo_tracks_gestures_and_edits_in_paint_order() {
     ));
     assert_eq!(doc.hit_test(p(100, 40)), Some(2));
     assert!(doc.undo());
+    let frozen = doc.offset_copy(0, 0);
     doc.clear();
+    assert_eq!(frozen.items().len(), 7);
     assert!(doc.items().is_empty());
     assert!(doc.undo());
     assert_eq!(doc.items().len(), 7);

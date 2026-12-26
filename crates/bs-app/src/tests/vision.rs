@@ -382,6 +382,24 @@ fn capture_picker_offers_only_catalogued_pairs_for_managed_vision() {
     };
     let row = selected();
     assert!(row.downloadable && !row.selectable && !row.current);
+    assert!(!row.needs_base && row.reason.contains("视觉投影"));
+    let snapshot = service.snapshot().unwrap();
+    for english in [true, false] {
+        let groups =
+            crate::view_model::pool_groups(&snapshot, ModelKind::Translation, Some(CAP), english);
+        for group in groups.iter() {
+            for item in group.rows.iter() {
+                assert!(!item.reason.is_empty(), "missing reason for {}", item.id);
+                if item.downloadable {
+                    assert!(!item.needs_base && !item.selectable);
+                    assert!(
+                        item.reason
+                            .contains(if english { "projector" } else { "投影" })
+                    );
+                }
+            }
+        }
+    }
     let pair = bs_core::catalog::vision_package(id).unwrap();
     let dir = fixture.paths.models_dir.join(id);
     fs::create_dir_all(&dir).unwrap();

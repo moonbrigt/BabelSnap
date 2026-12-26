@@ -158,6 +158,102 @@ fn overlay_binding_changes_preserve_the_legacy_value_and_a_cleared_global() {
 }
 
 #[test]
+fn opening_settings_resolves_the_latest_hide_flag_without_creating_missing_files() {
+    for (general, capture, expected) in [
+        (None, None, true),
+        (None, Some(0), false),
+        (Some(0), Some(0), true),
+        (Some(2), Some(3), false),
+        (Some(3), Some(2), true),
+        (Some(1), None, true),
+    ] {
+        let (_dir, paths) = sandbox();
+        fs::create_dir_all(&paths.settings_dir).unwrap();
+        let general_path = paths.settings_dir.join("general.json");
+        let capture_path = paths.settings_dir.join("capture.json");
+        if let Some(revision) = general {
+            let mut data = serde_json::to_value(GeneralSettings::for_results_directory(
+                paths.results_dir.clone(),
+            ))
+            .unwrap();
+            data["hide_window_revision"] = revision.into();
+            fs::write(&general_path, data.to_string()).unwrap();
+        }
+        if let Some(revision) = capture {
+            let mut data = serde_json::to_value(CaptureSettings::default()).unwrap();
+            data["hide_window_revision"] = revision.into();
+            data["hide_main_window_on_capture"] = false.into();
+            fs::write(&capture_path, data.to_string()).unwrap();
+        }
+        let store = JsonSettingsStore::open(&paths).unwrap();
+        assert_eq!(
+            store.general().unwrap().hide_main_window_on_capture,
+            expected
+        );
+        assert_eq!(
+            store.capture().unwrap().hide_main_window_on_capture,
+            expected
+        );
+        assert_eq!(general_path.exists(), general.is_some());
+        assert_eq!(capture_path.exists(), capture.is_some());
+        assert!(!paths.settings_dir.join("selection.json").exists());
+    }
+}
+
+#[test]
+fn recovered_general_ties_with_legacy_capture_but_yields_to_a_newer_revision() {
+    for (revision, expected) in [(0, true), (1, false)] {
+        let (_dir, paths) = sandbox();
+        fs::create_dir_all(&paths.settings_dir).unwrap();
+        fs::write(paths.settings_dir.join("general.json"), "{").unwrap();
+        let mut data = serde_json::to_value(CaptureSettings::default()).unwrap();
+        data["hide_window_revision"] = revision.into();
+        data["hide_main_window_on_capture"] = false.into();
+        fs::write(paths.settings_dir.join("capture.json"), data.to_string()).unwrap();
+        for _ in 0..2 {
+            let store = JsonSettingsStore::open(&paths).unwrap();
+            assert_eq!(
+                store.general().unwrap().hide_main_window_on_capture,
+                expected
+            );
+            assert_eq!(
+                store.capture().unwrap().hide_main_window_on_capture,
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn interrupted_capture_and_selection_recovery_use_the_published_general_flag_and_pause() {
+    let (_dir, paths) = sandbox();
+    fs::create_dir_all(&paths.settings_dir).unwrap();
+    let mut data = serde_json::to_value(GeneralSettings::for_results_directory(
+        paths.results_dir.clone(),
+    ))
+    .unwrap();
+    data["hide_main_window_on_capture"] = false.into();
+    fs::write(paths.settings_dir.join("general.json"), data.to_string()).unwrap();
+    for name in ["capture.json", "selection.json"] {
+        fs::write(paths.settings_dir.join(format!("{name}.corrupt.10")), "{").unwrap();
+    }
+    for _ in 0..2 {
+        let store = JsonSettingsStore::open(&paths).unwrap();
+        assert!(!store.capture().unwrap().hide_main_window_on_capture);
+        assert!(store.selection().unwrap().is_paused);
+        for name in ["capture.json", "selection.json"] {
+            assert!(paths.settings_dir.join(name).is_file());
+            assert!(
+                paths
+                    .settings_dir
+                    .join(format!("{name}.corrupt.10"))
+                    .is_file()
+            );
+        }
+    }
+}
+
+#[test]
 fn capture_and_selection_validate_roundtrip_and_archive_corrupt_files() {
     let (_dir, paths) = sandbox();
     let store = JsonSettingsStore::open(&paths).unwrap();

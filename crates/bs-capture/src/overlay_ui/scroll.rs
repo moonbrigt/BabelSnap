@@ -120,7 +120,7 @@ impl ScrollBar {
     ) -> Option<Pixmap> {
         let mut pm = Pixmap::new(self.bounds.width as _, self.bounds.height as _)?;
         let s = self.scale;
-        card(&mut pm, self.card, s, 6.);
+        card(&mut pm.as_mut(), self.card, s, 6.);
         let labels = if english {
             [
                 if automatic { "Pause" } else { "Auto-scroll" },
@@ -153,10 +153,10 @@ impl ScrollBar {
                 _ => (TOOL_INK, HOVER),
             };
             if hovered || locked {
-                box_fill(&mut pm, r, 6. * s, fill);
+                box_fill(&mut pm.as_mut(), r, 6. * s, fill);
             }
             painter.icon_label(
-                &mut pm,
+                &mut pm.as_mut(),
                 r,
                 label,
                 icons::scroll_path(button, automatic),
@@ -221,8 +221,8 @@ pub fn scroll_hint(
     })?;
     let mut pm = Pixmap::new(w as _, h as _)?;
     let area = IntRect::new(0, 0, w, h);
-    box_fill(&mut pm, area, 0., INK);
-    painter.text(&mut pm, area, message, font, PAPER);
+    box_fill(&mut pm.as_mut(), area, 0., INK);
+    painter.text(&mut pm.as_mut(), area, message, font, PAPER);
     Some((r, pm))
 }
 
@@ -439,7 +439,7 @@ impl ScrollPreviewCache {
 
         let mut pm = Pixmap::new(bounds.width as _, bounds.height as _)?;
         let card = IntRect::new(0, 0, bounds.width, bounds.height);
-        white_card(&mut pm, card, scale, 10.);
+        white_card(&mut pm.as_mut(), card, scale, 10.);
         let thumb = self.thumbnail(session, iw as u32, ih as u32)?;
         pm.draw_pixmap(
             (bounds.width - iw) / 2,
@@ -454,7 +454,7 @@ impl ScrollPreviewCache {
             11. * scale * (card.width - 2 * pad) as f32
                 / painter.width(&label, 11. * scale).max(1) as f32,
         );
-        painter.text(&mut pm, label_area, &label, font, MUTED);
+        painter.text(&mut pm.as_mut(), label_area, &label, font, MUTED);
         Some((bounds, pm))
     }
 

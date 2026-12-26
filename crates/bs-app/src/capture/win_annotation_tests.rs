@@ -366,16 +366,17 @@ fn annotation_damage_matches_full_paint_through_move_resize_and_delete() {
     let mut check = |e: &Editor, step: &str, partial| {
         dirty.paint_test_frame(actual.dc, e, true);
         full.paint_test_frame(reference.dc, e, false);
-        assert!(
-            actual
-                .pixels()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(reference.pixels().as_chunks::<4>().0)
-                .all(|(a, b)| a[..3] == b[..3]),
-            "{step}"
-        );
+        for (i, (a, b)) in actual
+            .pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(reference.pixels().as_chunks::<4>().0)
+            .enumerate()
+        {
+            let width = screen.width as usize;
+            assert_eq!(&a[..3], &b[..3], "{step} at ({}, {})", i % width, i / width);
+        }
         if partial {
             assert!(
                 !dirty.damage().contains(&screen),

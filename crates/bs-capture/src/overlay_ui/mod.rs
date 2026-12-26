@@ -10,7 +10,7 @@ pub mod palette;
 mod review;
 mod scroll;
 use bs_core::{AnnotationItem, AnnotationKind, ArrowEndpoint, IntPoint, IntRect, ResizeHandle};
-pub use paint::{OverlayPainter, Pixmap, Scene};
+pub use paint::{OverlayPainter, Pixmap, PixmapMut, Scene};
 pub use scroll::{ScrollBar, ScrollButton, ScrollPreviewCache, scroll_hint, scroll_preview};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,6 +221,10 @@ impl Layout {
         scale: f32,
         tooltip: Option<IntRect>,
     ) -> Option<IntRect> {
+        if screen.is_empty() {
+            return None;
+        }
+        let width = width.min(screen.width);
         let top = if self.editor {
             self.main.bottom().max(self.secondary.bottom())
         } else {

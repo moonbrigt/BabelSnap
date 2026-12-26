@@ -1,11 +1,7 @@
-import { ScrollView } from "std-widgets.slint";
-import { ActiveBindingInfo, PoolKind } from "../types.slint";
-import { I18n, Palette, Metrics, SettingCard, SettingRow, PageHeader, Hint, ActionButton, Divider, ToggleSwitch } from "../theme.slint";
+import { ActiveBindingInfo, PoolKind, OverlayShortcut } from "../types.slint";
+import { I18n, Glyph, Metrics, SettingsPane, SettingCard, SettingRow, PageHeader, ActionButton, Divider, ToggleSwitch, TabStrip, SegmentedTab } from "../theme.slint";
 import { ModuleBindingView } from "module_binding.slint";
-
 import { HotkeyRecorder } from "hotkey_recorder.slint";
-import { OverlayShortcut } from "../types.slint";
-import { TabStrip, SegmentedTab } from "../theme.slint";
 
 export component CaptureSettingsView inherits VerticalLayout {
     in property <ActiveBindingInfo> binding;
@@ -37,88 +33,90 @@ export component CaptureSettingsView inherits VerticalLayout {
         ActionButton {
             enabled: root.editable;
             label: I18n.t("开始截图", "Start capture");
+            glyph: Glyph.ocr-scan;
+            end-inset: 13px;
             primary: true;
             large: true;
             activated => { root.capture-now(); }
         }
     }
-    ScrollView {
-        VerticalLayout {
-            spacing: Metrics.group-gap;
-            alignment: start;
-            SettingCard {
-                title: I18n.t("快捷键与行为", "Shortcut and behavior");
-                SettingRow {
-                    label: I18n.t("截图", "Capture");
-                    details: root.warning != "" ? root.warning
-                        : I18n.t("框选屏幕后显示工具栏，可标注、译图、识别或钉图", "Select a region to annotate, translate, recognize text, or pin.");
-                    HotkeyRecorder {
-                        enabled: root.editable;
-                        shortcut: root.hotkey;
-                        active-dot: root.registered;
-                        recording <=> root.recording;
-                        recorded(key) => { root.record(key); }
-                    }
-                }
-                Divider {}
-                SettingRow {
-                    label: I18n.t("截图内快捷键", "Capture shortcuts");
-                    details: I18n.t("框选后可快速钉图、标注或复制。编辑文字时暂停。", "Pin, annotate or copy after selecting an area. Paused while typing.");
-                    ActionButton {
-                        label: root.expanded ? I18n.t("收起", "Collapse") : I18n.t("展开", "Expand");
-                        activated => { root.stop-recording(); root.expanded = !root.expanded; }
-                    }
-                }
-                if root.expanded: VerticalLayout {
-                    padding-top: 8px;
-                    padding-bottom: 10px;
-                    HorizontalLayout {
-                        cross-axis-alignment: center;
-                        TabStrip {
-                            for name[i] in [I18n.t("输出", "Output"), I18n.t("标注", "Annotate"), I18n.t("编辑", "Edit")]: SegmentedTab {
-                                compact: true; label: name; selected: root.group == i;
-                                activated => { root.stop-recording(); root.group = i; }
-                            }
-                        }
-                        Rectangle { horizontal-stretch: 1; }
-                        ActionButton {
-                            enabled: root.editable;
-                            label: I18n.t("全部恢复默认", "Reset all");
-                            activated => { root.stop-recording(); root.reset-overlay(); }
-                        }
-                    }
-                    for row[i] in root.shortcuts: VerticalLayout {
-                        if row.group == root.group && (!row.style-option || root.styles): SettingRow {
-                            label: row.title;
-                            details: root.warning-index == i && root.shortcut-warning != "" ? root.shortcut-warning : row.note;
-                            HotkeyRecorder {
-                                enabled: root.editable;
-                                action-name: row.title;
-                                shortcut: row.key;
-                                can-clear: true;
-                                recording-changed(active) => {
-                                    if active { root.overlay-recording = i; }
-                                    else if root.overlay-recording == i { root.overlay-recording = -1; }
-                                }
-                                recorded(key) => { root.record-overlay(i, key); }
-                            }
-                        }
-                    }
-                    if root.group == 1: SettingRow {
-                        label: I18n.t("线宽、颜色与表情", "Stroke, color and emoji");
-                        ActionButton {
-                            label: root.styles ? I18n.t("收起样式", "Hide styles") : I18n.t("展开样式", "Show styles");
-                            activated => { root.stop-recording(); root.styles = !root.styles; }
-                        }
-                    }
-                }
-                Divider {}
-                SettingRow {
-                    label: I18n.t("截图时自动隐藏主窗口", "Hide main window during capture");
-                    ToggleSwitch { enabled: root.editable; label: I18n.t("截图时自动隐藏主窗口", "Hide main window during capture"); checked: root.hide-main; toggled(v) => { root.hide(v); } }
+    SettingsPane {
+        SettingCard {
+            title: I18n.t("快捷键与行为", "Shortcut and behavior");
+            SettingRow {
+                label: I18n.t("全局快捷键", "Global shortcut");
+                warning: root.warning != "";
+                details: root.warning != "" ? root.warning
+                    : I18n.t("框选后可标注、翻译、识别文字或钉图", "Select an area to annotate, translate, extract text, or pin.");
+                HotkeyRecorder {
+                    enabled: root.editable;
+                    shortcut: root.hotkey;
+                    active-dot: root.registered;
+                    recording <=> root.recording;
+                    recorded(key) => { root.record(key); }
                 }
             }
-            ModuleBindingView { vision(v) => { root.vision(v); } editable: root.editable; capture: true; binding: root.binding; pool(k) => { root.pool(k); } target(i) => { root.target(i); } }
+            Divider {}
+            SettingRow {
+                label: I18n.t("截图内快捷键", "Capture shortcuts");
+                details: I18n.t("仅框选后生效，编辑文字时暂停", "Active after selection. Paused while typing.");
+                ActionButton {
+                    label: root.expanded ? I18n.t("收起", "Collapse") : I18n.t("展开", "Expand");
+                    accessible-checkable: true;
+                    accessible-checked: root.expanded;
+                    activated => { root.stop-recording(); root.expanded = !root.expanded; }
+                }
+            }
+            if root.expanded: VerticalLayout {
+                padding-top: 8px;
+                padding-bottom: 10px;
+                HorizontalLayout {
+                    cross-axis-alignment: center;
+                    TabStrip {
+                        for name[i] in [I18n.t("输出", "Output"), I18n.t("标注", "Annotate"), I18n.t("编辑", "Edit")]: SegmentedTab {
+                            compact: true; label: name; selected: root.group == i;
+                            activated => { root.stop-recording(); root.group = i; }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    ActionButton {
+                        enabled: root.editable;
+                        label: I18n.t("全部恢复默认", "Reset all");
+                        activated => { root.stop-recording(); root.reset-overlay(); }
+                    }
+                }
+                for row[i] in root.shortcuts: VerticalLayout {
+                    if row.group == root.group && (!row.style-option || root.styles): SettingRow {
+                        label: row.title;
+                        warning: root.warning-index == i && root.shortcut-warning != "";
+                        details: root.warning-index == i && root.shortcut-warning != "" ? root.shortcut-warning : row.note;
+                        HotkeyRecorder {
+                            enabled: root.editable;
+                            action-name: row.title;
+                            shortcut: row.key;
+                            can-clear: true;
+                            recording-changed(active) => {
+                                if active { root.overlay-recording = i; }
+                                else if root.overlay-recording == i { root.overlay-recording = -1; }
+                            }
+                            recorded(key) => { root.record-overlay(i, key); }
+                        }
+                    }
+                }
+                if root.group == 1: SettingRow {
+                    label: I18n.t("线宽、颜色与表情", "Stroke, color and emoji");
+                    ActionButton {
+                        label: root.styles ? I18n.t("收起样式", "Hide styles") : I18n.t("展开样式", "Show styles");
+                        activated => { root.stop-recording(); root.styles = !root.styles; }
+                    }
+                }
+            }
+            Divider {}
+            SettingRow {
+                label: I18n.t("截图时自动隐藏主窗口", "Hide main window during capture");
+                ToggleSwitch { enabled: root.editable; label: I18n.t("截图时自动隐藏主窗口", "Hide main window during capture"); checked: root.hide-main; toggled(v) => { root.hide(v); } }
+            }
         }
+        ModuleBindingView { vision(v) => { root.vision(v); } editable: root.editable; capture: true; binding: root.binding; pool(k) => { root.pool(k); } target(i) => { root.target(i); } }
     }
 }

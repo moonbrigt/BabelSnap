@@ -232,6 +232,9 @@ pub(crate) fn show(
     focus: bool,
     quitting: &Arc<AtomicBool>,
 ) -> Result<(), slint::PlatformError> {
+    // Winit has no measured size before the first native window. After a hide
+    // Slint retains the user's size and position, even when the HWND is gone.
+    let first_show = cfg!(windows) && window.window().size().width == 0;
     #[cfg(target_os = "windows")]
     if !window.window().is_visible() {
         // Slint retains the last outer position when it destroys a hidden native window.
@@ -251,7 +254,7 @@ pub(crate) fn show(
     if (focus || cfg!(target_os = "windows"))
         && window
             .window()
-            .with_winit_window(|native| prepare_native_window(native, focus, quitting))
+            .with_winit_window(|native| prepare_native_window(native, first_show, focus, quitting))
             .transpose()?
             .is_none()
     {
@@ -262,7 +265,7 @@ pub(crate) fn show(
             if let Some(window) = weak.upgrade()
                 && let Ok(native) = window.window().winit_window().await
                 && window.window().is_visible()
-                && let Err(error) = prepare_native_window(&native, focus, &quitting)
+                && let Err(error) = prepare_native_window(&native, first_show, focus, &quitting)
             {
                 eprintln!("{APP_NAME}: {error}");
                 quit(&quitting);
@@ -275,11 +278,12 @@ pub(crate) fn show(
 
 fn prepare_native_window(
     native: &winit::window::Window,
+    first_show: bool,
     focus: bool,
     quitting: &Arc<AtomicBool>,
 ) -> Result<(), slint::PlatformError> {
     #[cfg(not(windows))]
-    let _ = quitting;
+    let _ = (first_show, quitting);
     if focus && native.is_minimized() == Some(true) {
         native.set_minimized(false);
     }
@@ -298,9 +302,29 @@ fn prepare_native_window(
     #[cfg(target_os = "windows")]
     if let Ok(position) = native.outer_position() {
         let size = native.outer_size();
-        if let Some((x, y)) =
+        let origin = bs_core::IntPoint::new(position.x, position.y);
+        let adjusted = if first_show && let Some(work) = bs_platform::popup_work_area(origin) {
+            // On a high-DPI display even the default *client* size can
+            // fill the work area. Include the measured frame and title bar.
+            let inner = native.inner_size();
+            let available = |outside: u32, inside: u32, limit: i32| {
+                inside
+                    .saturating_sub(outside.saturating_sub(limit.max(1) as u32))
+                    .max(1)
+            };
+            let fit = winit::dpi::PhysicalSize::new(
+                available(size.width, inner.width, work.width),
+                available(size.height, inner.height, work.height),
+            );
+            if fit != inner {
+                let _ = native.request_inner_size(fit);
+            }
+            let target = bs_platform::clamp_to_work_area(origin, size.width, size.height, work);
+            (origin != target).then_some((target.x, target.y))
+        } else {
             bs_platform::clamp_window_position(position.x, position.y, size.width, size.height)
-        {
+        };
+        if let Some((x, y)) = adjusted {
             native.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
         }
     }

@@ -10,37 +10,33 @@ use bs_docs::{
     ImageTranslationResult, ImageTranslationService, InPlaceImageRenderer, MAX_DOCUMENT_JOBS,
 };
 use bs_storage::{ResultExportService, sanitize_result_stem};
-use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
+use slint::{Rgba8Pixel, SharedPixelBuffer};
+use tokio::{
+    sync::{Mutex, mpsc::UnboundedSender},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::controller::{AppError, AppResult, AppService};
 
 pub enum ImageInput {
-    File {
-        path: PathBuf,
-        bytes: Vec<u8>,
-    },
-    Clipboard {
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
-    },
+    File { path: PathBuf, bytes: Arc<Vec<u8>> },
+    Clipboard(SharedPixelBuffer<Rgba8Pixel>),
 }
 
 impl ImageInput {
-    async fn into_bytes(self) -> Result<Vec<u8>, DocsError> {
+    async fn into_bytes(self) -> Result<Arc<Vec<u8>>, DocsError> {
         match self {
             Self::File { bytes, .. } => Ok(bytes),
-            Self::Clipboard {
-                width,
-                height,
-                rgba,
-            } => {
-                tokio::task::spawn_blocking(move || {
-                    InPlaceImageRenderer::encode_rgba(width, height, rgba)
-                })
-                .await?
-            }
+            Self::Clipboard(pixels) => tokio::task::spawn_blocking(move || {
+                InPlaceImageRenderer::encode_rgba_slice(
+                    pixels.width(),
+                    pixels.height(),
+                    pixels.as_bytes(),
+                )
+            })
+            .await?
+            .map(Arc::new),
         }
     }
 }
@@ -124,6 +120,7 @@ pub struct ImageExport {
 #[derive(Default)]
 pub struct IoWork {
     image: Option<Running>,
+    image_lane: Arc<Mutex<()>>,
     pending_submissions: CancellationToken,
     documents: HashMap<i32, Running>,
 }
@@ -132,6 +129,22 @@ struct Running {
     ticket: i32,
     stop: CancellationToken,
     task: JoinHandle<()>,
+}
+
+// Aborting a JoinHandle does not stop a running blocking codec. Keep its slot
+// until that codec returns. Superseded waiters must release their input now.
+async fn run_image<T>(
+    lane: &Mutex<()>,
+    stop: &CancellationToken,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let _exclusive = tokio::select! {
+        biased;
+        () = stop.cancelled() => return None,
+        guard = lane.lock() => guard,
+    };
+    let result = work.await;
+    (!stop.is_cancelled()).then_some(result)
 }
 
 impl IoWork {
@@ -149,29 +162,32 @@ impl IoWork {
                 let token = stop.clone();
                 // Freeze the route before the worker (including clipboard encoding) can yield.
                 let submitted = service.settings.pool_for_translation(ModuleId::IoTranslate);
+                let lane = self.image_lane.clone();
                 let task = tokio::spawn(async move {
                     let stem = match &input {
                         ImageInput::File { path, .. } => path
                             .file_stem()
                             .and_then(|part| part.to_str())
                             .unwrap_or("image"),
-                        ImageInput::Clipboard { .. } => "clipboard",
+                        ImageInput::Clipboard(_) => "clipboard",
                     };
                     let stem = format!("{}_translated", sanitize_result_stem(stem, 36));
-                    let result = async {
+                    let result = run_image(&lane, &token, async {
                         let pool = submitted?;
                         let bytes = input.into_bytes().await?;
                         service
                             .translate_submitted_image(bytes, &request, &pool, &token)
                             .await
-                    }
+                    })
                     .await;
-                    let _ = completed.send(IoUpdate::Image(
-                        ticket,
-                        request.target_language,
-                        stem,
-                        result.map(Box::new),
-                    ));
+                    if let Some(result) = result {
+                        let _ = completed.send(IoUpdate::Image(
+                            ticket,
+                            request.target_language,
+                            stem,
+                            result.map(Box::new),
+                        ));
+                    }
                 });
                 self.image = Some(Running { ticket, stop, task });
             }
@@ -291,7 +307,6 @@ impl IoWork {
     pub(crate) fn cancel_image(&mut self) {
         if let Some(job) = self.image.take() {
             job.stop.cancel();
-            job.task.abort();
         }
     }
 
@@ -309,6 +324,8 @@ impl IoWork {
 
     pub async fn shutdown(&mut self) {
         self.cancel_all();
+        // A cancelled image may still be inside a blocking decode or render.
+        drop(self.image_lane.lock().await);
         for (_, job) in self.documents.drain() {
             let _ = job.task.await;
         }
@@ -325,14 +342,14 @@ impl AppService {
     ) -> impl Future<Output = AppResult<ImageTranslationResult>> {
         let submitted = self.settings.pool_for_translation(ModuleId::IoTranslate);
         async move {
-            self.translate_submitted_image(png_bytes, request, &submitted?, stop)
+            self.translate_submitted_image(Arc::new(png_bytes), request, &submitted?, stop)
                 .await
         }
     }
 
     async fn translate_submitted_image(
         &self,
-        bytes: Vec<u8>,
+        bytes: Arc<Vec<u8>>,
         request: &DocumentRequest,
         submitted: &ModelPoolState,
         stop: &CancellationToken,
@@ -340,7 +357,7 @@ impl AppService {
         let network = self.network()?;
         let service = ImageTranslationService::new(&self.settings, &network.ocr, &network.router);
         Ok(service
-            .translate_submitted(bytes, request, submitted, stop)
+            .translate_workspace(bytes, request, submitted, stop)
             .await?)
     }
 
@@ -438,5 +455,82 @@ impl AppService {
         if let Some(queue) = self.documents.get() {
             queue.cancel(job);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        sync::oneshot,
+        time::{Duration, timeout},
+    };
+
+    #[tokio::test]
+    async fn image_replacements_release_waiters_but_never_overlap_a_running_codec() {
+        let lane = Arc::new(Mutex::new(()));
+        let first = CancellationToken::new();
+        let (started, active) = oneshot::channel();
+        let (release, blocked) = oneshot::channel();
+        let old = tokio::spawn({
+            let lane = lane.clone();
+            let stop = first.clone();
+            async move {
+                run_image(&lane, &stop, async {
+                    tokio::task::spawn_blocking(move || {
+                        started.send(()).unwrap();
+                        blocked.blocking_recv().unwrap();
+                    })
+                    .await
+                    .unwrap()
+                })
+                .await
+            }
+        });
+        active.await.unwrap();
+        first.cancel();
+
+        timeout(Duration::from_secs(5), async {
+            for _ in 0..256 {
+                let stop = CancellationToken::new();
+                let queued = run_image(&lane, &stop, async { panic!("cancelled codec ran") });
+                let cancel = async {
+                    tokio::task::yield_now().await;
+                    stop.cancel();
+                };
+                let (result, ()) = tokio::join!(queued, cancel);
+                assert!(result.is_none());
+            }
+        })
+        .await
+        .unwrap();
+
+        let latest = CancellationToken::new();
+        let job = run_image(&lane, &latest, async { 42 });
+        tokio::pin!(job);
+        tokio::select! {
+            biased;
+            _ = &mut job => panic!("started before old pixels were released"),
+            () = tokio::task::yield_now() => (),
+        }
+        release.send(()).unwrap();
+        assert!(old.await.unwrap().is_none());
+        assert_eq!(job.await, Some(42));
+    }
+
+    #[tokio::test]
+    async fn clipboard_png_preserves_shared_pixels_and_rejects_invalid_lengths() {
+        let rgba = [12u8, 37, 189, 255, 32, 240, 121, 11];
+        let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, 2, 1);
+        let encoded = ImageInput::Clipboard(pixels.clone())
+            .into_bytes()
+            .await
+            .unwrap();
+        assert_eq!(
+            encoded.as_slice(),
+            InPlaceImageRenderer::encode_rgba(2, 1, rgba.to_vec()).unwrap()
+        );
+        assert_eq!(pixels.as_bytes(), rgba);
+        assert!(InPlaceImageRenderer::encode_rgba_slice(2, 1, &rgba[..7]).is_err());
     }
 }

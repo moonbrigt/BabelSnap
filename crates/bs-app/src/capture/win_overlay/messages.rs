@@ -169,7 +169,7 @@ pub(super) fn message_loop(
                     trace.step(Stage::OverlayPointerPaint);
                 }
                 #[cfg(test)]
-                frame_tests::after_paint(hwnd, &s, paint_start, &canvas);
+                frame_tests::after_paint(hwnd, &s, paint_start, &mut canvas);
                 continue;
             }
             WM_CLOSE | REQUEST_CLOSE if is_main => return Ok(None),

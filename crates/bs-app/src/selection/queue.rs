@@ -112,9 +112,21 @@ impl Queue {
         let submitted = service.submitted_text(MODULE, request.model_id.as_deref());
         let queued = selection_diag::Timer::start();
         tokio::spawn(async move {
-            let Ok(_permit) = serial.acquire().await else {
-                queued.finish("worker_queue", "closed");
-                return;
+            // An old request must release its text and route even if a previous
+            // clipboard transaction is still restoring the user's data.
+            let _permit = tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    queued.finish("worker_queue", "cancelled");
+                    return;
+                }
+                permit = serial.acquire() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        queued.finish("worker_queue", "closed");
+                        return;
+                    }
+                }
             };
             if token.is_cancelled() {
                 queued.finish("worker_queue", "cancelled");
@@ -163,6 +175,37 @@ pub(super) async fn await_acquisition(
         }
     }
     worker.await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancelled_requests_release_their_payloads_before_clipboard_restoration_finishes() {
+    let fixture = crate::tests::Fixture::new(false);
+    let mut queue = Queue::default();
+    let restoring = queue.serial.clone().acquire_owned().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let text = "selected text".repeat(1024);
+    for _ in 0..256 {
+        queue.submit(
+            fixture.service.clone(),
+            super::tests::request(Some(&text)),
+            tx.clone(),
+        );
+        tokio::task::yield_now().await;
+    }
+    queue.cancel();
+    drop(tx);
+    // All waiting tasks must have dropped their senders without posting a
+    // result. The active clipboard transaction still owns the serial permit.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("cancelled selections retained until clipboard restoration")
+            .is_none()
+    );
+    assert!(queue.serial.try_acquire().is_err());
+    drop(restoring);
+    queue.drain().await;
 }
 
 async fn run(

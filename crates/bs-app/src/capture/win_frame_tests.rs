@@ -39,7 +39,7 @@ pub(super) fn expect_first_selection(rect: Option<IntRect>) -> Option<IntRect> {
     FIRST_SELECTION.replace(rect)
 }
 
-pub(super) fn after_paint(hwnd: HWND, s: &Editor, paint: Instant, canvas: &Canvas) {
+pub(super) fn after_paint(hwnd: HWND, s: &Editor, paint: Instant, canvas: &mut Canvas) {
     if let Some(expected) = FIRST_SELECTION.take() {
         assert_eq!(s.image.rect, expected);
         assert!(!s.dragging());
@@ -670,6 +670,12 @@ fn dirty_frames_match_the_full_win32_repaint() {
         let mut check = |e: &Editor, step: &str| {
             full.paint_test_frame(reference.dc, e, false);
             dirty.paint_test_frame(actual.dc, e, true);
+            // A later WM_PAINT can expose pixels outside the just-blitted area.
+            // Compare the complete backing surfaces as well as the GDI output.
+            assert!(
+                full.review_frame().rgba == dirty.review_frame().rgba,
+                "backing surface: {step}"
+            );
             let want = reference.pixels().as_chunks::<4>().0;
             let got = actual.pixels().as_chunks::<4>().0;
             assert_ne!(want[0][..3], [0; 3]);
@@ -860,7 +866,7 @@ fn capture_desktop_review() {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/review-067"));
     fs::create_dir_all(&dir).unwrap();
 
-    let save = |name: &str, canvas: &Canvas| {
+    let save = |name: &str, canvas: &mut Canvas| {
         assert_eq!(unsafe { DwmFlush() }, 0);
         let screenshot = PlatformBundle.capture_region_rgba(desktop).unwrap();
         let expected = canvas.review_frame();
@@ -890,7 +896,7 @@ fn capture_desktop_review() {
             canvas.verify_exposure(window.0).unwrap();
         }
     }
-    save("01-fast-hover-magnifier.png", &canvas);
+    save("01-fast-hover-magnifier.png", &mut canvas);
 
     e.drag = Some(Drag::New(IntPoint::new(225, 122)));
     for (x, y, expose) in [(430, 310, true), (1000, 515, false), (945, 468, false)] {
@@ -902,7 +908,7 @@ fn capture_desktop_review() {
     }
     e.drag = None;
     assert!(!canvas.paint(window.0, &e).unwrap());
-    save("02-fast-drag-toolbar.png", &canvas);
+    save("02-fast-drag-toolbar.png", &mut canvas);
 }
 
 #[test]

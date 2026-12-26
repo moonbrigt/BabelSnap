@@ -20,6 +20,11 @@ pub struct InPlaceImageRenderer;
 
 impl InPlaceImageRenderer {
     pub fn encode_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Vec<u8>, DocsError> {
+        Self::encode_rgba_slice(width, height, &rgba)
+    }
+
+    /// Encode shared clipboard pixels without first allocating a second RGBA image.
+    pub fn encode_rgba_slice(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, DocsError> {
         if width == 0
             || height == 0
             || width > 16384
@@ -29,9 +34,7 @@ impl InPlaceImageRenderer {
         {
             return Err(bs_core::CoreError::InvalidImageSize.into());
         }
-        let image =
-            RgbaImage::from_raw(width, height, rgba).ok_or(bs_core::CoreError::InvalidImageSize)?;
-        Ok(encode(image)?.png_bytes)
+        encode_pixels(width, height, rgba)
     }
 
     pub fn resize_preview_rgba(
@@ -144,17 +147,21 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<RgbaImage, DocsError> {
     Ok(reader.decode()?.into_rgba8())
 }
 
-pub(crate) fn encode(image: RgbaImage) -> Result<RenderedImage, DocsError> {
-    let (width, height) = image.dimensions();
+fn encode_pixels(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, DocsError> {
     let mut png_bytes = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png_bytes).write_image(
-        image.as_raw(),
+        rgba,
         width,
         height,
         image::ExtendedColorType::Rgba8,
     )?;
+    Ok(png_bytes)
+}
+
+pub(crate) fn encode(image: RgbaImage) -> Result<RenderedImage, DocsError> {
+    let (width, height) = image.dimensions();
     Ok(RenderedImage {
-        png_bytes,
+        png_bytes: encode_pixels(width, height, image.as_raw())?,
         width,
         height,
         rgba_bytes: image.into_raw(),

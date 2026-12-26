@@ -64,8 +64,9 @@ impl<'a> FrameView<'a> {
         } else {
             (p[2], p[0])
         };
-        let gray = (77 * u32::from(r) + 150 * u32::from(p[1]) + 29 * u32::from(b) + 128) >> 8;
-        ((gray * u32::from(p[3]) + 127) / 255) as u8
+        // Both numerators fit u16 (65408 and 65152 at full white).
+        let gray = (77 * u16::from(r) + 150 * u16::from(p[1]) + 29 * u16::from(b) + 128) >> 8;
+        ((gray * u16::from(p[3]) + 127) / 255) as u8
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -89,17 +90,19 @@ fn votes(active: usize) -> usize {
 }
 #[derive(Default)]
 struct Totals {
-    n: f64,
-    a: f64,
-    b: f64,
-    aa: f64,
-    bb: f64,
-    ab: f64,
+    n: i64,
+    a: i64,
+    b: i64,
+    aa: i64,
+    bb: i64,
+    ab: i64,
 }
 impl Totals {
+    // Raw gradients are bounded by 255 and projected edges by 3060.
+    // All products and sums in both sampling grids are exact integers.
     fn add(&mut self, p: i32, q: i32) {
-        let (a, b) = (f64::from(p), f64::from(q));
-        self.n += 1.;
+        let (a, b) = (i64::from(p), i64::from(q));
+        self.n += 1;
         self.a += a;
         self.b += b;
         self.aa += a * a;
@@ -107,11 +110,11 @@ impl Totals {
         self.ab += a * b;
     }
     fn centered(&self) -> [f64; 3] {
-        let n = self.n.max(1.);
+        let (n, a, b) = (self.n.max(1) as f64, self.a as f64, self.b as f64);
         [
-            self.aa - self.a * self.a / n,
-            self.bb - self.b * self.b / n,
-            self.ab - self.a * self.b / n,
+            self.aa as f64 - a * a / n,
+            self.bb as f64 - b * b / n,
+            self.ab as f64 - a * b / n,
         ]
     }
     fn correlation(&self) -> f64 {
@@ -251,7 +254,7 @@ impl Pair<'_> {
         for y in 0..4 {
             for x in 0..4 {
                 let (cols, rows) = (cell(&self.span, x), cell(body, y));
-                let score = self.score(&cols, &rows, 0, 0, (24, 24));
+                let score = self.score::<24>(&cols, &rows, 0, 0, 24);
                 if score.is_some_and(|s| {
                     !s.smooth && s.correlation >= 0.985 && s.error <= 8. && s.inliers >= 0.95
                 }) {
@@ -382,20 +385,26 @@ impl Pair<'_> {
         }
         rows
     }
-    fn score(
+    fn score<const COLUMNS: usize>(
         &self,
         band: &Range<usize>,
         body: &Range<usize>,
         dy: i32,
         dx: i32,
-        limits: (usize, usize),
+        row_limit: usize,
     ) -> Option<Score> {
         let rows = body.len().checked_sub(dy.unsigned_abs() as usize + 1)?;
         let cols = band.len().checked_sub(dx.unsigned_abs() as usize)?;
         if rows == 0 || cols == 0 {
             return None;
         }
-        let (nr, nc) = (rows.min(limits.0), cols.min(limits.1));
+        let (nr, nc) = (rows.min(row_limit), cols.min(COLUMNS));
+        // All sampled rows in this band use the same columns.
+        let mut offsets = [0; COLUMNS];
+        let offsets = &mut offsets[..nc];
+        for (i, offset) in offsets.iter_mut().enumerate() {
+            *offset = sample(i, nc, cols);
+        }
         let mut vertical = Totals::default();
         let mut horizontal = Totals::default();
         let (mut textured, mut error, mut inliers) = (0, 0, 0);
@@ -404,8 +413,7 @@ impl Pair<'_> {
             let a = (y + dy.max(0) as usize) * self.w + band.start + dx.max(0) as usize;
             let b = (y + (-dy).max(0) as usize) * self.w + band.start + (-dx).max(0) as usize;
             let mut energy = 0;
-            for col in 0..nc {
-                let x = sample(col, nc, cols);
+            for &x in offsets.iter() {
                 let (p, q) = (i32::from(self.a[a + x]), i32::from(self.b[b + x]));
                 let (v, w) = (
                     i32::from(self.a[a + x + self.w]) - p,
@@ -474,7 +482,7 @@ impl Pair<'_> {
         // even isolated one-row features can nominate an integer offset.
         let mut coarse = vec![f64::NEG_INFINITY; 2 * max as usize + 1];
         if max > 256 {
-            let mut candidates = Vec::new();
+            let mut candidates = Vec::with_capacity(coarse.len().div_ceil(4));
             for start in (-max..=max).step_by(4) {
                 let cost = (start..=(start + 3).min(max))
                     .map(|dy| {
@@ -496,7 +504,10 @@ impl Pair<'_> {
             let limit = candidates.select_nth_unstable(15).1.0;
             for (_, start) in candidates.into_iter().filter(|(cost, _)| *cost <= limit) {
                 for dy in (start - 2).max(-max)..=(start + 5).min(max) {
-                    coarse[(dy + max) as usize] = correlation(dy);
+                    let value = &mut coarse[(dy + max) as usize];
+                    if !value.is_finite() {
+                        *value = correlation(dy);
+                    }
                 }
             }
         } else {
@@ -524,9 +535,9 @@ impl Pair<'_> {
                 if score.is_finite()
                     && (max <= 256
                         || !self
-                            .score(band, body, dy, 0, (16, 12))
+                            .score::<12>(band, body, dy, 0, 16)
                             .is_some_and(|s| s.correlation < 0.3 && s.error > 16.))
-                    && let Some(s) = self.score(band, body, dy, 0, (72, 48))
+                    && let Some(s) = self.score::<48>(band, body, dy, 0, 72)
                 {
                     refined.push((dy, s))
                 }
@@ -627,14 +638,14 @@ impl Pair<'_> {
             if dy.abs_diff(other) > 1 {
                 continue;
             }
-            if let Some(s) = self.score(&band, body, dy, 0, (96, 64))
+            if let Some(s) = self.score::<64>(&band, body, dy, 0, 96)
                 && s.reliable()
             {
                 verified += 1;
                 sum += s.correlation;
                 if s.error >= 0.75
                     && [-2, -1, 1, 2].into_iter().any(|dx| {
-                        self.score(&band, body, dy, dx, (96, 64))
+                        self.score::<64>(&band, body, dy, dx, 96)
                             .is_some_and(|v| v.reliable() && v.error + 0.65 < s.error * 0.63)
                     })
                 {
@@ -653,7 +664,7 @@ impl Pair<'_> {
             .all(|band| {
                 band.len() >= 16
                     && self
-                        .score(&band, body, dy as i32, 0, (96, 96))
+                        .score::<96>(&band, body, dy as i32, 0, 96)
                         .is_some_and(|s| !s.smooth && s.correlation >= 0.92 && s.error <= 16.)
                     && (body.start..body.end - dy - 1)
                         .filter(|&y| {
@@ -1489,5 +1500,25 @@ impl ScrollMatcher {
             },
             Some(body),
         ))
+    }
+}
+
+#[test]
+fn weighted_luma_matches_wide_precision_with_both_channel_orders_and_alpha() {
+    for c in 0..=255u8 {
+        for (r, g, b) in [(c, c, c), (c, 255, 0), (0, c, 255), (255, 0, c)] {
+            let luma = (77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b) + 128) >> 8;
+            for a in [0, 1, 32, 127, 128, 254, 255] {
+                let expected = ((luma * u32::from(a) + 127) / 255) as u8;
+                let pixel = [r, g, b, a];
+                let rgba = FrameView::rgba(1, 1, &pixel);
+                assert_eq!(rgba.gray(&pixel), expected);
+                let bgra = FrameView {
+                    format: PixelFormat::Bgra,
+                    ..rgba
+                };
+                assert_eq!(bgra.gray(&[b, g, r, a]), expected);
+            }
+        }
     }
 }

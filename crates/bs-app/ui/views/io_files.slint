@@ -59,65 +59,54 @@ export component PathChooser inherits PopupWindow {
     } }
 }
 
-component PasteButton inherits ActionButton {
-    width: 220px;
-    large: true;
-    label: I18n.t("粘贴图片", "Paste image") + "  Ctrl+V";
-    leading-inset: 35px;
-    Path {
-        x: (parent.width - caption-measure.preferred-width - 24px) / 2;
-        y: (parent.height - self.height) / 2;
-        width: 16px; height: 16px; viewbox-width: 24; viewbox-height: 24;
-        stroke: Palette.ink; stroke-width: 1.8px;
-        commands: "M8 5 H5 V21 H19 V5 H16 M9 3 H15 V7 H9 Z M8 11 H16 M8 15 H14";
-    }
-    caption-measure := Text { visible: false; text: root.label; font-size: Metrics.body-type; font-weight: 500; }
-}
-
-component DropCard inherits Card {
+component DropCard inherits Rectangle {
     in property <bool> for-image;
     vertical-stretch: 1;
-    min-height: 240px;
+    min-height: 222px;
+    border-radius: Metrics.r-lg;
+    background: area.has-hover ? Palette.sidebar : Palette.shell;
     function browse() {
         if root.for-image { IoFiles.pick-image(); } else { IoFiles.pick-document(); }
     }
-    HorizontalLayout {
-        padding: 10px;
-        Rectangle {
-            horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
-            border-radius: 8px;
-            background: area.has-hover ? Palette.canvas : Palette.paper;
-            VerticalLayout {
-                alignment: center; spacing: 8px;
-                HorizontalLayout { alignment: center;
-                    Path { width: 64px; height: 52px; viewbox-width: 76; viewbox-height: 60;
-                        fill: Palette.canvas; stroke: Palette.muted; stroke-width: 1.8px;
-                        commands: "M23 47 H18 C10 47 5 41 5 34 C5 27 10 21 17 20 C19 10 27 5 37 5 C47 5 55 11 58 21 C66 21 71 27 71 34 C71 42 65 47 57 47 H51 M38 52 V25 M28 35 L38 25 L48 35";
-                    }
-                }
-                Text { text: root.for-image ? I18n.t("拖放图片", "Drag and drop") : I18n.t("拖放文档", "Drag and drop");
-                    color: Palette.ink; font-size: 18px; font-weight: 700; horizontal-alignment: center; }
-                Hint { text: root.for-image ? I18n.t("将图片拖放到此处，或点击浏览", "Drop an image here, or click to browse")
-                    : I18n.t("将文档拖放到此处，或点击浏览", "Drop a document here, or click to browse");
-                    horizontal-alignment: center; }
+    area := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.browse(); }
+    }
+    VerticalLayout {
+        alignment: center;
+        padding: 14px;
+        spacing: 10px;
+        HorizontalLayout {
+            alignment: center;
+            Path {
+                width: 48px; height: 48px; viewbox-width: 48; viewbox-height: 48;
+                stroke: Palette.tool-ink; stroke-width: 1.8px; fill: Palette.paper;
+                commands: root.for-image
+                    ? "M9 7H39Q44 7 44 12V36Q44 41 39 41H9Q4 41 4 36V12Q4 7 9 7Z M4 32L15 21L24 30L32 22L44 34 M29 15A3 3 0 1 1 35 15A3 3 0 1 1 29 15Z"
+                    : "M13 3H28L39 14V40Q39 45 34 45H13Q8 45 8 40V8Q8 3 13 3Z M28 3V14H39 M15 22H32 M15 28H32 M15 34H25";
             }
-            area := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.browse(); } }
         }
-        Rectangle { width: 1px; Rectangle { y: parent.height * 0.12; height: parent.height * 0.76; background: Palette.line; } }
-        right := Rectangle {
-            horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
-            VerticalLayout {
-                alignment: center; padding-left: 8px; padding-right: 8px; spacing: 10px;
-                Hint { text: I18n.t("或选择一个文件", "Or choose a file"); horizontal-alignment: center; }
-                HorizontalLayout { alignment: center;
-                    ActionButton { width: 220px; large: true; primary: true; label: I18n.t("浏览文件", "Browse files"); activated => { root.browse(); } }
-                }
-                if root.for-image: HorizontalLayout { alignment: center;
-                    PasteButton { activated => { IoFiles.paste-image(); } }
-                }
-                Hint { min-width: 0px; text: root.for-image ? I18n.t("支持 .jpg、.jpeg、.png、.webp、.bmp（上限 20 MiB）", "JPG, JPEG, PNG, WebP or BMP (up to 20 MiB)")
-                    : I18n.t("支持的文件类型：.docx、.pptx、.xlsx、.pdf（单个上限 50 MiB）", "Supported file types: .docx, .pptx, .xlsx, .pdf (50 MiB per file)");
-                    font-size: 12px; horizontal-alignment: center; }
+        Text {
+            text: root.for-image ? I18n.t("拖入图片", "Drop an image here") : I18n.t("拖入文档", "Drop documents here");
+            color: Palette.ink; font-size: 19px; font-weight: 600; horizontal-alignment: center;
+        }
+        Hint {
+            text: root.for-image ? I18n.t("JPG、JPEG、PNG、WebP、BMP  ·  最大 20 MiB", "JPG, JPEG, PNG, WebP, BMP  ·  Up to 20 MiB")
+                : I18n.t("DOCX、PPTX、XLSX、PDF  ·  每个文件最大 50 MiB", "DOCX, PPTX, XLSX, PDF  ·  Up to 50 MiB each");
+            horizontal-alignment: center;
+        }
+        HorizontalLayout {
+            padding-top: 10px;
+            alignment: center; spacing: 10px;
+            ActionButton {
+                preferred-width: max(124px, self.min-width); large: true; primary: true;
+                label: root.for-image ? I18n.t("选择图片", "Choose image") : I18n.t("选择文档", "Choose document");
+                activated => { root.browse(); }
+            }
+            if root.for-image: ActionButton {
+                large: true;
+                label: I18n.t("粘贴图片", "Paste image") + "   Ctrl+V";
+                activated => { IoFiles.paste-image(); }
             }
         }
     }

@@ -1,5 +1,44 @@
 import { ActiveBindingInfo, PoolKind } from "../types.slint";
-import { TabStrip, SegmentedTab, ChoiceField, I18n, SettingCard, SettingRow, Badge, ActionButton, Divider } from "../theme.slint";
+import { TabStrip, SegmentedTab, ChoiceField, I18n, Palette, Metrics, Hint, SettingCard, SettingRow, ActionButton, Divider } from "../theme.slint";
+
+// The processing location must remain visible
+// even when the service name has to be shortened in a narrow window.
+export component ModelBindingRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> scope;
+    in property <string> name;
+    in property <bool> confirm;
+    in property <bool> enabled;
+    in property <string> action-label: I18n.t("更换", "Switch");
+    callback change();
+    spacing: 8px;
+    cross-axis-alignment: center;
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    VerticalLayout {
+        horizontal-stretch: 1; spacing: 2px;
+        Text {
+            text: root.title + (root.scope == "" || root.scope == root.name || root.confirm ? "" : " · " + root.scope);
+            font-size: Metrics.body-type; font-weight: 500;
+            color: Palette.ink;
+        }
+        Hint {
+            min-width: 0px;
+            text: root.confirm ? I18n.t("待确认", "Needs confirmation")
+                : root.name == "" ? I18n.t("未绑定", "Unassigned") : root.name;
+            wrap: no-wrap; overflow: elide;
+            color: root.confirm ? Palette.warning : Palette.muted;
+        }
+    }
+    ActionButton {
+        label: root.confirm ? I18n.t("重新确认", "Reconfirm") : root.action-label;
+        accessible-label: self.label + " · " + root.title;
+        accessible-description: root.confirm ? I18n.t("待确认", "Needs confirmation")
+            : root.scope + " " + root.name;
+        enabled: root.enabled;
+        activated => { root.change(); }
+    }
+}
 
 export component ModuleBindingView inherits SettingCard {
     in property <bool> capture;
@@ -31,32 +70,31 @@ export component ModuleBindingView inherits SettingCard {
         }
     }
     if root.capture: Divider {}
-    SettingRow {
-        label: root.binding.vision ? I18n.t("视觉翻译模型", "Vision model") : I18n.t("翻译模型", "Translation model");
-        details: root.binding.scope;
-        Badge {
-            max-width: 300px;
-            label: root.binding.unconfirmed ? I18n.t("待确认", "Needs confirmation")
-                : root.binding.translation == "" ? I18n.t("未绑定", "Unassigned") : root.binding.translation;
-        }
-        ActionButton {
-            enabled: root.editable;
-            label: root.binding.unconfirmed ? I18n.t("重新确认", "Reconfirm")
-                : root.binding.translation == "" ? I18n.t("选择模型", "Choose model") : I18n.t("更换模型", "Switch model");
-            activated => { root.pool(PoolKind.translation); }
-        }
+    ModelBindingRow {
+        min-height: Metrics.row-h;
+        title: root.binding.vision ? I18n.t("视觉翻译模型", "Vision model") : I18n.t("翻译模型", "Translation model");
+        scope: root.binding.scope;
+        name: root.binding.translation;
+        confirm: root.binding.unconfirmed;
+        enabled: root.editable;
+        action-label: root.binding.translation == "" ? I18n.t("选择模型", "Choose model") : I18n.t("更换模型", "Switch model");
+        change => { root.pool(PoolKind.translation); }
     }
     if root.capture: Divider {}
-    if root.capture: SettingRow {
-        label: root.binding.vision ? I18n.t("仅提取文字时使用", "Text extraction only") : I18n.t("OCR 模型", "OCR model");
-        details: root.binding.ocr-scope == root.binding.ocr ? "" : root.binding.ocr-scope;
-        Badge { max-width: 300px; label: root.binding.ocr == "" ? I18n.t("未绑定", "Unassigned") : root.binding.ocr; }
-        ActionButton { enabled: root.editable; label: I18n.t("更换 OCR", "Switch OCR"); activated => { root.pool(PoolKind.ocr); } }
+    if root.capture: ModelBindingRow {
+        min-height: Metrics.row-h;
+        title: root.binding.vision ? I18n.t("仅提取文字时使用", "Text extraction only") : I18n.t("OCR 模型", "OCR model");
+        scope: root.binding.ocr-scope;
+        name: root.binding.ocr;
+        enabled: root.editable;
+        action-label: I18n.t("更换 OCR", "Switch OCR");
+        change => { root.pool(PoolKind.ocr); }
     }
     Divider {}
     SettingRow {
         label: I18n.t("目标语言", "Target language");
         details: root.binding.language-note;
+        warning: root.binding.language-note != "";
         ChoiceField {
             enabled: root.editable;
             width: 156px;

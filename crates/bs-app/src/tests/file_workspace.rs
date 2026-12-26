@@ -98,7 +98,7 @@ fn replacement_ignores_old_image_replies_and_documents_wait_for_submit() {
     std::fs::write(&first_path, b"replaced on disk").unwrap();
     files.invoke_translate_image();
     assert!(
-        matches!(rx.try_recv(), Ok(Command::Io(IoCommand::TranslateImage(_, ImageInput::File { bytes, .. }, _))) if bytes == png)
+        matches!(rx.try_recv(), Ok(Command::Io(IoCommand::TranslateImage(_, ImageInput::File { bytes, .. }, _))) if *bytes == png && std::sync::Arc::strong_count(&bytes) == 2)
     );
     assert_eq!(files.get_original_image().size().width, 2);
     files.invoke_choose_path(next_path.to_str().unwrap().into(), true);
@@ -121,7 +121,8 @@ fn replacement_ignores_old_image_replies_and_documents_wait_for_submit() {
         Ok(Command::Io(IoCommand::CancelImage))
     ));
     assert!(
-        matches!(rx.try_recv(), Ok(Command::Io(IoCommand::TranslateImage(_, ImageInput::Clipboard {width: 1, height: 1, rgba}, _))) if rgba == [255; 4])
+        matches!(rx.try_recv(), Ok(Command::Io(IoCommand::TranslateImage(_, ImageInput::Clipboard(pixels), _)))
+            if (pixels.width(), pixels.height()) == (1, 1) && pixels.as_bytes() == [255; 4])
     );
     // Cancel while the paste is in flight. Late results must not erase the original.
     files.invoke_translate_image();
@@ -781,6 +782,12 @@ fn queued_resize_cannot_overwrite_a_switched_cleared_or_replaced_frame() {
     files.invoke_paste_image();
     old();
     assert_eq!(files.get_fitted_preview().size().width, 0);
+    let obsolete = resize();
+    let current = resize();
+    obsolete();
+    assert_eq!(files.get_fitted_preview().size().width, 0);
+    current();
+    assert_eq!(files.get_fitted_preview().size().width, 4);
     resize()();
     assert_eq!(files.get_fitted_preview().size().width, 4);
 }

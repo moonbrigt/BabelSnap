@@ -75,7 +75,7 @@ component ModelRow inherits Rectangle {
                 activated => { root.explain(root.item.name + " · " + root.item.reason); }
             }
             if root.offer-download: ActionButton {
-                label: root.item.reason != "" ? I18n.t("补齐基础包", "Install base") : I18n.t("下载", "Download");
+                label: root.item.needs-base ? I18n.t("补齐基础包", "Install base") : I18n.t("下载", "Download");
                 enabled: !root.waiting && !root.download-busy;
                 accessible-description: root.item.name + " " + root.item.summary + " " + root.item.reason;
                 activated => { root.download(root.item.id); }

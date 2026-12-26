@@ -19,7 +19,7 @@ fn text_at(
 ) {
     let w = p.width(text, size);
     p.text(
-        pm,
+        &mut pm.as_mut(),
         IntRect::new(x, y, w, size.ceil() as i32 + 3),
         text,
         size,
@@ -46,9 +46,24 @@ fn desktop(p: &mut OverlayPainter) -> Pixmap {
         }
     }
     let rect = IntRect::new;
-    box_fill(&mut pm, rect(74, 48, 1132, 616), 14., [248, 250, 252, 255]);
-    box_fill(&mut pm, rect(74, 88, 196, 574), 0., [234, 240, 245, 255]);
-    box_fill(&mut pm, rect(270, 88, 935, 574), 0., [255, 255, 255, 255]);
+    box_fill(
+        &mut pm.as_mut(),
+        rect(74, 48, 1132, 616),
+        14.,
+        [248, 250, 252, 255],
+    );
+    box_fill(
+        &mut pm.as_mut(),
+        rect(74, 88, 196, 574),
+        0.,
+        [234, 240, 245, 255],
+    );
+    box_fill(
+        &mut pm.as_mut(),
+        rect(270, 88, 935, 574),
+        0.,
+        [255, 255, 255, 255],
+    );
     for (i, c) in [
         [230, 118, 108, 255],
         [234, 184, 89, 255],
@@ -57,7 +72,7 @@ fn desktop(p: &mut OverlayPainter) -> Pixmap {
     .into_iter()
     .enumerate()
     {
-        dot(&mut pm, 95. + i as f32 * 17., 68., 5., c);
+        dot(&mut pm.as_mut(), 95. + i as f32 * 17., 68., 5., c);
     }
     text_at(
         p,
@@ -86,7 +101,7 @@ fn desktop(p: &mut OverlayPainter) -> Pixmap {
     {
         if i == 5 {
             box_fill(
-                &mut pm,
+                &mut pm.as_mut(),
                 rect(80, 151 + i as i32 * 30, 184, 28),
                 4.,
                 [211, 227, 240, 255],
@@ -96,7 +111,7 @@ fn desktop(p: &mut OverlayPainter) -> Pixmap {
     }
     text_at(p, &mut pm, 296, 104, "renderer.rs", 18., blue);
     text_at(p, &mut pm, 461, 104, "geometry.rs", 17., muted);
-    box_fill(&mut pm, rect(284, 133, 120, 2), 0., blue);
+    box_fill(&mut pm.as_mut(), rect(284, 133, 120, 2), 0., blue);
     text_at(
         p,
         &mut pm,
@@ -134,7 +149,12 @@ fn desktop(p: &mut OverlayPainter) -> Pixmap {
         text_at(p, &mut pm, 300, y, &format!("{:02}", i + 1), 15., muted);
         text_at(p, &mut pm, 351, y, line, 19., c);
     }
-    box_fill(&mut pm, rect(75, 630, 1130, 30), 0., [229, 237, 243, 255]);
+    box_fill(
+        &mut pm.as_mut(),
+        rect(75, 630, 1130, 30),
+        0.,
+        [229, 237, 243, 255],
+    );
     text_at(p, &mut pm, 96, 637, "v2-rust-cross-platform", 14., slate);
     text_at(
         p,
@@ -193,7 +213,9 @@ fn export_review_m45_pngs() {
     if std::env::var("BABELSNAP_EXPORT_REVIEW_PNG").as_deref() != Ok("1") {
         return;
     }
-    let dest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/review-m45");
+    let dest = std::env::var_os("BABELSNAP_CAPTURE_PREVIEW_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/review-m45"));
     fs::create_dir_all(&dest).unwrap();
     let mut painter = OverlayPainter::default();
     let original = desktop(&mut painter);
@@ -288,7 +310,7 @@ fn export_review_m45_pngs() {
                     IntRect::new(region.x, region.y, 2, region.height),
                     IntRect::new(region.right() - 2, region.y, 2, region.height),
                 ] {
-                    box_fill(&mut pm, r, 0., ACCENT);
+                    box_fill(&mut pm.as_mut(), r, 0., ACCENT);
                 }
                 let bar = ScrollBar::new(region, screen, scale);
                 let layer = bar
@@ -309,8 +331,18 @@ fn export_review_m45_pngs() {
                     // The system draws IDC_CROSS in the live window.
                     let (x, y) = (pointer.x, pointer.y);
                     for (w, c) in [(3, [255, 255, 255, 255]), (1, [32, 38, 42, 255])] {
-                        box_fill(&mut pm, IntRect::new(x - 9, y - w / 2, 19, w), 0., c);
-                        box_fill(&mut pm, IntRect::new(x - w / 2, y - 9, w, 19), 0., c);
+                        box_fill(
+                            &mut pm.as_mut(),
+                            IntRect::new(x - 9, y - w / 2, 19, w),
+                            0.,
+                            c,
+                        );
+                        box_fill(
+                            &mut pm.as_mut(),
+                            IntRect::new(x - w / 2, y - 9, w, 19),
+                            0.,
+                            c,
+                        );
                     }
                 }
             }
@@ -609,7 +641,7 @@ fn capture_chrome_preserves_semantic_ink_and_transparent_label_spacing() {
         // Check every foreground sample against the actual system-font mask.
         let mut mask = Pixmap::new(w as u32, 18).unwrap();
         painter.text(
-            &mut mask,
+            &mut mask.as_mut(),
             IntRect::new(0, 0, w, 18),
             "530 × 220",
             13.,
@@ -637,8 +669,13 @@ fn floating_card_shadow_fades_into_white_and_its_edge_reads_on_black() {
     let face = IntRect::new(25, 20, 125, 41);
     let mut pm = Pixmap::new(175, 85).unwrap();
     for background in [PAPER, [0, 0, 0, 255]] {
-        box_fill(&mut pm, IntRect::new(0, 0, 175, 85), 0., background);
-        paint::card(&mut pm, face, 1., 6.);
+        box_fill(
+            &mut pm.as_mut(),
+            IntRect::new(0, 0, 175, 85),
+            0.,
+            background,
+        );
+        paint::card(&mut pm.as_mut(), face, 1., 6.);
         let red = |y| pm.pixel(85, y).unwrap().red();
         assert_eq!(red(38), 255);
         assert_eq!(red(84), background[0]);

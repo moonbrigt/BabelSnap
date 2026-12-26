@@ -1,6 +1,5 @@
-import { ScrollView } from "std-widgets.slint";
 import { GeneralState } from "../types.slint";
-import { ChoiceField, SettingInput, I18n, Metrics, SettingCard, SettingRow, RowLabel, TabStrip, SegmentedTab, ActionButton, ToggleSwitch, Divider, PageHeader, Hint } from "../theme.slint";
+import { ChoiceField, SettingInput, I18n, Metrics, SettingsPane, SettingCard, SettingRow, RowLabel, TabStrip, SegmentedTab, ActionButton, ToggleSwitch, Divider, PageHeader, Hint } from "../theme.slint";
 
 export component GeneralView inherits VerticalLayout {
     in property <GeneralState> settings;
@@ -21,105 +20,100 @@ export component GeneralView inherits VerticalLayout {
     spacing: Metrics.group-gap;
 
     PageHeader { title: I18n.t("通用设置", "General settings"); }
-    ScrollView {
-        vertical-stretch: 1;
-        VerticalLayout {
-            spacing: Metrics.group-gap;
-            alignment: start;
-            SettingCard {
-                title: I18n.t("界面与行为", "Interface and behavior");
-                SettingRow {
-                    label: I18n.t("界面语言", "Interface language");
-                    TabStrip {
-                        SegmentedTab { label: "简体中文"; selected: !I18n.english; activated => { root.language(false); } }
-                        SegmentedTab { label: "English"; selected: I18n.english; activated => { root.language(true); } }
-                    }
+    SettingsPane {
+        SettingCard {
+            title: I18n.t("界面与行为", "Interface and behavior");
+            SettingRow {
+                label: I18n.t("界面语言", "Interface language");
+                TabStrip {
+                    SegmentedTab { label: "简体中文"; selected: !I18n.english; activated => { root.language(false); } }
+                    SegmentedTab { label: "English"; selected: I18n.english; activated => { root.language(true); } }
                 }
-                Divider {}
-                SettingRow {
+            }
+            Divider {}
+            SettingRow {
+                label: I18n.t("开机自启", "Start on login");
+                details: root.isolated ? I18n.t("隔离模式不会更改系统自启。", "Isolated mode leaves system startup unchanged.")
+                    : I18n.t("登录系统时启动 BabelSnap。", "Launch BabelSnap when you sign in.");
+                ToggleSwitch {
                     label: I18n.t("开机自启", "Start on login");
-                    details: root.isolated ? I18n.t("隔离模式不会更改系统自启。", "Isolated mode leaves system startup unchanged.")
-                        : I18n.t("登录系统时启动 BabelSnap。", "Launch BabelSnap when you sign in.");
-                    ToggleSwitch {
-                        label: I18n.t("开机自启", "Start on login");
-                        checked: root.settings.start-on-login;
-                        toggled(value) => { root.start-on-login(value); }
-                    }
+                    checked: root.settings.start-on-login;
+                    toggled(value) => { root.start-on-login(value); }
                 }
-                Divider {}
-                SettingRow {
+            }
+            Divider {}
+            SettingRow {
+                label: I18n.t("关闭窗口时保留在托盘", "Keep running in the tray on close");
+                details: I18n.t("关闭主窗口后仍可使用全局快捷键。", "Global shortcuts stay available after the window closes.");
+                ToggleSwitch {
                     label: I18n.t("关闭窗口时保留在托盘", "Keep running in the tray on close");
-                    details: I18n.t("关闭主窗口后仍可使用全局快捷键。", "Global shortcuts stay available after the window closes.");
-                    ToggleSwitch {
-                        label: I18n.t("关闭窗口时保留在托盘", "Keep running in the tray on close");
-                        checked: root.settings.close-to-tray;
-                        toggled(value) => { root.close-to-tray(value); }
-                    }
+                    checked: root.settings.close-to-tray;
+                    toggled(value) => { root.close-to-tray(value); }
                 }
-                Divider {}
-                SettingRow {
+            }
+            Divider {}
+            SettingRow {
+                label: I18n.t("自动检查更新", "Check for updates automatically");
+                details: I18n.t("启动后静默检查新版本并在左下角提示", "Check silently after launch and show new versions in the sidebar.");
+                ToggleSwitch {
                     label: I18n.t("自动检查更新", "Check for updates automatically");
-                    details: I18n.t("启动后静默检查新版本并在左下角提示", "Check silently after launch and show new versions in the sidebar.");
-                    ToggleSwitch {
-                        label: I18n.t("自动检查更新", "Check for updates automatically");
-                        checked: root.settings.auto-check-updates;
-                        toggled(value) => { root.auto-check-updates(value); }
-                    }
+                    checked: root.settings.auto-check-updates;
+                    toggled(value) => { root.auto-check-updates(value); }
                 }
             }
-            SettingCard {
-                title: I18n.t("文件与历史", "Files and history");
-                RowLabel { text: I18n.t("结果目录", "Results folder"); }
-                HorizontalLayout {
-                    spacing: 8px; min-height: Metrics.row-h;
-                    cross-axis-alignment: center;
-                    SettingInput {
-                        placeholder-text: I18n.t("输入绝对路径", "Enter an absolute path");
-                        horizontal-stretch: 1;
-                        text <=> root.results-draft;
-                        field-label: I18n.t("结果目录", "Results folder");
-                        accepted(text) => { root.save-directory(text); }
-                    }
-                    ActionButton {
-                        large: true; label: I18n.t("应用", "Apply");
-                        enabled: root.results-draft != root.settings.results-directory;
-                        activated => { root.save-directory(root.results-draft); }
-                    }
-                    ActionButton { large: true; label: I18n.t("打开目录", "Open folder"); activated => { root.open-directory(); } }
-                }
-                Divider {}
-                SettingRow {
-                    label: I18n.t("历史保留期", "History retention");
-                    details: I18n.t("关闭后暂停记录，已保存的条目会保留。", "Off stops recording and keeps existing entries.");
-                    picker := ChoiceField {
-                        width: 156px;
-                        field-label: I18n.t("历史保留期", "History retention");
-                        model: I18n.retention;
-                        index: root.settings.retention;
-                        chosen(i) => { root.retention(i); }
-                    }
-                }
-            }
-            SettingCard {
-                title: I18n.t("运行状态", "Runtime");
-                SettingRow {
-                    label: root.model-loaded ? I18n.t("本地模型已加载", "Local model loaded")
-                        : I18n.t("本地模型未加载", "Local model unloaded");
-                    details: root.architecture + "  ·  " + (root.isolated ? I18n.t("隔离模式", "Isolated") : I18n.t("标准模式", "Standard"))
-                        + "  ·  RSS " + (root.rss == "" ? I18n.t("不可用", "Unavailable") : root.rss);
-                    ActionButton {
-                        label: I18n.t("卸载模型", "Unload model");
-                        enabled: root.model-loaded;
-                        activated => { root.unload(); }
-                    }
-                }
-                RowLabel { text: I18n.t("数据目录", "Data folder"); }
-                Rectangle { height: 4px; }
+        }
+        SettingCard {
+            title: I18n.t("文件与历史", "Files and history");
+            RowLabel { text: I18n.t("结果目录", "Results folder"); }
+            HorizontalLayout {
+                spacing: 8px; min-height: Metrics.row-h;
+                cross-axis-alignment: center;
                 SettingInput {
-                    text: root.data-root;
-                    read-only: true;
-                    field-label: I18n.t("数据目录", "Data directory");
+                    placeholder-text: I18n.t("输入绝对路径", "Enter an absolute path");
+                    horizontal-stretch: 1;
+                    text <=> root.results-draft;
+                    field-label: I18n.t("结果目录", "Results folder");
+                    accepted(text) => { root.save-directory(text); }
                 }
+                ActionButton {
+                    large: true; label: I18n.t("应用", "Apply");
+                    enabled: root.results-draft != root.settings.results-directory;
+                    activated => { root.save-directory(root.results-draft); }
+                }
+                ActionButton { large: true; label: I18n.t("打开目录", "Open folder"); activated => { root.open-directory(); } }
+            }
+            Divider {}
+            SettingRow {
+                label: I18n.t("历史保留期", "History retention");
+                details: I18n.t("关闭后暂停记录，已保存的条目会保留。", "Off stops recording and keeps existing entries.");
+                picker := ChoiceField {
+                    width: 156px;
+                    field-label: I18n.t("历史保留期", "History retention");
+                    model: I18n.retention;
+                    index: root.settings.retention;
+                    chosen(i) => { root.retention(i); }
+                }
+            }
+        }
+        SettingCard {
+            title: I18n.t("运行状态", "Runtime");
+            SettingRow {
+                label: root.model-loaded ? I18n.t("本地模型已加载", "Local model loaded")
+                    : I18n.t("本地模型未加载", "Local model unloaded");
+                details: root.architecture + "  ·  " + (root.isolated ? I18n.t("隔离模式", "Isolated") : I18n.t("标准模式", "Standard"))
+                    + "  ·  RSS " + (root.rss == "" ? I18n.t("不可用", "Unavailable") : root.rss);
+                ActionButton {
+                    label: I18n.t("卸载模型", "Unload model");
+                    enabled: root.model-loaded;
+                    activated => { root.unload(); }
+                }
+            }
+            RowLabel { text: I18n.t("数据目录", "Data folder"); }
+            Rectangle { height: 4px; }
+            SettingInput {
+                text: root.data-root;
+                read-only: true;
+                field-label: I18n.t("数据目录", "Data directory");
             }
         }
     }

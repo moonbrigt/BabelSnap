@@ -11,7 +11,7 @@ use bs_platform::SelectionTarget;
 use std::{cell::RefCell, time::Duration};
 use tokio::{net::TcpListener, sync::mpsc, time::timeout};
 
-fn request(text: Option<&str>) -> Request {
+pub(super) fn request(text: Option<&str>) -> Request {
     Request {
         sample: SelectionSample {
             target: SelectionTarget { window: 0, pid: 0 },
