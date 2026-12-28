@@ -150,17 +150,37 @@ impl PdfDocumentTranslator {
             .kill_on_drop(true);
         #[cfg(windows)]
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let mut child = command.spawn().map_err(|_| operation.failure())?;
+        use bs_platform::diagnostics::{Detail, ErrorCode, Stage};
+        let trace = bs_providers::current_trace();
+        let stage = match operation {
+            Operation::Extract => Stage::PdfExtract,
+            Operation::Refill => Stage::PdfRefill,
+        };
+        trace.outcome(stage, ErrorCode::Started);
+        let failed = |e: std::io::Error| {
+            trace.io(stage, &e);
+            operation.failure()
+        };
+        let mut child = command.spawn().map_err(failed)?;
         let mut lines = AsyncBufReader::new(child.stdout.take().expect("stdout is piped")).lines();
         let perform = async {
-            while let Some(line) = lines.next_line().await.map_err(|_| operation.failure())? {
+            while let Some(line) = lines.next_line().await.map_err(failed)? {
                 if let Ok([completed, total]) = serde_json::from_str::<[usize; 2]>(&line)
                     && completed <= total
                 {
                     progress(completed, total);
                 }
             }
-            let status = child.wait().await.map_err(|_| operation.failure())?;
+            let status = child.wait().await.map_err(failed)?;
+            trace.report(
+                stage,
+                if status.success() {
+                    ErrorCode::Ok
+                } else {
+                    ErrorCode::Exited
+                },
+                Detail::Exit(status.code()),
+            );
             if status.success() {
                 Ok(())
             } else if matches!(operation, Operation::Extract) && status.code() == Some(3) {
@@ -172,13 +192,15 @@ impl PdfDocumentTranslator {
         tokio::select! {
             biased;
             () = stop.cancelled() => {
-                let _ = child.kill().await;
+                trace.outcome(stage, ErrorCode::Cancelled);
+                let _ = child.kill().await.inspect_err(|e| trace.io(stage, e));
                 Err(DocsError::Cancelled)
             }
             result = timeout(RUN_LIMIT, perform) => match result {
                 Ok(result) => result,
                 Err(_) => {
-                    let _ = child.kill().await;
+                    trace.outcome(stage, ErrorCode::Timeout);
+                    let _ = child.kill().await.inspect_err(|e| trace.io(stage, e));
                     Err(DocsError::PdfTimeout)
                 }
             },

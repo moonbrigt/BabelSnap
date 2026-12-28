@@ -446,6 +446,49 @@ async fn incomplete_base_package_keeps_module_ocr_local() {
 }
 
 #[cfg(windows)]
+#[tokio::test]
+async fn native_ocr_hresult_belongs_to_the_router_operation() {
+    use bs_core::catalog::WINDOWS_NATIVE_OCR;
+    use bs_platform::diagnostics::{self, Stage, Trace};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = paths(tmp.path());
+    let _session = diagnostics::start(tmp.path()).unwrap();
+    diagnostics::set_developer(tmp.path(), true).unwrap();
+    let rapid = RapidOcrSlot::with_backend(
+        &paths.models_dir,
+        Duration::ZERO,
+        Arc::new(Backend::default()),
+    );
+    let router = router(&paths, rapid);
+    let trace = Trace::start();
+    trace.step(Stage::WindowRequest);
+    // An invalid language tag forces WinRT to fail without requiring an OCR pack.
+    let result = bs_providers::with_trace(
+        trace,
+        router.recognize_with_model(WINDOWS_NATIVE_OCR, "invalid language!", probe_png()),
+    )
+    .await;
+    assert!(matches!(result, Err(ProviderError::NotInstalled(_))));
+    let logs = diagnostics::archive().unwrap().logs;
+    let id = logs
+        .lines()
+        .find(|line| line.contains("stage=WindowRequest "))
+        .unwrap()
+        .split_ascii_whitespace()
+        .find(|field| field.starts_with("id="))
+        .unwrap();
+    let mut records = logs
+        .lines()
+        .filter(|line| line.split_ascii_whitespace().any(|field| field == id));
+    assert!(records.any(|line| line.contains("stage=NativeOcr ")
+        && line.contains("hresult=0x")
+        && line.contains("level=ERROR ")));
+    assert!(records.any(|line| line.starts_with("ocr ") && line.contains("outcome=not_installed")));
+    assert!(!logs.contains("invalid language!"));
+}
+
+#[cfg(windows)]
 #[test]
 fn winrt_enum_and_probe_png() {
     use bs_platform::{NativeOcr, WindowsNativeOcr};

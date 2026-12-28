@@ -317,64 +317,66 @@ impl SelectionSource {
         waiting_for_ctrl: impl Fn(bool),
         copy_started: impl FnOnce(Instant),
     ) -> Result<Option<String>, PlatformError> {
-        let current = || {
-            let issue = target_issue(sample.target, foreground_target(), cancelled())
-                .or_else(|| sample.focus_issue(mode));
-            if let Some(reason) = issue {
-                selection_diag::record("acquire_target", reason, sample.time);
-                return false;
+        selection_diag::with_trace_sync(trace, || {
+            let current = || {
+                let issue = target_issue(sample.target, foreground_target(), cancelled())
+                    .or_else(|| sample.focus_issue(mode));
+                if let Some(reason) = issue {
+                    selection_diag::record("acquire_target", reason, sample.time);
+                    return false;
+                }
+                true
+            };
+            if !current() {
+                return Ok(None);
             }
-            true
-        };
-        if !current() {
-            return Ok(None);
-        }
-        if self == Self::DirectCopy {
-            let timer = selection_diag::Timer::start();
-            let result = clipboard::direct(sample, &current);
-            timer.finish("clipboard_direct", outcome(&result));
-            return result;
-        }
+            if self == Self::DirectCopy {
+                let timer = selection_diag::Timer::start();
+                let result = clipboard::direct(sample, &current);
+                timer.finish("clipboard_direct", outcome(&result));
+                return result;
+            }
 
-        let modifier_drag = mode == SelectionTriggerMode::HoldModifierDrag
-            && matches!(sample.input, SelectionInput::Up { .. });
-        let hwnd = focused_hwnd(sample.target);
-        if class_name(hwnd) == "edit"
-            && target(hwnd).pid == sample.target.pid
-            && unsafe { IsWindowUnicode(hwnd) } != 0
-        {
-            let timer = selection_diag::Timer::start();
-            let selected = edit::read(hwnd, &current);
-            timer.finish("edit_selection", selected.status());
-            match selected {
-                SelectionRead::Text(text) if current() => return Ok(Some(text)),
-                SelectionRead::Unavailable => (),
-                _ => return Ok(None),
+            let modifier_drag = mode == SelectionTriggerMode::HoldModifierDrag
+                && matches!(sample.input, SelectionInput::Up { .. });
+            let hwnd = focused_hwnd(sample.target);
+            if class_name(hwnd) == "edit"
+                && target(hwnd).pid == sample.target.pid
+                && unsafe { IsWindowUnicode(hwnd) } != 0
+            {
+                let timer = selection_diag::Timer::start();
+                let selected = edit::read(hwnd, &current);
+                timer.finish("edit_selection", selected.status());
+                match selected {
+                    SelectionRead::Text(text) if current() => return Ok(Some(text)),
+                    SelectionRead::Unavailable => (),
+                    _ => return Ok(None),
+                }
             }
-        }
-        acquire_with_fallback(
-            self,
-            mode,
-            &current,
-            || uia_selection(&current),
-            || wait_for_release(modifier_drag, &current, trace, waiting_for_ctrl),
-            || {
-                let Some(info) = app_info(sample.target) else {
-                    selection_diag::record(
-                        "clipboard_copy_skip",
-                        "target_unavailable",
-                        sample.time,
-                    );
-                    return Ok(None);
-                };
-                let process = info.process_name.to_ascii_lowercase();
-                let root = class_name(sample.target.window as HWND);
-                let child = class_name(focused_hwnd(sample.target));
-                copy_from_window(&process, &root, &child, || {
-                    clipboard::copy(sample.target, current, copy_started)
-                })
-            },
-        )
+            acquire_with_fallback(
+                self,
+                mode,
+                &current,
+                || uia_selection(&current),
+                || wait_for_release(modifier_drag, &current, trace, waiting_for_ctrl),
+                || {
+                    let Some(info) = app_info(sample.target) else {
+                        selection_diag::record(
+                            "clipboard_copy_skip",
+                            "target_unavailable",
+                            sample.time,
+                        );
+                        return Ok(None);
+                    };
+                    let process = info.process_name.to_ascii_lowercase();
+                    let root = class_name(sample.target.window as HWND);
+                    let child = class_name(focused_hwnd(sample.target));
+                    copy_from_window(&process, &root, &child, || {
+                        clipboard::copy(sample.target, current, copy_started)
+                    })
+                },
+            )
+        })
     }
 }
 

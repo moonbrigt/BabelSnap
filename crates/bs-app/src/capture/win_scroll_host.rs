@@ -355,7 +355,10 @@ fn scroll_diagnostics_batch_timings_and_flush_the_last_sample() {
     drop(stats);
     drop(log);
     let text = std::fs::read_to_string(diagnostics::log_path(root.path())).unwrap();
-    let lines: Vec<_> = text.lines().collect();
+    let mut records = text.lines();
+    let startup = records.next().expect("diagnostic session start");
+    assert!(startup.contains("stage=Diagnostics") && startup.ends_with("outcome=started"));
+    let lines: Vec<_> = records.collect();
     assert_eq!(lines.len(), 4, "{text}");
     assert!(lines[0].starts_with("scroll stage=start backend=dxgi w=1200 h=900 "));
     assert!(lines[1].contains("frames=120 matched=119 stationary=1 no_overlap=0 compacted=2 capture_p50_us=60 capture_p95_us=114 match_p50_us=60 match_p95_us=114 height=1800"));
@@ -376,7 +379,13 @@ struct Hotkeys {
 }
 impl Hotkeys {
     fn register(hwnd: HWND) -> Result<Self> {
+        let failure = || {
+            use bs_platform::diagnostics::{Stage, Trace};
+            let error = std::io::Error::last_os_error();
+            Trace::start().io(Stage::ScrollShortcut, &error);
+        };
         if unsafe { RegisterHotKey(hwnd, ESCAPE_HOTKEY, MOD_NOREPEAT, u32::from(VK_ESCAPE)) } == 0 {
+            failure();
             return Err("Esc 键已被占用，无法开始长截图".into());
         }
         let mut keys = Self {
@@ -384,6 +393,7 @@ impl Hotkeys {
             save_registered: false,
         };
         if unsafe { RegisterHotKey(hwnd, SPACE_HOTKEY, MOD_NOREPEAT, u32::from(VK_SPACE)) } == 0 {
+            failure();
             return Err("空格键已被占用，无法开始长截图".into());
         }
         keys.save_registered = unsafe {
@@ -394,6 +404,9 @@ impl Hotkeys {
                 u32::from(VK_S),
             )
         } != 0;
+        if !keys.save_registered {
+            failure();
+        }
         Ok(keys)
     }
 }

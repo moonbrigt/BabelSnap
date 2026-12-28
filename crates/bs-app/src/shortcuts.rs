@@ -35,6 +35,24 @@ const CAPTURE_SHORTCUTS: [(Shortcut, Mode); 2] = [
 const ALL: [Shortcut; 3] = [Shortcut::Capture, Shortcut::SilentOcr, Shortcut::Selection];
 
 impl Shortcut {
+    pub(crate) fn diagnose(self, error: &PlatformError) {
+        use bs_platform::diagnostics::{ErrorCode, Stage, Trace};
+        let stage = match self {
+            Self::Capture => Stage::CaptureShortcut,
+            Self::SilentOcr => Stage::SilentShortcut,
+            Self::Selection => Stage::SelectionShortcut,
+            Self::Overlay(_) => Stage::ShortcutProbe,
+        };
+        Trace::start().outcome(
+            stage,
+            if matches!(error, PlatformError::HotkeyConflict) {
+                ErrorCode::Conflict
+            } else {
+                ErrorCode::Unavailable
+            },
+        );
+    }
+
     fn optional(self) -> bool {
         matches!(self, Self::Overlay(_) | Self::SilentOcr)
     }
@@ -270,10 +288,12 @@ impl<H: Host> Registrations<H> {
             .zip(registered)
         {
             if was_registered {
-                let _ = slot.sync(
-                    config.active_key(shortcut),
-                    launch_callback::<H>(sender, mode),
-                );
+                let _ = slot
+                    .sync(
+                        config.active_key(shortcut),
+                        launch_callback::<H>(sender, mode),
+                    )
+                    .inspect_err(|e| shortcut.diagnose(e));
             }
         }
     }
@@ -295,6 +315,7 @@ impl<H: Host> Registrations<H> {
                 .sync(key, launch_callback::<H>(sender, mode))
                 .err()
                 .map(|error| {
+                    shortcut.diagnose(&error);
                     let key = key.unwrap_or_default();
                     config.conflict(shortcut, key).map_or_else(
                         || Warning::Registration(key.into(), error),
@@ -335,6 +356,7 @@ impl<H: Host> Registrations<H> {
         }
         H::default()
             .register(key, Arc::new(|_| {}))
+            .inspect_err(|e| shortcut.diagnose(e))
             .map_err(|error| Warning::Registration(key.into(), error))
     }
 }

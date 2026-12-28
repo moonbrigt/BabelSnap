@@ -49,7 +49,7 @@ pub async fn check_latest_release(
         .request(Method::GET, url)
         .header(header::USER_AGENT, format!("{APP_NAME}/{current_version}"))
         .header(header::ACCEPT, "application/vnd.github+json");
-    let Ok(response) = http.send(request).await else {
+    let Ok(response) = http.send_accepting(request, &[404]).await else {
         return UpdateCheckOutcome::Unavailable;
     };
     if response.status().as_u16() == 404 {
@@ -109,6 +109,7 @@ async fn asset_response(
     mut url: Url,
     cancelled: &CancellationToken,
 ) -> Result<Response, UpdateDownloadError> {
+    use crate::http::FOLLOWED_REDIRECTS;
     use UpdateDownloadError as Error;
     for _ in 0..=5 {
         if !is_trusted_asset_url(&url) {
@@ -121,14 +122,14 @@ async fn asset_response(
         let response = tokio::select! {
             biased;
             _ = cancelled.cancelled() => return Err(Error::Cancelled),
-            response = tokio::time::timeout(IDLE_TIMEOUT, http.send(request)) => {
+            response = tokio::time::timeout(IDLE_TIMEOUT, http.send_accepting(request, FOLLOWED_REDIRECTS)) => {
                 response.map_err(|_| Error::Network)?.map_err(|_| Error::Network)?
             }
         };
         if response.status().is_success() {
             return Ok(response);
         }
-        if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        if !FOLLOWED_REDIRECTS.contains(&response.status().as_u16()) {
             return Err(Error::Network);
         }
         url = response

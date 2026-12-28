@@ -42,6 +42,38 @@ pub enum AppError {
     Message(&'static str),
 }
 
+impl AppError {
+    pub(crate) fn diagnose(
+        &self,
+        trace: bs_platform::diagnostics::Trace,
+        stage: bs_platform::diagnostics::Stage,
+    ) {
+        use bs_platform::diagnostics::{ErrorCode, Stage};
+        let code = match self {
+            Self::Docs(error) => return error.diagnose(trace, stage),
+            Self::ExportHistoryLink(_, error) | Self::Storage(error) => {
+                let (code, detail) = error.diagnostic();
+                let stage = if matches!(self, Self::ExportHistoryLink(..)) {
+                    Stage::HistoryLink
+                } else {
+                    stage
+                };
+                return trace.report(stage, code, detail);
+            }
+            Self::Core(bs_core::CoreError::InvalidImageSize) => ErrorCode::PayloadTooLarge,
+            Self::Core(bs_core::CoreError::InvalidImageFormat) => ErrorCode::InvalidImage,
+            Self::Core(_) => ErrorCode::Config,
+            Self::Provider(error) => error.diagnostic_code(),
+            Self::Download(error) => error.diagnostic_code(),
+            Self::Message("history-busy") => ErrorCode::Busy,
+            Self::Message("settings-unavailable") => ErrorCode::Config,
+            Self::Message("module-disabled") => ErrorCode::Cancelled,
+            _ => ErrorCode::Failed,
+        };
+        trace.outcome(stage, code);
+    }
+}
+
 pub type AppResult<T> = Result<T, AppError>;
 
 pub struct AppSnapshot {
@@ -173,7 +205,13 @@ impl AppService {
     }
 
     pub(crate) fn with_store(paths: AppDataPaths, secrets: SecretStore) -> AppResult<Self> {
-        let settings = Arc::new(JsonSettingsStore::open(&paths)?);
+        let settings = Arc::new(JsonSettingsStore::open_with_labs(&paths, |labs| {
+            // A thread creation failure cannot prevent startup. The controller
+            // retries and reports diagnostics-unavailable once the UI is attached.
+            if labs.is_enabled(ModuleId::Developer) {
+                let _ = bs_platform::diagnostics::set_developer(&paths.data_root, true);
+            }
+        })?);
         let general = settings.general()?;
         if !paths.is_isolated && general.start_on_login {
             let migration = std::env::current_exe()

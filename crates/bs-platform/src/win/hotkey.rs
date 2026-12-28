@@ -64,12 +64,27 @@ impl Worker {
                                             {
                                                 entry.insert(r.callback);
                                                 Ok(())
-                                            } else if GetLastError()
-                                                == ERROR_HOTKEY_ALREADY_REGISTERED
-                                            {
-                                                Err(PlatformError::HotkeyConflict)
                                             } else {
-                                                Err(PlatformError::Unavailable("无法注册系统热键"))
+                                                use crate::diagnostics::{
+                                                    Detail, ErrorCode, Stage, Trace,
+                                                };
+                                                let code = GetLastError();
+                                                Trace::start().report(
+                                                    Stage::ShortcutRegister,
+                                                    if code == ERROR_HOTKEY_ALREADY_REGISTERED {
+                                                        ErrorCode::Conflict
+                                                    } else {
+                                                        ErrorCode::Unavailable
+                                                    },
+                                                    Detail::Os(code as i32),
+                                                );
+                                                if code == ERROR_HOTKEY_ALREADY_REGISTERED {
+                                                    Err(PlatformError::HotkeyConflict)
+                                                } else {
+                                                    Err(PlatformError::Unavailable(
+                                                        "无法注册系统热键",
+                                                    ))
+                                                }
                                             }
                                         }
                                     };

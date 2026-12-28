@@ -227,7 +227,9 @@ impl RapidOcrSlot {
         let queued = Instant::now();
         let mut state = self.0.state.clone().lock_owned().await;
         let extension = model.provider_key == RAPID_MULTILANG;
-        let files = self.resolve_files(model)?;
+        let files = self
+            .resolve_files(model)
+            .inspect_err(|e| trace.outcome(Stage::OcrModelLoad, e.diagnostic_code()))?;
         if !state.reaper_running {
             state.reaper_running = true;
             self.0.start_reaper();
@@ -244,7 +246,10 @@ impl RapidOcrSlot {
                 state.resident = None;
                 slot.publish(None);
                 let started = Instant::now();
-                let session = slot.backend.load(&files);
+                let session = slot
+                    .backend
+                    .load(&files)
+                    .inspect_err(|e| trace.outcome(Stage::OcrModelLoad, e.diagnostic_code()));
                 trace.duration(Stage::OcrModelLoad, started.elapsed());
                 state.resident = Some(Resident {
                     id: id.clone(),
@@ -257,7 +262,8 @@ impl RapidOcrSlot {
             }
             let resident = state.resident.as_mut().expect("model was loaded");
             let started = Instant::now();
-            let result = recognize(resident.session.as_mut());
+            let result = recognize(resident.session.as_mut())
+                .inspect_err(|e| trace.outcome(Stage::OcrInfer, e.diagnostic_code()));
             trace.duration(Stage::OcrInfer, started.elapsed());
             resident.last_used = Instant::now();
             // Subscribe while the resident is still locked. Unload followed by
@@ -272,6 +278,9 @@ impl RapidOcrSlot {
 impl Slot {
     fn publish(&self, id: Option<String>) {
         self.status.send_modify(|status| {
+            if status.loaded && id.is_none() {
+                bs_platform::diagnostics::Trace::start().step(Stage::OcrUnload);
+            }
             status.loaded = id.is_some();
             status.model_id = id;
         });

@@ -1,3 +1,4 @@
+use super::windows::PopupTrace;
 use crate::SelectionPopup;
 use slint::{ComponentHandle, Weak, winit_030::WinitWindowAccessor};
 use std::{
@@ -20,20 +21,20 @@ thread_local! {
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
     static SERIAL: Cell<usize> = const { Cell::new(0) };
     // The Win32 callbacks run on their own message loop, even while the UI is busy.
-    static DISPATCH: Cell<Option<Dispatch>> = const { Cell::new(None) };
+    static DISPATCH: RefCell<Option<Dispatch>> = const { RefCell::new(None) };
     #[cfg(test)]
     static TEST_FOREGROUND: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 struct Watch {
     popup: Weak<SelectionPopup>,
-    hwnd: HWND,
-    serial: usize,
+    dispatch: Dispatch,
     _listener: Listener,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Dispatch {
+    trace: PopupTrace,
     hwnd: usize,
     serial: usize,
 }
@@ -51,7 +52,7 @@ impl Listener {
             .spawn(move || unsafe {
                 let mut message = MSG::default();
                 PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
-                DISPATCH.set(Some(dispatch));
+                DISPATCH.replace(Some(dispatch));
                 let mouse =
                     SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), GetModuleHandleW(null_mut()), 0);
                 let foreground = SetWinEventHook(
@@ -70,7 +71,7 @@ impl Listener {
                         DispatchMessageW(&message);
                     }
                 }
-                DISPATCH.set(None);
+                DISPATCH.replace(None);
                 if !mouse.is_null() {
                     UnhookWindowsHookEx(mouse);
                 }
@@ -102,11 +103,11 @@ impl Drop for Listener {
     }
 }
 
-pub(super) fn refresh(popup: &SelectionPopup) {
+pub(super) fn refresh(popup: &SelectionPopup, trace: &PopupTrace) {
     popup.window().with_winit_window(|native| {
         if let Some(hwnd) = super::windows::native_hwnd(native) {
             if popup.window().is_visible() && !popup.get_pinned() {
-                start(popup, hwnd);
+                start(popup, hwnd, trace);
             } else {
                 stop(hwnd);
             }
@@ -114,31 +115,39 @@ pub(super) fn refresh(popup: &SelectionPopup) {
     });
 }
 
-fn start(popup: &SelectionPopup, hwnd: HWND) {
-    if WATCH.with_borrow(|watch| watch.as_ref().is_some_and(|watch| watch.hwnd == hwnd)) {
+fn start(popup: &SelectionPopup, hwnd: HWND, trace: &PopupTrace) {
+    if WATCH.with_borrow(|watch| {
+        watch
+            .as_ref()
+            .is_some_and(|watch| watch.dispatch.hwnd == hwnd as usize)
+    }) {
         return;
     }
     drop(WATCH.take());
     let serial = SERIAL.get().wrapping_add(1);
     SERIAL.set(serial);
-    let Ok(listener) = Listener::start(Dispatch {
+    let dispatch = Dispatch {
+        trace: trace.clone(),
         hwnd: hwnd as usize,
         serial,
-    }) else {
-        bs_platform::selection_diag::Timer::start().finish("popup_dismiss", "monitor_failed");
+    };
+    let Ok(listener) = Listener::start(dispatch.clone()) else {
+        trace.dismiss("monitor_failed");
         return;
     };
     WATCH.set(Some(Watch {
         popup: popup.as_weak(),
-        hwnd,
-        serial,
+        dispatch,
         _listener: listener,
     }));
 }
 
 pub(super) fn stop(hwnd: HWND) {
     let stopped = WATCH.with_borrow_mut(|slot| {
-        if slot.as_ref().is_some_and(|watch| watch.hwnd == hwnd) {
+        if slot
+            .as_ref()
+            .is_some_and(|watch| watch.dispatch.hwnd == hwnd as usize)
+        {
             slot.take()
         } else {
             None
@@ -198,11 +207,11 @@ impl Reason {
 }
 
 impl Dispatch {
-    fn post_dismiss(self, reason: Reason) -> bool {
+    fn post_dismiss(&self, reason: Reason) -> bool {
         unsafe { PostMessageW(self.hwnd as HWND, MESSAGE, self.serial, reason.param()) != 0 }
     }
 
-    fn outside(self, point: POINT) -> bool {
+    fn outside(&self, point: POINT) -> bool {
         let mut rect = RECT::default();
         (unsafe { GetWindowRect(self.hwnd as HWND, &mut rect) != 0 })
             && !(rect.left <= point.x
@@ -211,11 +220,11 @@ impl Dispatch {
                 && point.y < rect.bottom)
     }
 
-    fn notify(self, reason: Reason) {
+    fn notify(&self, reason: Reason) {
         // A queued foreground event can expire. It must never suppress a
         // subsequent click or a switch to another foreground window.
         if reason.valid(self.hwnd) && !self.post_dismiss(reason) {
-            bs_platform::selection_diag::Timer::start().finish("popup_dismiss", "monitor_failed");
+            self.trace.dismiss("monitor_failed");
         }
     }
 }
@@ -228,11 +237,13 @@ unsafe extern "system" fn mouse(code: i32, message: usize, data: isize) -> isize
         )
     {
         let event = unsafe { &*(data as *const MSLLHOOKSTRUCT) };
-        if let Some(target) = DISPATCH.get()
-            && target.outside(event.pt)
-        {
-            target.notify(Reason::OutsideClick);
-        }
+        DISPATCH.with_borrow(|dispatch| {
+            if let Some(target) = dispatch
+                && target.outside(event.pt)
+            {
+                target.notify(Reason::OutsideClick);
+            }
+        });
     }
     unsafe { CallNextHookEx(null_mut(), code, message, data) }
 }
@@ -247,9 +258,11 @@ unsafe extern "system" fn foreground(
     _: u32,
 ) {
     // Out-of-context events can arrive after the foreground already changed back.
-    if let Some(target) = DISPATCH.get() {
-        target.notify(Reason::Foreground(hwnd as usize));
-    }
+    DISPATCH.with_borrow(|dispatch| {
+        if let Some(target) = dispatch {
+            target.notify(Reason::Foreground(hwnd as usize));
+        }
+    });
 }
 
 pub(super) fn dispatch(hwnd: HWND, serial: usize, param: isize) {
@@ -260,7 +273,7 @@ pub(super) fn dispatch(hwnd: HWND, serial: usize, param: isize) {
     slint::Timer::single_shot(Duration::ZERO, move || {
         let popup = WATCH.with_borrow(|slot| {
             slot.as_ref()
-                .filter(|watch| watch.hwnd as usize == hwnd && watch.serial == serial)
+                .filter(|watch| watch.dispatch.hwnd == hwnd && watch.dispatch.serial == serial)
                 .and_then(|watch| watch.popup.upgrade())
         });
         if let Some(popup) = popup
@@ -294,17 +307,51 @@ pub(super) mod test_events {
         notify(|target| target.notify(Reason::Foreground(hwnd as usize)));
     }
 
-    fn notify(send: impl FnOnce(Dispatch)) {
+    fn notify(send: impl FnOnce(&Dispatch)) {
         WATCH.with_borrow(|watch| {
             if let Some(watch) = watch {
-                let target = Dispatch {
-                    hwnd: watch.hwnd as usize,
-                    serial: watch.serial,
-                };
-                send(target);
+                send(&watch.dispatch);
             }
         });
     }
+}
+
+#[test]
+fn developer_selection_dismiss_listener_follows_popup_retries() {
+    use bs_platform::diagnostics::{self, Stage, Trace};
+    if !crate::tests::in_diagnostics_process() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let _session = diagnostics::start(dir.path()).unwrap();
+    diagnostics::set_developer(dir.path(), true).unwrap();
+    let popup = PopupTrace::default();
+    popup.set(Trace::start());
+    let listener = Dispatch {
+        trace: popup.clone(),
+        hwnd: 0,
+        serial: 1,
+    };
+    let retry = Trace::start();
+    retry.step(Stage::SelectionQueue);
+    popup.set(retry);
+    thread::spawn(move || listener.trace.dismiss("monitor_failed"))
+        .join()
+        .unwrap();
+    let logs = diagnostics::archive().unwrap().logs;
+    let id = logs
+        .lines()
+        .find(|line| line.contains("stage=SelectionQueue "))
+        .unwrap()
+        .split_ascii_whitespace()
+        .find(|field| field.starts_with("id="))
+        .unwrap();
+    assert!(
+        logs.lines()
+            .any(|line| line.contains("stage=popup_dismiss ")
+                && line.ends_with("outcome=monitor_failed")
+                && line.split_ascii_whitespace().any(|field| field == id))
+    );
 }
 
 #[test]

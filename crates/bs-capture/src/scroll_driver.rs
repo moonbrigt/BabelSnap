@@ -125,6 +125,32 @@ impl AutoScrollDriver {
     pub async fn run(
         &self,
         controls: &ScrollControls,
+        on_progress: impl FnMut(ScrollProgress),
+    ) -> Result<AutoScrollResult, CaptureError> {
+        use bs_platform::diagnostics::{ErrorCode, Stage, Trace};
+        let trace = Trace::start();
+        trace.outcome(Stage::CaptureScroll, ErrorCode::Started);
+        let result = self.run_session(controls, on_progress).await;
+        let outcome = match &result {
+            Ok(res) if res.progress.status == ScrollStatus::Cancelled => ErrorCode::Cancelled,
+            Ok(_) => ErrorCode::Ok,
+            Err(CaptureError::Io(e)) => {
+                trace.io(Stage::CaptureScroll, e);
+                return result;
+            }
+            Err(CaptureError::Scroll(bs_core::ScrollError::Limit)) => ErrorCode::PayloadTooLarge,
+            Err(CaptureError::Scroll(_) | CaptureError::InvalidInput) => ErrorCode::Validation,
+            Err(CaptureError::Platform(_)) => ErrorCode::Unavailable,
+            Err(CaptureError::WorkerStopped) => ErrorCode::Worker,
+            Err(_) => ErrorCode::Failed,
+        };
+        trace.outcome(Stage::CaptureScroll, outcome);
+        result
+    }
+
+    async fn run_session(
+        &self,
+        controls: &ScrollControls,
         mut on_progress: impl FnMut(ScrollProgress),
     ) -> Result<AutoScrollResult, CaptureError> {
         if self.region.is_empty() || self.config.max_frames == 0 || self.config.wheel_delta == 0 {

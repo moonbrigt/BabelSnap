@@ -240,6 +240,112 @@ async fn yandex_free_guid_language_and_vendor_status() {
 }
 
 #[tokio::test]
+async fn google_free_diagnostics_keep_response_timing_and_only_report_real_failures() {
+    use bs_platform::diagnostics;
+    use reqwest::Method;
+
+    // Other provider tests deliberately exercise malformed responses in parallel.
+    const CHILD: &str = "BS_GOOGLE_DIAGNOSTICS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    let env = TestEnvironment::new(false);
+    let _session = diagnostics::start(&env.paths.data_root).unwrap();
+    diagnostics::set_developer(&env.paths.data_root, true).unwrap();
+    let mock = Mock::start(|request| match request.path.as_str() {
+        "/healthy" => Reply::text(200, "ok"),
+        "/error" => Reply::text(503, SECRET),
+        "/redirect" => Reply::redirect("Location: /healthy\r\n"),
+        path if path.ends_with("/releases/latest") => Reply::text(404, SECRET),
+        "/malformed" => Reply::text(200, "{"),
+        "/translator" => Reply::text(
+            200,
+            r#"IG:"abc" data-iid="alt.1" params_AbusePreventionHelper = [12345,"fixture",60000]"#,
+        ),
+        "/ttranslatev3?isVertical=1&IG=abc&IID=alt.1&SFX=1" => {
+            Reply::json(json!([{"translations":[{"text":"two"}]}]))
+        }
+        path if path.starts_with("/translate_a/t?") => Reply::json(json!([["one", "en"]])),
+        _ => panic!("unexpected request"),
+    })
+    .await;
+    let http = mock.client(&[
+        "https://clients5.google.com",
+        "https://www.bing.com",
+        "https://api.github.com",
+    ]);
+    let request =
+        |path: &str| http.request(Method::GET, format!("{}{path}", mock.url).parse().unwrap());
+    http.send_text(request("/healthy")).await.unwrap();
+    assert!(
+        !diagnostics::archive()
+            .unwrap()
+            .logs
+            .contains("stage=Network")
+    );
+
+    let result = router(&env, http.clone())
+        .translate(&translation("google-free", "first", "auto", "zh-Hans"))
+        .await
+        .unwrap();
+    assert_eq!(result.translated_text, "one");
+    let report = diagnostics::archive().unwrap();
+    assert!(!report.logs.contains("stage=NetworkDecode"));
+    assert!(!report.logs.contains("invalid_response"));
+    assert!(report.errors.is_empty());
+    let id = report
+        .logs
+        .lines()
+        .find(|line| line.starts_with("translate "))
+        .unwrap()
+        .split_ascii_whitespace()
+        .find(|field| field.starts_with("id="))
+        .unwrap();
+    let mut response = report.logs.lines().filter(|line| {
+        line.contains("stage=NetworkResponse ")
+            && line.split_ascii_whitespace().any(|field| field == id)
+    });
+    assert!(response.any(|line| line.starts_with("timing ") && line.contains("elapsed_us=")));
+    assert!(response.any(|line| line.starts_with("diagnostic ") && line.contains("http=200 ")));
+
+    // A valid Bing page can omit rich_tta and contain just the alternative IID.
+    let bing = router(&env, http.clone())
+        .translate(&translation("bing-free", "second", "auto", "zh-Hans"))
+        .await
+        .unwrap();
+    assert_eq!(bing.translated_text, "two");
+    let release = bs_providers::with_trace(
+        diagnostics::Trace::start(),
+        bs_providers::check_latest_release(&http, "0.1.0"),
+    )
+    .await;
+    assert_eq!(
+        release,
+        bs_providers::UpdateCheckOutcome::NoReleasePublished
+    );
+    assert!(diagnostics::archive().unwrap().logs.contains("http=404 "));
+    assert!(diagnostics::archive().unwrap().errors.is_empty());
+
+    assert!(http.send_text(request("/redirect")).await.is_err());
+    assert!(http.send_text(request("/error")).await.is_err());
+    assert!(http.send_json(request("/malformed")).await.is_err());
+    let errors = diagnostics::archive().unwrap().errors;
+    assert!(errors.contains("http=302 "));
+    assert!(errors.contains("http=503 "));
+    assert_eq!(errors.matches("stage=NetworkDecode ").count(), 1);
+    assert!(!errors.contains(SECRET));
+}
+
+#[tokio::test]
 async fn google_free_falls_back_across_all_shapes_and_splits_encoded_queries() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mock_calls = calls.clone();

@@ -41,6 +41,9 @@ pub(crate) fn stage_file(directory: &Path, bytes: &[u8]) -> io::Result<NamedTemp
 }
 
 pub fn backup_corrupt_file(path: &Path) -> Result<Option<PathBuf>, StorageError> {
+    use bs_platform::diagnostics::{ErrorCode, Stage, Trace};
+    let trace = Trace::start();
+    trace.outcome(Stage::SettingsRecovery, ErrorCode::Config);
     let mut timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -61,7 +64,10 @@ pub fn backup_corrupt_file(path: &Path) -> Result<Option<PathBuf>, StorageError>
             )?;
         }
         return match fs::rename(path, &backup) {
-            Ok(()) => Ok(Some(backup)),
+            Ok(()) => {
+                trace.outcome(Stage::SettingsRecovery, ErrorCode::Recovered);
+                Ok(Some(backup))
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         };
@@ -109,7 +115,14 @@ fn newest_backup(path: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 fn save_json(path: &Path, value: &impl Serialize) -> Result<(), StorageError> {
-    atomic_write(path, &serde_json::to_vec_pretty(value)?)
+    atomic_write(path, &serde_json::to_vec_pretty(value)?).inspect_err(|e| {
+        let (code, detail) = e.diagnostic();
+        bs_platform::diagnostics::Trace::start().report(
+            bs_platform::diagnostics::Stage::SettingsWrite,
+            code,
+            detail,
+        );
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -216,12 +229,23 @@ pub struct JsonSettingsStore {
 
 impl JsonSettingsStore {
     pub fn open(paths: &AppDataPaths) -> Result<Self, StorageError> {
+        Self::open_with_labs(paths, |_| {})
+    }
+
+    /// Let application startup opt into diagnostics before recovering other files.
+    /// The callback must not re-enter storage while the settings lock is held.
+    pub fn open_with_labs(
+        paths: &AppDataPaths,
+        on_labs: impl FnOnce(&LabsState),
+    ) -> Result<Self, StorageError> {
         let directory = paths.settings_dir.clone();
         fs::create_dir_all(&directory)?;
         // Another opener must not see the interval between moving a corrupt file and
         // publishing the recovery state.
         let _file_lock = lock_settings(&directory)?;
 
+        let (labs, _) = load_settings(&directory.join(LABS), Ok, |_| LabsState::default())?;
+        on_labs(&labs);
         let general_path = directory.join(GENERAL);
         let defaults =
             GeneralSettings::for_results_directory(paths.results_dir.clone()).validate()?;
@@ -239,7 +263,6 @@ impl JsonSettingsStore {
         let mut general = general_file.settings;
         general_source.restore(&general_path, &general)?;
 
-        let (labs, _) = load_settings(&directory.join(LABS), Ok, |_| LabsState::default())?;
         let capture_path = directory.join(CAPTURE);
         let selection_path = directory.join(SELECTION);
         let (capture_file, capture_source) =

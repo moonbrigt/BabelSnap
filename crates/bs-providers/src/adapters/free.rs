@@ -74,7 +74,7 @@ impl TranslationAdapter for YoudaoFree {
             .header(header::REFERER, URL)
             .form(&[("inputtext", c.text), ("type", pair)]);
         let html = c.http.send_text(request).await?;
-        let list = capture(&LIST, &html)?;
+        let list = capture(&LIST, &html).ok_or_else(ProviderError::malformed)?;
         let items = ITEM
             .captures_iter(list)
             .filter_map(|item| {
@@ -161,12 +161,11 @@ struct BingSession {
     expires: Instant,
 }
 
-fn capture<'a>(regex: &Regex, text: &'a str) -> Result<&'a str, ProviderError> {
+fn capture<'a>(regex: &Regex, text: &'a str) -> Option<&'a str> {
     regex
         .captures(text)
         .and_then(|m| m.get(1))
         .map(|m| m.as_str())
-        .ok_or_else(ProviderError::malformed)
 }
 
 impl BingFree {
@@ -194,10 +193,13 @@ impl BingFree {
             return Ok(session.clone());
         }
         let (page, html) = http.bing_translator_page().await?;
-        let ig = capture(&IG, &html)?;
-        let iid = capture(&IID, &html).or_else(|_| capture(&ANY_IID, &html))?;
-        let parameters: Value = serde_json::from_str(capture(&PARAMETERS, &html)?)
-            .map_err(|_| ProviderError::malformed())?;
+        let ig = capture(&IG, &html).ok_or_else(ProviderError::malformed)?;
+        let iid = capture(&IID, &html)
+            .or_else(|| capture(&ANY_IID, &html))
+            .ok_or_else(ProviderError::malformed)?;
+        let raw = capture(&PARAMETERS, &html).ok_or_else(ProviderError::malformed)?;
+        let parameters: Value =
+            serde_json::from_str(raw).map_err(|_| ProviderError::malformed())?;
         let key = parameters[0]
             .as_number()
             .ok_or_else(ProviderError::malformed)?;
@@ -356,7 +358,7 @@ impl TranslationAdapter for GoogleFree {
             escape(&c.target()),
             escape(c.text)
         );
-        let mut failure = ProviderError::malformed();
+        let mut failure = None;
         for (index, endpoint) in ENDPOINTS.into_iter().enumerate() {
             let request = c
                 .http
@@ -366,17 +368,18 @@ impl TranslationAdapter for GoogleFree {
             let response = match c.http.send(request).await {
                 Ok(response) => response,
                 Err(error) => {
-                    failure = error;
+                    failure = Some(error);
                     continue;
                 }
             };
             let status = response.status().as_u16();
             if !response.status().is_success() {
-                failure = ProviderError::status(status);
+                let error = ProviderError::status(status);
                 if matches!(status, 403 | 414 | 429 | 500..=599) {
+                    failure = Some(error);
                     continue;
                 }
-                return Err(failure);
+                return Err(error);
             }
             let result = async {
                 let value: Value = serde_json::from_str(&body_text(response).await?)
@@ -390,10 +393,10 @@ impl TranslationAdapter for GoogleFree {
             .await;
             match result {
                 Ok(segment) => return Ok(segment),
-                Err(error) => failure = error,
+                Err(error) => failure = Some(error),
             }
         }
-        Err(failure)
+        Err(failure.expect("each Google endpoint returned an error"))
     }
 }
 

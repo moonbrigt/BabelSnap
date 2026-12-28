@@ -34,6 +34,26 @@ use mock::{accept_request, assert_disconnected, reply};
 const MODULE: ModuleId = ModuleId::IoTranslate;
 const KEY: &str = "fake-credential-fixture";
 
+/// Tests that inspect the process-wide diagnostics sink need their own session.
+pub(crate) fn in_diagnostics_process() -> bool {
+    const CHILD: &str = "BS_APP_DIAGNOSTICS_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(CHILD, "1")
+        .env_remove("BABELSNAP_DIAG_LOG")
+        .env_remove("BABELSNAP_SELECTION_LOG")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    false
+}
+
 pub(crate) struct Fixture {
     _temp: TempDir,
     pub(crate) paths: AppDataPaths,
@@ -1275,11 +1295,8 @@ fn provider_registry_drives_configuration_and_removes_custom_credentials() {
     assert!(!config.contains(KEY));
 }
 
-#[tokio::test]
-async fn history_search_filters_export_and_retention_work_end_to_end() {
-    let fixture = Fixture::new(false);
-    let service = &fixture.service;
-    let content = NewHistoryEntry {
+pub(crate) fn history_entry() -> NewHistoryEntry {
+    NewHistoryEntry {
         source_kind: HistorySourceKind::IoText,
         source_app: None,
         source_language: "en".into(),
@@ -1290,7 +1307,14 @@ async fn history_search_filters_export_and_retention_work_end_to_end() {
         ocr_engine_name: None,
         latency_ms: 9,
         result_file_path: None,
-    };
+    }
+}
+
+#[tokio::test]
+async fn history_search_filters_export_and_retention_work_end_to_end() {
+    let fixture = Fixture::new(false);
+    let service = &fixture.service;
+    let content = history_entry();
     let first = service.record_translation(&content).unwrap().unwrap();
     let mut capture = content.clone();
     capture.source_kind = HistorySourceKind::Capture;

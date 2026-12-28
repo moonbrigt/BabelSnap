@@ -106,6 +106,10 @@ async fn automatic_scrolling_dumps_frames_and_stops_on_the_third_stationary_fram
 }
 #[tokio::test]
 async fn space_or_cancel_interrupts_settle_and_mouse_leave_prevents_next_wheel() {
+    use bs_platform::diagnostics;
+    let root = tempfile::tempdir().unwrap();
+    let _session = diagnostics::start(root.path()).unwrap();
+    diagnostics::set_developer(root.path(), true).unwrap();
     for cancel in [false, true] {
         let controls = ScrollControls::default();
         let mock = mock(Some((controls.clone(), cancel)));
@@ -134,6 +138,17 @@ async fn space_or_cancel_interrupts_settle_and_mouse_leave_prevents_next_wheel()
         assert_eq!(mock.wheels.lock().unwrap().len(), 1);
         assert_eq!(result.session.unwrap().total_height(), 96);
     }
+    let log = diagnostics::archive().unwrap().logs;
+    let cancelled = log
+        .lines()
+        .find(|line| line.contains("stage=CaptureScroll ") && line.contains("outcome=cancelled"))
+        .expect("cancelled scroll result");
+    let id = cancelled
+        .split_ascii_whitespace()
+        .find(|field| field.starts_with("id="))
+        .unwrap();
+    assert!(!log.lines().any(|line| line.contains("outcome=ok")
+        && line.split_ascii_whitespace().any(|field| field == id)));
     let controls = ScrollControls::default();
     let mock = mock(None);
     let driver = AutoScrollDriver::new(mock.clone(), mock.clone(), region(), Default::default());

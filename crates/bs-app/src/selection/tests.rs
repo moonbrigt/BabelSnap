@@ -96,6 +96,94 @@ async fn a_queued_selection_cannot_follow_an_endpoint_edit_even_before_cancellat
 }
 
 #[tokio::test]
+async fn developer_selection_substages_follow_each_queued_request() {
+    use bs_platform::diagnostics;
+
+    if !crate::tests::in_diagnostics_process() {
+        return;
+    }
+    let fixture = Fixture::new(false);
+    let service = &fixture.service;
+    let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    configure_mock(&fixture, &server);
+    let mut binding = service.binding(MODULE).unwrap();
+    binding.translation_model_id = Some("openai-compatible".into());
+    service.select_module_binding(binding, true).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut c = Coordinator::new(tx.clone(), false);
+    c.sync(service).unwrap();
+    let _session = diagnostics::start(&fixture.paths.data_root).unwrap();
+    diagnostics::set_developer(&fixture.paths.data_root, true).unwrap();
+
+    let mut rejected = request(None);
+    rejected.sample.target.pid = std::process::id();
+    c.queue.submit(service.clone(), rejected, tx.clone());
+    assert!(matches!(
+        finish(&mut c, &mut rx, service).await.as_slice(),
+        [Display::Failed(_, "selection-target", false)]
+    ));
+    c.queue
+        .submit(service.clone(), request(Some("private selection")), tx);
+    reply(
+        &mut accept_request(&server, "private selection").await,
+        "translated",
+    )
+    .await;
+    assert!(matches!(
+        finish(&mut c, &mut rx, service).await.last(),
+        Some(Display::Done(..))
+    ));
+    c.shutdown().await;
+
+    let archive = diagnostics::archive().unwrap();
+    assert_eq!((archive.skipped, archive.recovered), (0, 0));
+    let logs = archive.logs;
+    let id = |line: &str| {
+        line.split_ascii_whitespace()
+            .find_map(|field| field.strip_prefix("id="))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let queued: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("stage=SelectionQueue "))
+        .map(id)
+        .collect();
+    assert_eq!(queued.len(), 2);
+    assert_ne!(queued[0], queued[1]);
+    let workers: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("stage=worker_queue "))
+        .map(id)
+        .collect();
+    assert_eq!(workers, queued);
+    assert_eq!(
+        id(logs
+            .lines()
+            .find(|line| line.contains("stage=acquire_target "))
+            .unwrap()),
+        queued[0]
+    );
+    for marker in [
+        "stage=SelectionAcquired ",
+        "stage=client_init ",
+        "stage=client_ready ",
+        "stage=NetworkResponse ",
+        "translate ",
+        "stage=provider ",
+        "stage=translation ",
+    ] {
+        let line = logs
+            .lines()
+            .find(|line| line.contains(marker))
+            .unwrap_or_else(|| panic!("missing {marker} in {logs}"));
+        assert_eq!(id(line), queued[1], "{marker}");
+    }
+    assert!(!logs.contains("private selection"));
+}
+
+#[tokio::test]
 async fn selection_delivers_translation_even_when_history_cannot_open() {
     let fixture = Fixture::new(false);
     let service = &fixture.service;
@@ -1192,7 +1280,7 @@ async fn read_timeout_notifies_once_while_cleanup_keeps_the_worker_alive() {
         Err(AppError::Message("selection-copy-missed"))
     });
     start.send(Instant::now()).unwrap();
-    let wait = queue::await_acquisition(worker, deadline, &token, &tx, 19);
+    let wait = queue::await_acquisition(worker, deadline, &token, &tx, 19, Default::default());
     tokio::pin!(wait);
     tokio::select! {
         _ = &mut wait => panic!("lost the cleanup worker"),

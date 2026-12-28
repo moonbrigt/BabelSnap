@@ -51,3 +51,31 @@ pub enum StorageError {
     #[error("导出时间无效")]
     InvalidExportTimestamp,
 }
+
+use bs_platform::diagnostics::{Detail, ErrorCode};
+
+impl StorageError {
+    /// Never forward a SQLite message, JSON input, path or vault error string.
+    pub fn diagnostic(&self) -> (ErrorCode, Detail) {
+        let code = match self {
+            Self::Io(e) | Self::ResolveDataRoot(e) | Self::SecretsRollbackFailed(e) => {
+                return (ErrorCode::io(e), Detail::io(e));
+            }
+            Self::Sqlite(e) => {
+                return (
+                    ErrorCode::Sqlite,
+                    e.sqlite_error()
+                        .map_or(Detail::None, |e| Detail::Sqlite(e.extended_code)),
+                );
+            }
+            Self::Json(_) => ErrorCode::Json,
+            Self::TranslationModelUnconfirmed(_) => ErrorCode::ConfirmationRequired,
+            Self::InvalidCredential
+            | Self::SecretsDecryptFailed
+            | Self::Platform(PlatformError::SecretProtectionFailed) => ErrorCode::CredentialStore,
+            Self::Domain(_) => ErrorCode::Config,
+            _ => ErrorCode::Storage,
+        };
+        (code, Detail::None)
+    }
+}

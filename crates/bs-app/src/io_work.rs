@@ -9,7 +9,8 @@ use bs_docs::{
     DocsError, DocumentJob, DocumentJobProgress, DocumentJobQueue, DocumentRequest,
     ImageTranslationResult, ImageTranslationService, InPlaceImageRenderer, MAX_DOCUMENT_JOBS,
 };
-use bs_storage::{ResultExportService, sanitize_result_stem};
+use bs_platform::diagnostics::{Stage, Trace};
+use bs_storage::{ResultExportService, StorageError, sanitize_result_stem};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use tokio::{
     sync::{Mutex, mpsc::UnboundedSender},
@@ -94,7 +95,13 @@ pub enum IoCommand {
 }
 
 pub enum IoUpdate {
-    Image(i32, String, String, AppResult<Box<ImageTranslationResult>>),
+    Image(
+        i32,
+        String,
+        String,
+        Trace,
+        AppResult<Box<ImageTranslationResult>>,
+    ),
     Document(i32, AppResult<DocumentJobProgress>),
     Saved(AppResult<PathBuf>),
 }
@@ -158,6 +165,8 @@ impl IoWork {
         match command {
             IoCommand::TranslateImage(ticket, input, request) => {
                 self.cancel_image();
+                let trace = Trace::start();
+                trace.step(Stage::ImageQueue);
                 let stop = CancellationToken::new();
                 let token = stop.clone();
                 // Freeze the route before the worker (including clipboard encoding) can yield.
@@ -172,19 +181,16 @@ impl IoWork {
                         ImageInput::Clipboard(_) => "clipboard",
                     };
                     let stem = format!("{}_translated", sanitize_result_stem(stem, 36));
-                    let result = run_image(&lane, &token, async {
-                        let pool = submitted?;
-                        let bytes = input.into_bytes().await?;
-                        service
-                            .translate_submitted_image(bytes, &request, &pool, &token)
-                            .await
-                    })
-                    .await;
+                    let work =
+                        service.translate_submitted_image(input, &request, submitted, &token);
+                    let result =
+                        run_image(&lane, &token, bs_providers::with_trace(trace, work)).await;
                     if let Some(result) = result {
                         let _ = completed.send(IoUpdate::Image(
                             ticket,
                             request.target_language,
                             stem,
+                            trace,
                             result.map(Box::new),
                         ));
                     }
@@ -240,7 +246,12 @@ impl IoWork {
                 if self.documents.contains_key(&ticket) {
                     return;
                 }
+                let trace = Trace::start();
                 if self.documents.len() >= MAX_DOCUMENT_JOBS {
+                    trace.outcome(
+                        Stage::DocumentSubmit,
+                        bs_platform::diagnostics::ErrorCode::Busy,
+                    );
                     let _ = completed
                         .send(IoUpdate::Document(ticket, Err(DocsError::QueueFull.into())));
                     return;
@@ -253,11 +264,15 @@ impl IoWork {
                     // The controller may drain a second command before first polling us.
                     // A change after this check still cannot redirect the frozen submission.
                     if submitting.is_cancelled() {
+                        trace.outcome(
+                            Stage::DocumentSubmit,
+                            bs_platform::diagnostics::ErrorCode::Cancelled,
+                        );
                         let _ = completed
                             .send(IoUpdate::Document(ticket, Err(DocsError::Cancelled.into())));
                         return;
                     }
-                    match submission.await {
+                    match bs_providers::with_trace(trace, submission).await {
                         Ok(mut job) => loop {
                             let state = job.progress.borrow_and_update().clone();
                             let terminal = state.stage.is_terminal();
@@ -341,23 +356,31 @@ impl AppService {
         stop: &CancellationToken,
     ) -> impl Future<Output = AppResult<ImageTranslationResult>> {
         let submitted = self.settings.pool_for_translation(ModuleId::IoTranslate);
-        async move {
-            self.translate_submitted_image(Arc::new(png_bytes), request, &submitted?, stop)
-                .await
-        }
+        let input = ImageInput::File {
+            path: PathBuf::new(),
+            bytes: Arc::new(png_bytes),
+        };
+        self.translate_submitted_image(input, request, submitted, stop)
     }
 
     async fn translate_submitted_image(
         &self,
-        bytes: Arc<Vec<u8>>,
+        input: ImageInput,
         request: &DocumentRequest,
-        submitted: &ModelPoolState,
+        submitted: Result<ModelPoolState, StorageError>,
         stop: &CancellationToken,
     ) -> AppResult<ImageTranslationResult> {
-        let network = self.network()?;
+        // The document service owns diagnostics once it enters the pipeline.
+        let (pool, bytes, network) = async {
+            let pool = submitted?;
+            let bytes = input.into_bytes().await?;
+            Ok::<_, AppError>((pool, bytes, self.network()?))
+        }
+        .await
+        .inspect_err(|error| error.diagnose(bs_providers::current_trace(), Stage::ImagePipeline))?;
         let service = ImageTranslationService::new(&self.settings, &network.ocr, &network.router);
         Ok(service
-            .translate_workspace(bytes, request, submitted, stop)
+            .translate_workspace(bytes, request, &pool, stop)
             .await?)
     }
 
@@ -366,6 +389,7 @@ impl AppService {
         mut result: ImageTranslationResult,
         target: String,
         stem: String,
+        trace: Trace,
     ) -> ImageOutcome {
         let history_id = self.enqueue_history_traced(
             NewHistoryEntry {
@@ -380,7 +404,7 @@ impl AppService {
                 latency_ms: result.latency_ms as i64,
                 result_file_path: None,
             },
-            bs_platform::diagnostics::Trace::start(),
+            trace,
         );
         let export = ImageExport {
             png: std::mem::take(&mut result.translated_png).into(),
@@ -414,20 +438,18 @@ impl AppService {
         let service = self.clone();
         let path = path.to_owned();
         async move {
-            service
-                .start_document(&path, request, stop, allowed?, &submitted?)
-                .await
+            // The queue owns reporting after handoff, including staging failures.
+            let prepare = || Ok::<_, AppError>((allowed?, submitted?, service.document_queue()?));
+            let (allowed, submitted, queue) = prepare().inspect_err(|error| {
+                error.diagnose(bs_providers::current_trace(), Stage::DocumentSubmit)
+            })?;
+            Ok(queue
+                .submit_snapshot(&path, request, stop, allowed, &submitted)
+                .await?)
         }
     }
 
-    async fn start_document(
-        self: &Arc<Self>,
-        path: &Path,
-        request: DocumentRequest,
-        stop: CancellationToken,
-        allowed: bool,
-        submitted: &ModelPoolState,
-    ) -> AppResult<DocumentJob> {
+    fn document_queue(self: &Arc<Self>) -> AppResult<&DocumentJobQueue> {
         let network = self.network()?;
         let queue = self.documents.get_or_init(|| {
             let service = Arc::downgrade(self);
@@ -445,9 +467,7 @@ impl AppService {
                 },
             )
         });
-        Ok(queue
-            .submit_snapshot(path, request, stop, allowed, submitted)
-            .await?)
+        Ok(queue)
     }
 
     #[cfg(test)]

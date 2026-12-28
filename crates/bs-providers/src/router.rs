@@ -131,7 +131,9 @@ impl TranslationRouter {
         expected: Option<&ModelAsset>,
     ) -> Result<TranslationResult, ProviderError> {
         let started = Instant::now();
-        let mut diagnostics = Operation::start(
+        let trace = crate::current_trace();
+        let mut diagnostics = Operation::start_traced(
+            trace,
             OperationKind::Translate,
             request
                 .module_id
@@ -139,7 +141,7 @@ impl TranslationRouter {
             started,
         );
         let result = crate::with_trace(
-            crate::current_trace(),
+            trace,
             self.translate_request(request, input, expected, started, &mut diagnostics),
         )
         .await;
@@ -248,7 +250,7 @@ impl TranslationRouter {
             target_prefix.as_str(),
             "zh" | "ja" | "th" | "lo" | "km" | "my"
         );
-        for chunk in chunks {
+        for (index, chunk) in chunks.into_iter().enumerate() {
             let trimmed = chunk.text.trim();
             if trimmed.is_empty() {
                 output.push_str(&chunk.text);
@@ -269,7 +271,14 @@ impl TranslationRouter {
                 request,
                 text,
             };
-            let segment = adapter.translate(&context).await?;
+            let segment = adapter.translate(&context).await.inspect_err(|error| {
+                use bs_platform::diagnostics::{Detail, Stage};
+                crate::current_trace().report(
+                    Stage::TranslationChunk,
+                    error.diagnostic_code(),
+                    Detail::Index(index + 1),
+                );
+            })?;
             let translated = if chunked {
                 segment.text.trim()
             } else {

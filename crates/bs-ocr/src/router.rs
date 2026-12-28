@@ -322,9 +322,10 @@ impl OcrPoolRouter {
     ) -> Result<OcrResult, ProviderError> {
         let started = Instant::now();
         let module = request.module();
-        let mut diagnostics = Operation::start(OperationKind::Ocr, module, started);
+        let trace = bs_providers::current_trace();
+        let mut diagnostics = Operation::start_traced(trace, OperationKind::Ocr, module, started);
         let result = bs_providers::with_trace(
-            bs_providers::current_trace(),
+            trace,
             self.recognize_image(request, language, &image, started, &mut diagnostics),
         )
         .await;
@@ -463,6 +464,8 @@ impl OcrPoolRouter {
                         let Some((id, name)) = Self::missing_files_fallback(&asset) else {
                             return Err(error);
                         };
+                        bs_providers::current_trace()
+                            .outcome(Stage::OcrFallback, ErrorCode::Fallback);
                         engine_id = id.into();
                         engine_name = name.into();
                         if let Some(diagnostics) = diagnostics {
@@ -599,6 +602,9 @@ async fn recognize_native(
     language: &str,
 ) -> Result<(Vec<bs_core::OcrLine>, Vec<bs_core::OcrWordPair>), ProviderError> {
     let language = language.to_owned();
+    // The Tokio request scope is not inherited by the blocking WinRT worker.
+    #[cfg(windows)]
+    let trace = bs_providers::current_trace();
     let result = match image {
         ImageInput::Encoded(bytes) => {
             native_worker(
@@ -607,8 +613,10 @@ async fn recognize_native(
                 move |bytes| {
                     #[cfg(windows)]
                     let result = match native_patch(&bytes) {
-                        Some(patch) => WindowsNativeOcr.frame_with_words(&patch, &language),
-                        None => WindowsNativeOcr.image_with_words(&bytes, &language),
+                        Some(patch) => {
+                            WindowsNativeOcr.frame_with_words_traced(&patch, &language, trace)
+                        }
+                        None => WindowsNativeOcr.image_with_words_traced(&bytes, &language, trace),
                     };
                     #[cfg(not(windows))]
                     let result = PlatformBundle.recognize_image(&bytes, &language);
@@ -626,8 +634,11 @@ async fn recognize_native(
                     let result = {
                         let patch =
                             crate::contrast::enhance(frame.width, frame.height, &frame.rgba);
-                        WindowsNativeOcr
-                            .frame_with_words(patch.as_ref().unwrap_or(&frame), &language)
+                        WindowsNativeOcr.frame_with_words_traced(
+                            patch.as_ref().unwrap_or(&frame),
+                            &language,
+                            trace,
+                        )
                     };
                     #[cfg(not(windows))]
                     let result = PlatformBundle.recognize_image(&encode_frame(&frame)?, &language);

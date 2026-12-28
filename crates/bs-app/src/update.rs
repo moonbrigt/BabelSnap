@@ -7,7 +7,7 @@ use bs_core::{
     APP_VERSION, UiLanguage,
     update::{InstallKind, show_background_update},
 };
-use bs_platform::diagnostics::{self, ErrorCode, UpdateStage};
+use bs_platform::diagnostics::{self, ErrorCode, Trace, UpdateStage};
 use bs_providers::{
     DownloadProgress, Release, TranslationHttpClient, UpdateCheckOutcome, UpdateDownloadError,
     check_latest_release, download_update,
@@ -47,10 +47,16 @@ pub(crate) enum UpdateEvent {
     Exit,
 }
 
+pub(crate) enum Package {
+    Verified(bs_providers::VerifiedUpdate),
+    #[cfg(test)]
+    Simulated(u64),
+}
+
 pub(crate) enum Message {
     Checked(UpdateCheckOutcome),
     Progress(DownloadProgress),
-    Downloaded(Result<bs_providers::VerifiedUpdate, UpdateDownloadError>),
+    Downloaded(Trace, Result<Package, UpdateDownloadError>),
     Applied(Result<(), String>),
 }
 
@@ -60,6 +66,12 @@ enum Job {
         cancel: CancellationToken,
     },
     Apply(JoinHandle<()>),
+}
+
+impl Message {
+    fn downloaded(result: Result<Package, UpdateDownloadError>) -> Self {
+        Self::Downloaded(bs_providers::current_trace(), result)
+    }
 }
 
 pub(crate) struct Updates {
@@ -134,20 +146,23 @@ impl Updates {
         }
         let tx = self.tx.clone();
         let http = update_http(service);
-        self.check = Some(tokio::spawn(async move {
-            let start = Instant::now();
-            let result = match http {
-                Ok(http) => check_latest_release(&http, APP_VERSION).await,
-                Err(_) => UpdateCheckOutcome::Unavailable,
-            };
-            let outcome = if result == UpdateCheckOutcome::Unavailable {
-                ErrorCode::Network
-            } else {
-                ErrorCode::Ok
-            };
-            record(UpdateStage::Check, start, outcome, 0);
-            let _ = tx.send(Message::Checked(result));
-        }));
+        self.check = Some(tokio::spawn(bs_providers::with_trace(
+            diagnostics::Trace::start(),
+            async move {
+                let start = Instant::now();
+                let result = match http {
+                    Ok(http) => check_latest_release(&http, APP_VERSION).await,
+                    Err(_) => UpdateCheckOutcome::Unavailable,
+                };
+                let outcome = if result == UpdateCheckOutcome::Unavailable {
+                    ErrorCode::Network
+                } else {
+                    ErrorCode::Ok
+                };
+                record(UpdateStage::Check, start, outcome, 0);
+                let _ = tx.send(Message::Checked(result));
+            },
+        )));
     }
 
     pub fn action(
@@ -223,56 +238,73 @@ impl Updates {
         emit(Event::Update(UpdateEvent::Progress(
             DownloadProgress::Bytes(0, None),
         )));
-        let task = tokio::spawn(async move {
-            let started = Instant::now();
-            let (mut bytes, mut last) = (0, started);
-            let result = match http {
-                Ok(http) => {
-                    download_update(&http, &release, kind, cancelled, |progress| {
-                        match progress {
-                            DownloadProgress::Bytes(done, total) => {
-                                bytes = done;
-                                if done != 0
-                                    && Some(done) != total
-                                    && last.elapsed() < Duration::from_millis(80)
-                                {
-                                    return;
+        let task = tokio::spawn(bs_providers::with_trace(
+            diagnostics::Trace::start(),
+            async move {
+                let started = Instant::now();
+                let (mut bytes, mut last) = (0, started);
+                let result = match http {
+                    Ok(http) => {
+                        download_update(&http, &release, kind, cancelled, |progress| {
+                            match progress {
+                                DownloadProgress::Bytes(done, total) => {
+                                    bytes = done;
+                                    if done != 0
+                                        && Some(done) != total
+                                        && last.elapsed() < Duration::from_millis(80)
+                                    {
+                                        return;
+                                    }
+                                    last = Instant::now();
                                 }
-                                last = Instant::now();
+                                DownloadProgress::Verifying(done) => {
+                                    bytes = done;
+                                    record(UpdateStage::Download, started, ErrorCode::Ok, done);
+                                }
                             }
-                            DownloadProgress::Verifying(done) => {
-                                bytes = done;
-                                record(UpdateStage::Download, started, ErrorCode::Ok, done);
-                            }
-                        }
-                        let _ = tx.send(Message::Progress(progress));
-                    })
-                    .await
-                }
-                Err(_) => Err(UpdateDownloadError::Network),
-            };
-            let (stage, outcome) = match &result {
-                Ok(_) => (UpdateStage::Verify, ErrorCode::Ok),
-                Err(UpdateDownloadError::Cancelled) => {
-                    (UpdateStage::Download, ErrorCode::Cancelled)
-                }
-                Err(UpdateDownloadError::Checksum(_)) => {
-                    (UpdateStage::Verify, ErrorCode::Validation)
-                }
-                Err(_) => (UpdateStage::Download, ErrorCode::Failed),
-            };
-            record(
-                stage,
-                if matches!(stage, UpdateStage::Verify) {
-                    last
-                } else {
-                    started
-                },
-                outcome,
-                bytes,
-            );
-            let _ = tx.send(Message::Downloaded(result));
-        });
+                            let _ = tx.send(Message::Progress(progress));
+                        })
+                        .await
+                    }
+                    Err(_) => Err(UpdateDownloadError::Network),
+                };
+                let (stage, outcome) = match &result {
+                    Ok(_) => (UpdateStage::Verify, ErrorCode::Ok),
+                    Err(UpdateDownloadError::Cancelled) => {
+                        (UpdateStage::Download, ErrorCode::Cancelled)
+                    }
+                    Err(UpdateDownloadError::Checksum(_)) => {
+                        (UpdateStage::Verify, ErrorCode::Checksum)
+                    }
+                    Err(UpdateDownloadError::Storage) => {
+                        (UpdateStage::Download, ErrorCode::Storage)
+                    }
+                    Err(UpdateDownloadError::Network) => {
+                        (UpdateStage::Download, ErrorCode::Network)
+                    }
+                    Err(UpdateDownloadError::TooLarge) => {
+                        (UpdateStage::Download, ErrorCode::PayloadTooLarge)
+                    }
+                    Err(UpdateDownloadError::MissingAsset) => {
+                        (UpdateStage::Download, ErrorCode::Unavailable)
+                    }
+                    Err(UpdateDownloadError::Untrusted) => {
+                        (UpdateStage::Download, ErrorCode::Validation)
+                    }
+                };
+                record(
+                    stage,
+                    if matches!(stage, UpdateStage::Verify) {
+                        last
+                    } else {
+                        started
+                    },
+                    outcome,
+                    bytes,
+                );
+                let _ = tx.send(Message::downloaded(result.map(Package::Verified)));
+            },
+        ));
         self.job = Some(Job::Download { task, cancel });
     }
 
@@ -302,7 +334,7 @@ impl Updates {
                 UpdateEvent::Checked(outcome)
             }
             Message::Progress(progress) => UpdateEvent::Progress(progress),
-            Message::Downloaded(result) => {
+            Message::Downloaded(trace, result) => {
                 let Some(Job::Download { cancel, .. }) = self.job.take() else {
                     return;
                 };
@@ -311,7 +343,7 @@ impl Updates {
                 } else {
                     match result {
                         Ok(package) => {
-                            self.apply(service, package);
+                            self.apply(service, package, trace);
                             UpdateEvent::Applying
                         }
                         Err(error) => UpdateEvent::Error(error.to_string()),
@@ -329,7 +361,7 @@ impl Updates {
         emit(Event::Update(event));
     }
 
-    fn apply(&mut self, service: &AppService, package: bs_providers::VerifiedUpdate) {
+    fn apply(&mut self, service: &AppService, package: Package, trace: Trace) {
         let paths = service.paths.clone();
         let kind = self.kind;
         let language = service
@@ -340,14 +372,22 @@ impl Updates {
         let tx = self.tx.clone();
         self.job = Some(Job::Apply(tokio::task::spawn_blocking(move || {
             let start = Instant::now();
-            let bytes = package.path().metadata().map_or(0, |m| m.len());
-            let result = launch(&paths, package, kind, language);
+            let (bytes, result) = match package {
+                Package::Verified(package) => {
+                    let bytes = package.path().metadata().map_or(0, |m| m.len());
+                    (bytes, launch(&paths, package, kind, language))
+                }
+                #[cfg(test)]
+                Package::Simulated(bytes) => (bytes, Ok(())),
+            };
             let outcome = if result.is_ok() {
                 ErrorCode::Ok
             } else {
                 ErrorCode::Failed
             };
-            record(UpdateStage::Apply, start, outcome, bytes);
+            bs_providers::with_trace_sync(trace, || {
+                record(UpdateStage::Apply, start, outcome, bytes)
+            });
             let _ = tx.send(Message::Applied(result));
         })));
     }
@@ -383,7 +423,58 @@ fn update_http(
 }
 
 fn record(stage: UpdateStage, start: Instant, outcome: ErrorCode, bytes: u64) {
-    diagnostics::record(|| diagnostics::Event::update(stage, outcome, start.elapsed(), bytes));
+    diagnostics::record(|| {
+        diagnostics::Event::update_traced(
+            bs_providers::current_trace(),
+            stage,
+            outcome,
+            start.elapsed(),
+            bytes,
+        )
+    });
+}
+
+#[tokio::test]
+async fn developer_update_apply_inherits_download_and_verify_trace() {
+    if !crate::tests::in_diagnostics_process() {
+        return;
+    }
+    let fixture = crate::tests::Fixture::new(false);
+    let _session = diagnostics::start(&fixture.paths.data_root).unwrap();
+    diagnostics::set_developer(&fixture.paths.data_root, true).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut updates = Updates::new(tx.clone());
+    let task = tokio::spawn(bs_providers::with_trace(Trace::start(), async move {
+        record(UpdateStage::Download, Instant::now(), ErrorCode::Ok, 123);
+        record(UpdateStage::Verify, Instant::now(), ErrorCode::Ok, 123);
+        tx.send(Message::downloaded(Ok(Package::Simulated(123))))
+            .unwrap();
+    }));
+    updates.job = Some(Job::Download {
+        task,
+        cancel: CancellationToken::new(),
+    });
+    updates.complete(rx.recv().await.unwrap(), &fixture.service, &|event| {
+        assert!(matches!(event, Event::Update(UpdateEvent::Applying)));
+    });
+    updates.shutdown().await;
+    assert!(matches!(rx.recv().await, Some(Message::Applied(Ok(())))));
+    let log = diagnostics::archive().unwrap().logs;
+    let records = log
+        .lines()
+        .filter(|line| line.starts_with("update "))
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 3);
+    let id = records[0]
+        .split_ascii_whitespace()
+        .find(|field| field.starts_with("id="))
+        .unwrap();
+    assert_ne!(id, "id=0");
+    for (line, stage) in records.iter().zip(["download", "verify", "apply"]) {
+        assert!(line.contains(&format!("stage={stage} ")));
+        assert!(line.contains("bytes=123 ") && line.contains("outcome=ok"));
+        assert!(line.split_ascii_whitespace().any(|field| field == id));
+    }
 }
 
 #[cfg(windows)]

@@ -37,6 +37,10 @@ async fn llama_fixture(args: &[std::ffi::OsString]) {
         let index = args.iter().position(|arg| arg == name).unwrap();
         args[index + 1].to_str().unwrap()
     };
+    if std::path::Path::new(flag("--model")).ends_with("exit-47.gguf") {
+        eprintln!("private fixture stderr");
+        std::process::exit(47);
+    }
     let pair = bs_core::catalog::vision_package(flag("--alias"));
     if let Some(package) = pair {
         let main = std::path::Path::new(flag("--model"));
@@ -132,7 +136,10 @@ async fn llama_fixture(args: &[std::ffi::OsString]) {
 }
 
 async fn exercise_runtime() {
+    use bs_platform::diagnostics;
     let env = TestEnvironment::new(false);
+    let _session = diagnostics::start(&env.paths.data_root).unwrap();
+    diagnostics::set_developer(&env.paths.data_root, true).unwrap();
     let http = Arc::new(TranslationHttpClient::with_timeout(Duration::from_millis(60)).unwrap());
     let runtime = Arc::new(LocalLlamaRuntime::with_options(
         env.paths.data_root.clone(),
@@ -162,6 +169,34 @@ async fn exercise_runtime() {
         env.secrets.clone(),
         http,
         runtime.clone(),
+    );
+    // A real nonzero child exit must survive the generic runtime error mapping.
+    let failed = env.paths.data_root.join("exit-47.gguf");
+    std::fs::write(&failed, b"fixture").unwrap();
+    env.configure(model_id, |asset| asset.local_file_path = Some(failed), &[]);
+    assert!(
+        router
+            .translate(&translation(
+                model_id,
+                "private failure input",
+                "auto",
+                "zh-Hans"
+            ))
+            .await
+            .is_err()
+    );
+    let report = diagnostics::archive().unwrap();
+    assert!(
+        report
+            .errors
+            .lines()
+            .any(|line| line.contains("stage=ModelExit") && line.contains("exit=47"))
+    );
+    assert!(!report.logs.contains("private") && !report.logs.contains(".gguf"));
+    env.configure(
+        model_id,
+        |asset| asset.local_file_path = Some(env.paths.data_root.join("mock.gguf")),
+        &[],
     );
     let mut status_updates = runtime.subscribe();
     let request = translation(model_id, "slow inference", "auto", "zh-Hans");
@@ -211,6 +246,25 @@ async fn exercise_runtime() {
         .translated_text;
     assert_ne!(first_key, next_key);
     exercise_vision(&env, &router).await;
+    let archive = diagnostics::archive().unwrap();
+    assert!(archive.logs.contains("stage=ModelHealth"));
+    assert!(archive.logs.contains("stage=ModelStop"));
+    assert!(
+        archive
+            .logs
+            .lines()
+            .any(|line| line.starts_with("vision ") && line.contains("outcome=ok"))
+    );
+    for secret in [
+        &first_key[..],
+        &next_key,
+        "data:image",
+        "echo fixture token",
+        "本地译文",
+        "127.0.0.1",
+    ] {
+        assert!(!archive.logs.contains(secret));
+    }
     assert!(router.test_connection(model_id).await.ok);
     assert_eq!(runtime.status().await.model_id.as_deref(), Some(model_id));
     let child_pid = runtime.status().await.pid.unwrap();

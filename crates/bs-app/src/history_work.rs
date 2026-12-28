@@ -34,6 +34,23 @@ pub(crate) enum Work {
     Stop,
 }
 
+impl Work {
+    fn diagnostics(&self) -> (Trace, Stage) {
+        match self {
+            Self::Record(record) => (record.trace.or_start(), Stage::HistoryWrite),
+            Self::Export(outcome, _) => (outcome.trace.or_start(), Stage::ResultExport),
+            Self::Image(..) => (Trace::start(), Stage::ResultExport),
+            Self::Search(..) => (Trace::start(), Stage::HistoryQuery),
+            Self::Delete(_) => (Trace::start(), Stage::HistoryDelete),
+            Self::Purge(..) => (Trace::start(), Stage::HistoryPurge),
+            Self::Clear => (Trace::start(), Stage::HistoryClear),
+            #[cfg(test)]
+            Self::Pause(_) => (Trace::default(), Stage::HistoryWrite),
+            Self::Stop => (Trace::default(), Stage::Shutdown),
+        }
+    }
+}
+
 type Update = AppResult<Option<Event>>;
 
 pub(crate) struct Queue {
@@ -100,9 +117,12 @@ impl Queue {
     }
 
     pub fn submit(&self, work: Work) -> AppResult<()> {
-        self.work
-            .try_send(work)
-            .map_err(|_| AppError::Message("history-busy"))
+        self.work.try_send(work).map_err(|rejected| {
+            let (trace, stage) = rejected.into_inner().diagnostics();
+            let error = AppError::Message("history-busy");
+            error.diagnose(trace, stage);
+            error
+        })
     }
 
     pub async fn shutdown(&self, task: JoinHandle<()>) {
@@ -173,7 +193,7 @@ impl AppService {
             entry,
             created: now_ms(),
             retention,
-            trace: Trace::start(),
+            trace: bs_providers::current_trace(),
             ack: Some(ack),
         });
         match queue.submit(work) {
@@ -194,11 +214,15 @@ impl AppService {
             )?;
             Ok(())
         };
-        let saved = write().is_ok();
+        let result = write();
+        let saved = result.is_ok();
         let elapsed = started.elapsed();
         let mut report_failure = false;
         for record in records {
             record.trace.duration(Stage::HistoryWrite, elapsed);
+            if let Err(error) = &result {
+                error.diagnose(record.trace, Stage::HistoryWrite);
+            }
             if let Some(ack) = record.ack {
                 let _ = ack.send(saved);
             } else if !saved {
@@ -212,6 +236,16 @@ impl AppService {
     }
 
     fn run_history(&self, work: Work) -> Update {
+        let (trace, stage) = work.diagnostics();
+        let result = self.execute(work);
+        match &result {
+            Err(error) | Ok(Some(Event::History(_, Err(error)))) => error.diagnose(trace, stage),
+            _ => trace.outcome(stage, bs_platform::diagnostics::ErrorCode::Ok),
+        }
+        result
+    }
+
+    fn execute(&self, work: Work) -> Update {
         match work {
             Work::Record(_) => unreachable!("records handled by the ordered batch writer"),
             Work::Search(ticket, query, retention) => Ok(Some(Event::History(
@@ -241,4 +275,92 @@ impl AppService {
             Work::Stop => unreachable!(),
         }
     }
+}
+
+#[test]
+fn developer_history_rejections_use_the_job_stage_and_original_trace() {
+    use crate::tests::history_entry;
+    use bs_platform::diagnostics;
+    if !crate::tests::in_diagnostics_process() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let _session = diagnostics::start(root.path()).unwrap();
+    let before_enable = Trace::start();
+    diagnostics::set_developer(root.path(), true).unwrap();
+    let (work, jobs) = mpsc::channel(1);
+    let queue = Queue {
+        work,
+        updates: mpsc::unbounded_channel().0,
+    };
+    queue.submit(Work::Clear).unwrap();
+    let reject = |job| {
+        assert!(matches!(
+            queue.submit(job),
+            Err(AppError::Message("history-busy"))
+        ))
+    };
+    reject(Work::Search(
+        7,
+        HistoryQuery::default(),
+        HistoryRetention::Forever,
+    ));
+    reject(Work::Delete("private".into()));
+    reject(Work::Purge(HistoryRetention::Forever, 0));
+    let trace = Trace::start();
+    trace.step(Stage::WindowResponse);
+    reject(Work::Record(Record {
+        id: Uuid::new_v4(),
+        entry: history_entry(),
+        created: now_ms(),
+        retention: HistoryRetention::Forever,
+        trace,
+        ack: None,
+    }));
+    drop(jobs);
+    reject(Work::Clear);
+    for trace in [trace, before_enable] {
+        reject(Work::Export(
+            TranslationOutcome {
+                trace,
+                entry: history_entry(),
+                history_id: None,
+            },
+            "private".into(),
+        ));
+    }
+    let log = diagnostics::archive().unwrap().logs;
+    let id = log
+        .lines()
+        .find(|line| line.contains("stage=WindowResponse "))
+        .unwrap()
+        .split_ascii_whitespace()
+        .find(|field| field.starts_with("id="))
+        .unwrap();
+    let busy = log
+        .lines()
+        .filter(|line| line.contains("outcome=busy"))
+        .collect::<Vec<_>>();
+    assert_eq!(busy.len(), 7);
+    assert!(busy[6].contains("stage=ResultExport "));
+    assert!(
+        busy[6]
+            .split_ascii_whitespace()
+            .any(|field| field.starts_with("id=") && field != "id=0" && field != id)
+    );
+    for (line, stage) in busy.iter().zip([
+        "HistoryQuery",
+        "HistoryDelete",
+        "HistoryPurge",
+        "HistoryWrite",
+        "HistoryClear",
+        "ResultExport",
+    ]) {
+        assert!(line.contains(&format!("stage={stage} ")));
+        assert_eq!(
+            line.split_ascii_whitespace().any(|field| field == id),
+            matches!(stage, "HistoryWrite" | "ResultExport")
+        );
+    }
+    assert!(!log.contains("private") && !log.contains("fixture alpha"));
 }

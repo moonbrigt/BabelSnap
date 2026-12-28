@@ -178,6 +178,9 @@ async fn run<T>(
     if scope.is_cancelled() {
         return disabled(reply);
     }
+    if let Err(error) = &result {
+        error.diagnose(trace, Stage::CaptureWork);
+    }
     match result {
         Ok((value, Some(entry))) => deliver(service, reply, value, entry, trace),
         result => {
@@ -272,8 +275,8 @@ impl CaptureWork {
         };
         tokio::spawn(async move {
             match self {
-                Self::SilentOcr(frame, reply, _) => {
-                    run(&service, scope, Trace::start(), reply, async {
+                Self::SilentOcr(frame, reply, clipboard) => {
+                    run(&service, scope, clipboard.trace, reply, async {
                         Ok((
                             super::silent_ocr::recognize(
                                 &service,

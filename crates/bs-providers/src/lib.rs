@@ -41,6 +41,11 @@ pub async fn with_trace<T>(trace: Trace, work: impl Future<Output = T>) -> T {
     REQUEST_TRACE.scope(trace, work).await
 }
 
+/// Preserve the request when moving synchronous work to a blocking worker.
+pub fn with_trace_sync<T>(trace: Trace, work: impl FnOnce() -> T) -> T {
+    REQUEST_TRACE.sync_scope(trace, work)
+}
+
 /// A standalone router or benchmark starts its own operation.
 pub fn current_trace() -> Trace {
     REQUEST_TRACE

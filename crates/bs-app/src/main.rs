@@ -16,6 +16,8 @@ mod model_files;
 mod model_view;
 mod models;
 mod pool_ui;
+#[cfg(windows)]
+mod save_dialog;
 mod selection;
 mod shortcuts;
 mod translation_ui;
@@ -243,6 +245,8 @@ fn run_app(
         match desktop::start_tray(&window, tray.clone(), quitting.clone(), connection.sender()) {
             Ok(worker) => worker,
             Err(error) => {
+                use bs_platform::diagnostics::{ErrorCode, Stage, Trace};
+                Trace::start().outcome(Stage::Tray, ErrorCode::Unavailable);
                 eprintln!("{APP_NAME}: {error}");
                 tray.lock().expect("tray state poisoned").initialized = true;
                 if !show {

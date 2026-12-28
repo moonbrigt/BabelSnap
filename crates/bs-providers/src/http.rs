@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::ProviderError;
 
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const FOLLOWED_REDIRECTS: &[u16] = &[301, 302, 303, 307, 308];
 pub const DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 pub struct TranslationHttpClient {
@@ -68,6 +69,16 @@ impl TranslationHttpClient {
     }
 
     pub(crate) async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> {
+        self.send_accepting(request, &[]).await
+    }
+
+    /// Some callers handle a non-2xx response as part of the normal protocol.
+    /// This only affects diagnostics. The caller still validates the response.
+    pub(crate) async fn send_accepting(
+        &self,
+        request: RequestBuilder,
+        expected: &[u16],
+    ) -> Result<Response, ProviderError> {
         let mut request = request.build().map_err(ProviderError::http)?;
         if let Some(mock) = self
             .origin_overrides
@@ -89,6 +100,23 @@ impl TranslationHttpClient {
         // validating the body remains part of the adapter's end-to-end time.
         let response = client.execute(request).await;
         trace.step(Stage::NetworkResponse);
+        if bs_platform::diagnostics::enabled()
+            && let Ok(reply) = &response
+        {
+            use bs_platform::diagnostics::{Detail, ErrorCode};
+            let status = reply.status();
+            let detail = Detail::Http(status.as_u16());
+            if !status.is_success() && !expected.contains(&status.as_u16()) {
+                // Standalone support requests get an id only on failure.
+                crate::current_trace().report(
+                    Stage::NetworkResponse,
+                    ProviderError::status(status.as_u16()).diagnostic_code(),
+                    detail,
+                );
+            } else {
+                trace.report(Stage::NetworkResponse, ErrorCode::Ok, detail);
+            }
+        }
         response.map_err(ProviderError::http)
     }
 
@@ -127,12 +155,13 @@ impl TranslationHttpClient {
         let mut url = fixed_url("https://www.bing.com/translator");
         for redirects in 0..=3 {
             let response = self
-                .send(
+                .send_accepting(
                     self.request(Method::GET, url.clone())
                         .header(header::USER_AGENT, DESKTOP_USER_AGENT),
+                    FOLLOWED_REDIRECTS,
                 )
                 .await?;
-            if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if FOLLOWED_REDIRECTS.contains(&response.status().as_u16()) {
                 url = response
                     .headers()
                     .get(header::LOCATION)
@@ -250,7 +279,13 @@ pub(crate) fn check_status(response: &Response) -> Result<(), ProviderError> {
 }
 
 async fn body_bytes(mut response: Response) -> Result<Vec<u8>, ProviderError> {
-    let too_large = || ProviderError::Upstream(502, "服务响应超过 4 MB，请缩短文本后重试".into());
+    let too_large = || {
+        crate::current_trace().outcome(
+            Stage::NetworkBody,
+            bs_platform::diagnostics::ErrorCode::PayloadTooLarge,
+        );
+        ProviderError::Upstream(502, "服务响应超过 4 MB，请缩短文本后重试".into())
+    };
     if response
         .content_length()
         .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)

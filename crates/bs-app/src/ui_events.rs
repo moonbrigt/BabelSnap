@@ -195,6 +195,21 @@ pub(crate) fn on_event(ui: &MainWindow, state: &mut UiState, event: Event) {
             crate::pool_ui::paint_pool(ui, state);
             pool_feedback(ui, feedback::notice("model-saved", english).into(), false);
         }
+        Event::DiagnosticsExported(result) => {
+            ui.set_exporting_diagnostics(false);
+            match result {
+                Ok(path) => toast(
+                    ui,
+                    format!(
+                        "{} {}",
+                        tr(english, "日志已保存到", "Logs saved to"),
+                        path.display()
+                    ),
+                    false,
+                ),
+                Err(()) => show_notice(ui, "diagnostics-export-failed", true),
+            }
+        }
         Event::Exported(path) => toast(
             ui,
             format!("{} {}", tr(english, "已保存到", "Saved to"), path.display()),
