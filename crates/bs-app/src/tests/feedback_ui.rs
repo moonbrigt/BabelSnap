@@ -1179,6 +1179,65 @@ fn swap_during_an_earlier_save_does_not_relabel_the_previous_translation() {
     assert_eq!(ui.get_source_text(), "hello");
 }
 
+#[test]
+fn developer_actions_fit_and_export_accepts_tab_enter_and_click() {
+    let clock = TestClock::install();
+    let ui = MainWindow::new().unwrap();
+    ui.set_ready(true);
+    ui.set_active_page(UiPage::Developer);
+    ui.set_diagnostic_path("C:\\fixture\\logs\\diagnostics.log".into());
+    ui.set_diagnostic_rows(ModelRc::from(
+        vec![
+            crate::DiagnosticRow {
+                label: "Selection translation".into(),
+                value: "openai-compatible".into()
+            };
+            6
+        ]
+        .as_slice(),
+    ));
+    let count = Rc::new(Cell::new(0));
+    let activated = count.clone();
+    ui.on_export_diagnostics(move || activated.set(activated.get() + 1));
+    show(&ui);
+    let window = ui.window();
+    for en in [false, true] {
+        ui.global::<crate::I18n>().set_english(en);
+        for width in [820, 1040] {
+            window.set_size(LogicalSize::new(width as f32, 560.));
+            ui.set_diagnostic_disk_write_failed(width == 820);
+            clock.advance(300);
+            let frame = window.take_snapshot().unwrap();
+            assert_eq!(frame.width(), width as u32);
+            let (x, y) = frame
+                .as_slice()
+                .iter()
+                .enumerate()
+                .find_map(|(index, p)| {
+                    let (x, y) = (index % width, index / width);
+                    (x > width - 150 && y < 95 && [p.r, p.g, p.b] == DARK_EDGE).then_some((x, y))
+                })
+                .expect("visible primary action in the header");
+            assert!(pixels(&frame, DARK_EDGE, width - 150..width, 0..95) > 1100);
+            let before = count.get();
+            click(window, (x + 8) as f32, (y + 12) as f32);
+            assert_eq!(count.get(), before + 1);
+            ui.set_exporting_diagnostics(true);
+            click(window, (x + 8) as f32, (y + 12) as f32);
+            assert_eq!(count.get(), before + 1);
+            ui.set_exporting_diagnostics(false);
+            for _ in 0..24 {
+                key(window, Key::Tab);
+                key(window, Key::Return);
+                if count.get() > before + 1 {
+                    break;
+                }
+            }
+            assert_eq!(count.get(), before + 2, "keyboard export");
+        }
+    }
+}
+
 #[tokio::test]
 async fn auto_swap_commits_only_after_save_and_only_for_the_unedited_source() {
     use crate::{
@@ -1753,6 +1812,7 @@ async fn developer_mode_connects_labs_logging_and_sanitized_copy() {
     assert!(copied.contains(&format!("Version: v{}", bs_core::APP_VERSION)));
     assert!(copied.contains("Mode: Isolated"));
     assert!(copied.contains("RSS: "));
+    assert!(!copied.contains("Displays: count="));
     assert!(!copied.contains(&*path.to_string_lossy()));
     for output in [fs::read_to_string(path).unwrap().as_str(), &copied] {
         assert!(expected.iter().all(|marker| output.contains(marker)));
@@ -1761,7 +1821,124 @@ async fn developer_mode_connects_labs_logging_and_sanitized_copy() {
         assert!(!output.contains(&endpoint));
     }
 
+    let failed_request = diagnostics::archive().unwrap();
+    let response = failed_request
+        .logs
+        .lines()
+        .find(|line| line.contains("http=503"))
+        .unwrap();
+    let id = response
+        .split_ascii_whitespace()
+        .find(|v| v.starts_with("id="))
+        .unwrap();
+    assert!(failed_request.errors.contains("http=503"));
+    assert!(
+        failed_request
+            .logs
+            .lines()
+            .any(|line| line.starts_with("translate ")
+                && line.contains("outcome=upstream")
+                && line.split_ascii_whitespace().any(|v| v == id))
+    );
+
+    bridge.bind_export(&ui, |_, _| Ok(None));
+    ui.invoke_export_diagnostics();
+    assert_eq!(ui.get_toast(), "已取消导出日志");
+    assert!(!ui.get_exporting_diagnostics());
+    bridge.bind_export(&ui, |_, _| Err(3002));
+    ui.invoke_export_diagnostics();
+    assert!(ui.get_toast_warning());
+    assert!(!ui.get_exporting_diagnostics());
+
+    let bad_destination = path.join("invalid.txt");
+    bridge.bind_export(&ui, move |_, _| Ok(Some(bad_destination.clone())));
+    ui.invoke_export_diagnostics();
+    assert!(ui.get_exporting_diagnostics());
+    reflect(
+        next(&mut events, |e| {
+            matches!(e, Event::DiagnosticsExported(Err(())))
+        })
+        .await,
+    );
+    assert!(ui.get_toast_warning() && !ui.get_exporting_diagnostics());
+    assert!(ui.get_toast().contains("无法导出日志"));
+
+    // A closed log segment and a forged record must not bypass the writer's privacy boundary.
+    let old = path.with_extension("log.1");
+    fs::write(&old, concat!(
+        "capture unix_ms=13 stage=enumerate_windows count=907 elapsed_ms=1\n",
+        "translate unix_ms=42 stage=complete engine=diagnostic-fixture-private-name\n",
+        "selection unix_ms=43 stage=gesture outcome=https://example.invalid/?token=diagnostic-fixture-private\n",
+        "timing unix_ms=12 stage=WindowReady path=C:\\Users\\diagnostic-fixture-private\n",
+    )).unwrap();
+    #[cfg(windows)]
+    let destination = fixture
+        .paths
+        .data_root
+        .join("diagnostic-fixture-private-report.txt");
+    #[cfg(not(windows))]
+    let destination = fixture.paths.data_root.clone();
+    bridge.bind_export(&ui, move |_, _| Ok(Some(destination.clone())));
+    ui.invoke_export_diagnostics();
+    assert!(ui.get_exporting_diagnostics());
+    let event = next(&mut events, |e| matches!(e, Event::DiagnosticsExported(_))).await;
+    let Event::DiagnosticsExported(Ok(ref saved)) = event else {
+        panic!("export failed")
+    };
+    let report = fs::read_to_string(saved).unwrap();
+    let (header, _) = report.split_once("\nFeatures and bindings\n").unwrap();
+    for feature in bs_core::LabsCatalog::all() {
+        assert!(!header.contains(&format!("{}: ", feature.title_en)));
+    }
+    let displays = header.split_once("\nDisplays: count=").unwrap().1;
+    let mut lines = displays.lines();
+    let count = lines.next().unwrap().parse::<usize>().unwrap();
+    assert_eq!(lines.clone().count(), count);
+    for line in lines {
+        let mut fields = line.split_whitespace();
+        assert_eq!(fields.next(), Some("monitor"));
+        for key in ["x=", "y=", "width=", "height=", "dpi="] {
+            let value = fields.next().unwrap().strip_prefix(key).unwrap();
+            assert!(value.parse::<i32>().is_ok());
+        }
+        assert!(matches!(
+            fields.next(),
+            Some("primary=true" | "primary=false")
+        ));
+        assert_eq!(fields.next(), None);
+    }
+    for value in [
+        "Mode: Isolated",
+        "Features and bindings",
+        "RapidOCR loaded=",
+        "Recent errors",
+        "All retained sanitized events",
+        "count=907",
+        "skipped=3",
+        "http=503",
+        "stage=ExportLogs",
+        "level=ERROR",
+        "utc=",
+    ] {
+        assert!(report.contains(value), "missing {value}");
+    }
+    for value in [
+        "diagnostic-fixture-private",
+        &endpoint,
+        KEY,
+        &path.to_string_lossy(),
+        "data:image",
+        "C:\\Users\\",
+    ] {
+        assert!(!report.contains(value));
+    }
+    let label = saved.to_string_lossy().into_owned();
+    reflect(event);
+    assert!(!ui.get_toast_warning() && !ui.get_exporting_diagnostics());
+    assert!(ui.get_toast().contains(label.as_str()));
+    diagnostics::archive().unwrap();
     ui.invoke_clear_diagnostics();
+    assert!(!old.exists());
     assert_eq!(ui.get_diagnostic_logs(), "");
     assert!(fs::read(path).unwrap().is_empty());
     ui.invoke_toggle_lab(UiPage::Developer, false);

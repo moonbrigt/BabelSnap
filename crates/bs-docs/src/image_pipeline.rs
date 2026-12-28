@@ -197,6 +197,31 @@ impl<'a> ImageTranslationService<'a> {
         job: ImageJob<'_>,
         stop: &CancellationToken,
     ) -> Result<(ImageTranslationResult, Vec<String>), DocsError> {
+        use bs_platform::diagnostics::{ErrorCode, Stage};
+        let trace = bs_providers::current_trace();
+        trace.outcome(Stage::ImagePipeline, ErrorCode::Started);
+        let result =
+            bs_providers::with_trace(trace, self.run_traced(input, (source, target), job, stop))
+                .await;
+        match &result {
+            Ok((image, _)) if image.omitted_blocks > 0 => trace.report(
+                Stage::ImageRender,
+                ErrorCode::Fallback,
+                bs_platform::diagnostics::Detail::Index(image.omitted_blocks),
+            ),
+            Ok(_) => trace.outcome(Stage::ImagePipeline, ErrorCode::Ok),
+            Err(error) => error.diagnose(trace, Stage::ImagePipeline),
+        }
+        result
+    }
+
+    async fn run_traced(
+        &self,
+        input: ImageSource,
+        (source, target): (&str, &str),
+        job: ImageJob<'_>,
+        stop: &CancellationToken,
+    ) -> Result<(ImageTranslationResult, Vec<String>), DocsError> {
         let started = Instant::now();
         check_cancel(stop)?;
         let (module, model, ocr_target, preview) = match job {

@@ -50,7 +50,9 @@ impl ProviderError {
             Self::Network(_) => ErrorCode::Network,
             Self::Upstream(..) => ErrorCode::Upstream,
             Self::NotInstalled(_) => ErrorCode::NotInstalled,
-            Self::Storage(_) => ErrorCode::Storage,
+            Self::Storage(error) => error.diagnostic().0,
+            Self::Core(CoreError::InvalidBinding) => ErrorCode::InvalidBinding,
+            Self::Core(CoreError::InvalidEndpoint) => ErrorCode::InvalidEndpoint,
             Self::Core(CoreError::InvalidImageSize) => ErrorCode::PayloadTooLarge,
             Self::Core(CoreError::InvalidImageFormat | CoreError::ChunkBudgetTooSmall) => {
                 ErrorCode::Validation
@@ -73,6 +75,35 @@ impl ProviderError {
     }
 
     pub(crate) fn http(error: reqwest::Error) -> Self {
+        use bs_platform::diagnostics::{Detail, ErrorCode, Stage};
+        let stage = if error.is_builder() {
+            Stage::NetworkBuild
+        } else if error.is_connect() {
+            Stage::NetworkConnect
+        } else if error.is_body() {
+            Stage::NetworkBody
+        } else {
+            Stage::NetworkRequest
+        };
+        let code = if error.is_timeout() {
+            ErrorCode::Timeout
+        } else if error.is_builder() {
+            ErrorCode::Validation
+        } else {
+            ErrorCode::Network
+        };
+        let mut cause = std::error::Error::source(&error);
+        let mut detail = Detail::None;
+        while let Some(source) = cause {
+            if let Some(io) = source.downcast_ref::<std::io::Error>()
+                && io.raw_os_error().is_some()
+            {
+                detail = Detail::io(io);
+                break;
+            }
+            cause = source.source();
+        }
+        crate::current_trace().report(stage, code, detail);
         if error.is_timeout() {
             Self::status(504)
         } else if error.is_builder() {
@@ -83,10 +114,14 @@ impl ProviderError {
     }
 
     pub(crate) fn malformed() -> Self {
+        use bs_platform::diagnostics::{ErrorCode, Stage};
+        crate::current_trace().outcome(Stage::NetworkDecode, ErrorCode::InvalidResponse);
         Self::Upstream(502, "服务返回格式异常，请稍后重试".into())
     }
 
     pub(crate) fn invalid_output() -> Self {
+        use bs_platform::diagnostics::{ErrorCode, Stage};
+        crate::current_trace().outcome(Stage::ProviderOutput, ErrorCode::InvalidOutput);
         Self::Upstream(502, "翻译服务返回内容无效，请稍后重试".into())
     }
 }

@@ -25,7 +25,10 @@ use windows::{
     core::{HRESULT, HSTRING, Interface},
 };
 
-use crate::{CapturedFrame, NativeOcr, PlatformError};
+use crate::{
+    CapturedFrame, NativeOcr, PlatformError,
+    diagnostics::{Detail, ErrorCode, Stage, Trace},
+};
 
 #[derive(Debug, Default)]
 pub struct WindowsNativeOcr;
@@ -33,6 +36,7 @@ pub struct WindowsNativeOcr;
 impl NativeOcr for WindowsNativeOcr {
     fn available_languages(&self) -> Result<Vec<String>, PlatformError> {
         on_mta(
+            Trace::start(),
             || {
                 OcrEngine::AvailableRecognizerLanguages()?
                     .into_iter()
@@ -62,9 +66,18 @@ impl WindowsNativeOcr {
         image: &[u8],
         language: &str,
     ) -> Result<(Vec<OcrLine>, Vec<OcrWordPair>), PlatformError> {
+        self.image_with_words_traced(image, language, Trace::start())
+    }
+
+    pub fn image_with_words_traced(
+        &self,
+        image: &[u8],
+        language: &str,
+        trace: Trace,
+    ) -> Result<(Vec<OcrLine>, Vec<OcrWordPair>), PlatformError> {
         let meta = validate_image_payload(image)
             .map_err(|_| PlatformError::Unavailable("图片格式或尺寸不适合 Windows OCR"))?;
-        recognize(meta.width, meta.height, language, |scale| {
+        recognize(trace, meta.width, meta.height, language, |scale| {
             decode_bitmap(image, meta.width, meta.height, scale)
         })
     }
@@ -74,22 +87,33 @@ impl WindowsNativeOcr {
         frame: &CapturedFrame,
         language: &str,
     ) -> Result<(Vec<OcrLine>, Vec<OcrWordPair>), PlatformError> {
+        self.frame_with_words_traced(frame, language, Trace::start())
+    }
+
+    pub fn frame_with_words_traced(
+        &self,
+        frame: &CapturedFrame,
+        language: &str,
+        trace: Trace,
+    ) -> Result<(Vec<OcrLine>, Vec<OcrWordPair>), PlatformError> {
         frame
             .validate_ocr_pixels()
             .map_err(|_| PlatformError::Unavailable("图片格式或尺寸不适合 Windows OCR"))?;
-        recognize(frame.width, frame.height, language, |scale| {
+        recognize(trace, frame.width, frame.height, language, |scale| {
             rgba_bitmap(frame, scale)
         })
     }
 }
 
 fn recognize(
+    trace: Trace,
     width: u32,
     height: u32,
     language: &str,
     prepare: impl FnOnce(u32) -> windows::core::Result<SoftwareBitmap> + Send,
 ) -> Result<(Vec<OcrLine>, Vec<OcrWordPair>), PlatformError> {
     on_mta(
+        trace,
         || {
             let limit = OcrEngine::MaxImageDimension()?;
             if width > limit || height > limit {
@@ -107,10 +131,15 @@ fn recognize(
                     language,
                 ))?)
             };
-            let Ok(engine) = engine else {
-                return Ok(Err(PlatformError::Unavailable(
-                    "Windows OCR 缺少所选语言，请安装系统 OCR 语言包",
-                )));
+            let engine = match engine {
+                Ok(engine) => engine,
+                Err(failure) => {
+                    return Ok(Err(winrt_error(
+                        trace,
+                        failure,
+                        "Windows OCR 缺少所选语言，请安装系统 OCR 语言包",
+                    )));
+                }
             };
             let scale = ocr_scale(width, height, limit);
             let bitmap = prepare(scale)?;
@@ -406,14 +435,29 @@ impl Drop for Apartment {
     }
 }
 
+fn winrt_error(
+    trace: Trace,
+    failure: windows::core::Error,
+    message: &'static str,
+) -> PlatformError {
+    trace.report(
+        Stage::NativeOcr,
+        ErrorCode::Unavailable,
+        Detail::Hresult(failure.code().0),
+    );
+    PlatformError::Unavailable(message)
+}
+
 fn on_mta<T: Send>(
+    trace: Trace,
     action: impl FnOnce() -> windows::core::Result<T> + Send,
     error: &'static str,
 ) -> Result<T, PlatformError> {
+    let failed = |failure| winrt_error(trace, failure, error);
     match Apartment::enter() {
-        Ok(_apartment) => return action().map_err(|_| PlatformError::Unavailable(error)),
+        Ok(_apartment) => return action().map_err(failed),
         Err(failure) if failure.code() == RPC_E_CHANGED_MODE => {}
-        Err(_) => return Err(PlatformError::Unavailable(error)),
+        Err(e) => return Err(failed(e)),
     }
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
@@ -426,7 +470,7 @@ fn on_mta<T: Send>(
         worker
             .join()
             .map_err(|_| PlatformError::Unavailable(error))?
-            .map_err(|_| PlatformError::Unavailable(error))
+            .map_err(failed)
     })
 }
 

@@ -49,10 +49,27 @@ pub(crate) fn window_attributes(
         attrs
     }
 }
+// A retry replaces the request but keeps the popup and its native listener.
+// Read this only when reporting a dismissal, never on ordinary hook input.
+#[derive(Clone, Default)]
+pub(super) struct PopupTrace(std::sync::Arc<std::sync::Mutex<Trace>>);
+
+impl PopupTrace {
+    pub(super) fn set(&self, trace: Trace) {
+        *self.0.lock().expect("popup trace poisoned") = trace;
+    }
+
+    pub(super) fn dismiss(&self, outcome: &'static str) {
+        let trace = *self.0.lock().expect("popup trace poisoned");
+        bs_platform::selection_diag::Timer::traced(trace).finish("popup_dismiss", outcome);
+    }
+}
+
 pub(crate) struct Floating {
     #[cfg(windows)]
     release_hint: Option<(u64, crate::capture::win_toast::ReleaseHint)>,
     popup_id: u64,
+    popup_trace: PopupTrace,
     popup_anchor: std::rc::Rc<Cell<Option<IntPoint>>>,
     sender: UnboundedSender<Command>,
     hover: Option<FloatingWindow<SelectionHover>>,
@@ -377,6 +394,7 @@ impl Floating {
             #[cfg(windows)]
             release_hint: None,
             popup_id: 0,
+            popup_trace: Default::default(),
             popup_anchor: Default::default(),
             hover: None,
             popup: None,
@@ -536,6 +554,8 @@ impl Floating {
             Display::Busy(id, p, text, target, trace) => {
                 self.hide_hover();
                 if self.show_popup(ui, id, p, text, target, trace).is_err() {
+                    bs_platform::selection_diag::Timer::traced(trace)
+                        .finish("popup_show", "failed");
                     self.status = Some(Status::Notice("selection-service-failed"));
                 }
             }
@@ -689,7 +709,7 @@ impl Floating {
         target: String,
         trace: Trace,
     ) -> Result<(), slint::PlatformError> {
-        let timing = bs_platform::selection_diag::Timer::start();
+        let timing = bs_platform::selection_diag::Timer::traced(trace);
         if self.popup.is_none() {
             #[cfg(windows)]
             let w = nonactivating(SelectionPopup::new)?;
@@ -700,7 +720,7 @@ impl Floating {
                 w.get_initial_width(),
                 w.get_initial_height(),
             ));
-            bind_popup_window(&w, self.popup_anchor.clone());
+            bind_popup_window(&w, self.popup_anchor.clone(), self.popup_trace.clone());
             self.popup = Some(FloatingWindow::new(w));
         }
         let w = &self.popup.as_ref().expect("popup initialized").component;
@@ -713,9 +733,10 @@ impl Floating {
         if new_session {
             #[cfg(windows)]
             super::popup_dismiss::stop_for(w);
-            bind_popup_events(w);
+            bind_popup_events(w, self.popup_trace.clone());
             self.paint_models(w);
         }
+        self.popup_trace.set(trace);
         w.set_busy(true);
         w.set_copy_failed(false);
         w.set_format_warning(false);
@@ -764,13 +785,14 @@ impl Floating {
         });
         w.on_save(|| {});
         let popup = self.popup.as_mut().expect("popup initialized");
+        let popup_trace = self.popup_trace.clone();
         popup.show(
             ui,
             move |w| fit_popup(w, reposition.then_some(p)),
             timing,
             "popup_show",
             move |w| {
-                popup_shown(w);
+                popup_shown(w, &popup_trace);
                 trace.step(Stage::SelectionFeedback);
             },
         )?;
@@ -785,10 +807,10 @@ impl Floating {
     }
 }
 
-fn popup_shown(w: &SelectionPopup) {
+fn popup_shown(w: &SelectionPopup, _trace: &PopupTrace) {
     w.set_tracking_bounds(true);
     #[cfg(windows)]
-    super::popup_dismiss::refresh(w);
+    super::popup_dismiss::refresh(w, _trace);
 }
 
 fn bind_copy(w: &SelectionPopup, write: impl Fn(&str) -> bool + 'static) {
@@ -810,7 +832,11 @@ fn bind_copy(w: &SelectionPopup, write: impl Fn(&str) -> bool + 'static) {
     });
 }
 
-fn bind_popup_window(w: &SelectionPopup, anchor: std::rc::Rc<Cell<Option<IntPoint>>>) {
+fn bind_popup_window(
+    w: &SelectionPopup,
+    anchor: std::rc::Rc<Cell<Option<IntPoint>>>,
+    _trace: PopupTrace,
+) {
     #[cfg(windows)]
     {
         let weak = w.as_weak();
@@ -823,7 +849,7 @@ fn bind_popup_window(w: &SelectionPopup, anchor: std::rc::Rc<Cell<Option<IntPoin
                         set_click_activation(hwnd, w.get_pinned());
                     }
                 });
-                super::popup_dismiss::refresh(&w);
+                super::popup_dismiss::refresh(&w, &_trace);
             }
         });
     }
@@ -864,7 +890,7 @@ fn dismiss_on_focus_change(active: &Cell<bool>, focused: bool, monitoring: bool)
     active.replace(focused) && !focused && !monitoring
 }
 
-fn bind_popup_events(w: &SelectionPopup) {
+fn bind_popup_events(w: &SelectionPopup, trace: PopupTrace) {
     let weak = w.as_weak();
     #[cfg(windows)]
     let active = Cell::new(false);
@@ -881,8 +907,7 @@ fn bind_popup_events(w: &SelectionPopup) {
                     && w.window().is_visible()
                     && !w.get_pinned()
                 {
-                    bs_platform::selection_diag::Timer::start()
-                        .finish("popup_dismiss", "focus_lost");
+                    trace.dismiss("focus_lost");
                     w.invoke_dismiss();
                 }
             }

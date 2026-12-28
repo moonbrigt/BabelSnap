@@ -29,6 +29,7 @@ fn invalidate_in(latest: &Generation) {
 
 #[derive(Clone, Copy)]
 pub(crate) struct ConfirmedClipboard {
+    pub(super) trace: bs_platform::diagnostics::Trace,
     latest: &'static Generation,
     id: u64,
     clipboard: u32,
@@ -47,6 +48,7 @@ impl ConfirmedClipboard {
         let mut generation = latest.lock().expect("silent clipboard generation");
         *generation = generation.wrapping_add(1);
         Self {
+            trace: bs_platform::diagnostics::Trace::start(),
             latest,
             id: *generation,
             clipboard: sample(),
@@ -173,6 +175,18 @@ pub(super) async fn present(
     let Some(notice) = clipboard.complete(receive.await.ok(), copy_if_current) else {
         return;
     };
+    use bs_platform::diagnostics::{ErrorCode, Stage};
+    clipboard.trace.outcome(
+        Stage::SilentOcrDelivery,
+        match notice {
+            Notice::Copied(_) => ErrorCode::Ok,
+            Notice::Empty => ErrorCode::Empty,
+            Notice::Disabled => ErrorCode::Cancelled,
+            Notice::ClipboardChanged => ErrorCode::Conflict,
+            Notice::ClipboardFailed => ErrorCode::Unavailable,
+            Notice::OcrFailed => ErrorCode::Failed,
+        },
+    );
     let message = notice.message(english(ui));
     #[cfg(windows)]
     super::win_toast::show(&message, region);

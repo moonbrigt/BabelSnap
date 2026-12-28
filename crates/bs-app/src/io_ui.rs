@@ -406,6 +406,8 @@ impl Bridge {
         let bytes = match crate::io_work::read_image_file(&path) {
             Ok(bytes) => bytes,
             Err(error) => {
+                use bs_platform::diagnostics::{Stage, Trace};
+                error.diagnose(Trace::start(), Stage::ImageOpen);
                 toast(ui, feedback::error(&error, english(ui)), true);
                 return;
             }
@@ -415,6 +417,8 @@ impl Bridge {
             .ok()
             .and_then(|decoded| decoded.to_rgba8())
         else {
+            use bs_platform::diagnostics::{ErrorCode, Stage, Trace};
+            Trace::start().outcome(Stage::ImageOpen, ErrorCode::InvalidImage);
             toast(
                 ui,
                 tr(english(ui), "无法读取这张图片", "Could not read this image").into(),
@@ -451,6 +455,8 @@ impl Bridge {
 
     fn select_document(&self, ui: &MainWindow, path: PathBuf) {
         if let Err(error) = crate::io_work::check_document(&path) {
+            use bs_platform::diagnostics::{Stage, Trace};
+            error.diagnose(Trace::start(), Stage::DocumentSubmit);
             toast(ui, feedback::docs_error(&error, english(ui)), true);
             return;
         }

@@ -198,6 +198,16 @@ fn native_multiline_annotation() {
 #[test]
 #[ignore = "opens two Windows Save As dialogs owned by the test"]
 fn native_png_dialog_cancels_and_accepts_a_custom_name() {
+    exercise_save_dialog(false);
+}
+
+#[test]
+#[ignore = "opens two Windows log export dialogs owned by the test"]
+fn native_log_dialog_cancels_and_accepts_a_custom_name() {
+    exercise_save_dialog(true);
+}
+
+fn exercise_save_dialog(logs: bool) {
     use std::time::{Duration, Instant};
     unsafe extern "system" fn find_name(child: HWND, data: LPARAM) -> i32 {
         let mut class = [0u16; 32];
@@ -206,7 +216,8 @@ fn native_png_dialog_cancels_and_accepts_a_custom_name() {
             let count = GetClassNameW(child, class.as_mut_ptr(), class.len() as i32);
             if String::from_utf16_lossy(&class[..count as usize]).eq_ignore_ascii_case("edit") {
                 let len = GetWindowTextW(child, value.as_mut_ptr(), value.len() as i32);
-                if String::from_utf16_lossy(&value[..len as usize]) == "截图.png" {
+                let value = String::from_utf16_lossy(&value[..len as usize]);
+                if value == "截图.png" || value.starts_with("BabelSnap-diagnostics-") {
                     *(data as *mut HWND) = child;
                     return 0;
                 }
@@ -219,7 +230,11 @@ fn native_png_dialog_cancels_and_accepts_a_custom_name() {
     window.show(true);
     let owner = window.0 as usize;
     for accept in [false, true] {
-        let path = dir.path().join("截图测试.png");
+        let path = dir.path().join(if logs {
+            "诊断测试.txt"
+        } else {
+            "截图测试.png"
+        });
         let name = wide(&path.to_string_lossy());
         let driver = std::thread::spawn(move || unsafe {
             let owner = owner as HWND;
@@ -258,7 +273,11 @@ fn native_png_dialog_cancels_and_accepts_a_custom_name() {
             }
             panic!("test-owned dialog did not respond");
         });
-        let selected = choose_png_path(window.0, dir.path()).unwrap();
+        let selected = if logs {
+            crate::developer::choose_destination(dir.path(), accept).unwrap()
+        } else {
+            choose_png_path(window.0, dir.path()).unwrap()
+        };
         driver.join().unwrap();
         assert_eq!(selected, accept.then_some(path));
     }

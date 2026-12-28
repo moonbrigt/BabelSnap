@@ -651,7 +651,15 @@ pub fn write_png(
     bs_storage::ResultExportService::save_png_as(path, |out| {
         write(out).map_err(std::io::Error::other)
     })
-    .map_err(|_| "无法写入 PNG，请检查目录权限和磁盘空间")?;
+    .map_err(|e| {
+        let (code, detail) = e.diagnostic();
+        bs_platform::diagnostics::Trace::start().report(
+            bs_platform::diagnostics::Stage::CaptureExport,
+            code,
+            detail,
+        );
+        "无法写入 PNG，请检查目录权限和磁盘空间"
+    })?;
     Ok(format!("已保存到 {}", path.display()))
 }
 
@@ -659,32 +667,6 @@ pub fn choose_png_path(
     hwnd: HWND,
     directory: &std::path::Path,
 ) -> Result<Option<std::path::PathBuf>> {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use windows_sys::Win32::UI::Controls::Dialogs::*;
-    let directory: Vec<u16> = directory.as_os_str().encode_wide().chain([0]).collect();
-    let mut path = vec![0u16; 32768];
-    let name = wide("截图.png");
-    path[..name.len()].copy_from_slice(&name);
-    let mut dialog = OPENFILENAMEW {
-        hwndOwner: hwnd,
-        lStructSize: size_of::<OPENFILENAMEW>() as _,
-        lpstrFile: path.as_mut_ptr(),
-        nMaxFile: path.len() as _,
-        lpstrFilter: w!("PNG 图片\0*.png\0"),
-        lpstrDefExt: w!("png"),
-        lpstrInitialDir: directory.as_ptr(),
-        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
-        ..Default::default()
-    };
-    if unsafe { GetSaveFileNameW(&mut dialog) } == 0 {
-        return if unsafe { CommDlgExtendedError() } == 0 {
-            Ok(None)
-        } else {
-            Err("无法打开保存窗口".into())
-        };
-    }
-    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(
-        &path[..path.iter().position(|&v| v == 0).unwrap_or(path.len())],
-    ));
-    Ok(Some(path))
+    crate::save_dialog::choose(hwnd, directory, "截图.png", "PNG 图片\0*.png\0", "png")
+        .map_err(|_| "无法打开保存窗口".into())
 }

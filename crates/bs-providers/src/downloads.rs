@@ -1,3 +1,4 @@
+use bs_platform::diagnostics::{Detail, ErrorCode, Operation, OperationKind, Stage};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -85,8 +86,26 @@ pub enum ModelDownloadError {
     Core(#[from] CoreError),
 }
 
+impl ModelDownloadError {
+    pub fn diagnostic_code(&self) -> ErrorCode {
+        match self {
+            Self::Unavailable => ErrorCode::Unavailable,
+            Self::Busy => ErrorCode::Busy,
+            Self::Network => ErrorCode::Network,
+            Self::TooLarge => ErrorCode::PayloadTooLarge,
+            Self::Checksum | Self::RapidImportChecksum(_) => ErrorCode::Checksum,
+            Self::Existing => ErrorCode::Conflict,
+            Self::Cancelled => ErrorCode::Cancelled,
+            Self::File => ErrorCode::Io,
+            Self::Settings(e) => e.diagnostic().0,
+            _ => ErrorCode::Validation,
+        }
+    }
+}
+
 impl From<io::Error> for ModelDownloadError {
-    fn from(_: io::Error) -> Self {
+    fn from(error: io::Error) -> Self {
+        crate::current_trace().io(Stage::ModelDownload, &error);
         Self::File
     }
 }
@@ -183,8 +202,20 @@ impl ModelDownloadService {
             file_lock: Some(file_lock),
             terminal: None,
         };
-        Ok(tokio::spawn(async move {
+        let trace = crate::current_trace();
+        Ok(tokio::spawn(crate::with_trace(trace, async move {
             let mut job = job;
+            let mut operation = Operation::start_traced(
+                trace,
+                OperationKind::Download,
+                None,
+                std::time::Instant::now(),
+            );
+            if let Some(op) = &mut operation {
+                op.model(&model);
+                op.count(1);
+            }
+            trace.outcome(Stage::ModelDownload, ErrorCode::Started);
             let (result, terminal) = match single {
                 Some((source, path)) if model.id == RAPID_MULTILANG => {
                     service
@@ -208,8 +239,16 @@ impl ModelDownloadService {
                 None => service.download_rapid_package(&model, None, cancel).await,
             };
             job.terminal = Some(terminal);
+            if let Some(op) = operation {
+                op.finish(
+                    result
+                        .as_ref()
+                        .err()
+                        .map_or(ErrorCode::Ok, ModelDownloadError::diagnostic_code),
+                );
+            }
             result
-        }))
+        })))
     }
 
     pub fn cancel(&self, id: &str) {
@@ -684,8 +723,14 @@ async fn fetch(
             urls.push(mirror_url);
         }
     }
-    for url in urls {
-        match receive(client, url, part, source, &mut report).await {
+    let attempts = urls.len();
+    for (index, url) in urls.into_iter().enumerate() {
+        crate::current_trace().report(
+            Stage::DownloadTransfer,
+            ErrorCode::Started,
+            Detail::Index(index + 1),
+        );
+        match receive(client, url, part, source, index + 1 < attempts, &mut report).await {
             Err(TransferError::Fallback) => continue,
             Err(TransferError::Fatal(error)) => return Err(error),
             Ok(size) => return Ok(size),
@@ -712,6 +757,7 @@ async fn receive(
     url: &str,
     part: &Path,
     source: &ModelDownloadSource,
+    has_next_source: bool,
     mut report: impl FnMut(u64, Option<u64>),
 ) -> std::result::Result<u64, TransferError> {
     let url = Url::parse(url)
@@ -736,19 +782,49 @@ async fn receive(
         } else {
             request
         };
-        async move { request.send().await.map_err(|_| TransferError::Fallback) }
+        async move {
+            request.send().await.map_err(|e| {
+                ProviderError::http(e);
+                TransferError::Fallback
+            })
+        }
+    };
+    let trace = crate::current_trace();
+    let record = |status: StatusCode, outcome| {
+        trace.report(
+            Stage::DownloadTransfer,
+            outcome,
+            Detail::Http(status.as_u16()),
+        );
     };
     let mut response = request(size).await?;
     if response.status() == StatusCode::RANGE_NOT_SATISFIABLE && size > 0 {
         let mut existing = tokio::fs::File::open(part).await?;
         if matches_hash(digest(&mut existing).await?, &source.sha256) {
+            record(response.status(), ErrorCode::Ok);
             return Ok(size);
         }
         file.set_len(0)?;
         size = 0;
+        record(response.status(), ErrorCode::Fallback);
         response = request(size).await?;
     }
-    let total = match response.status() {
+    let status = response.status();
+    let rejected = |retryable: bool| {
+        if retryable && has_next_source {
+            record(status, ErrorCode::Fallback);
+            TransferError::Fallback
+        } else {
+            let code = if status.is_success() {
+                ErrorCode::InvalidResponse
+            } else {
+                ProviderError::status(status.as_u16()).diagnostic_code()
+            };
+            record(status, code);
+            TransferError::Fatal(ModelDownloadError::Network)
+        }
+    };
+    let total = match status {
         StatusCode::OK => {
             file.set_len(0)?;
             size = 0;
@@ -760,22 +836,22 @@ async fn receive(
                 .get(header::CONTENT_RANGE)
                 .and_then(|value| content_range(value.to_str().ok()?))
             else {
-                return Err(TransferError::Fallback);
+                return Err(rejected(true));
             };
             if offset != size || end.checked_add(1) != Some(total) {
-                return Err(TransferError::Fallback);
+                return Err(rejected(true));
             }
             Some(total)
         }
-        status
-            if status.is_server_error()
-                || status == StatusCode::NOT_FOUND
-                || status == StatusCode::REQUEST_TIMEOUT =>
-        {
-            return Err(TransferError::Fallback);
+        _ => {
+            return Err(rejected(
+                status.is_server_error()
+                    || status == StatusCode::NOT_FOUND
+                    || status == StatusCode::REQUEST_TIMEOUT,
+            ));
         }
-        _ => return Err(TransferError::Fatal(ModelDownloadError::Network)),
     };
+    record(status, ErrorCode::Ok);
     if let Some(total) = total {
         check_length(total).map_err(TransferError::Fatal)?;
     }

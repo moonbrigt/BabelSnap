@@ -27,6 +27,35 @@ impl TranslationRouter {
         binding: Option<&ModuleBinding>,
         png: &[u8],
     ) -> Result<TranslationResult, ProviderError> {
+        let trace = crate::current_trace();
+        let mut operation = Operation::start_traced(
+            trace,
+            OperationKind::Vision,
+            binding.map(|b| b.module_id),
+            Instant::now(),
+        );
+        if let Some(op) = &mut operation {
+            op.model(expected);
+            op.count(1);
+        }
+        let result = crate::with_trace(trace, self.run_image_request(expected, binding, png)).await;
+        if let Some(op) = operation {
+            op.finish(
+                result
+                    .as_ref()
+                    .err()
+                    .map_or(ErrorCode::Ok, ProviderError::diagnostic_code),
+            );
+        }
+        result
+    }
+
+    async fn run_image_request(
+        &self,
+        expected: &ModelAsset,
+        binding: Option<&ModuleBinding>,
+        png: &[u8],
+    ) -> Result<TranslationResult, ProviderError> {
         let started = Instant::now();
         if ProviderRegistry::vision_support(expected) != Ok(VisionOutput::Text)
             || validate_image_payload(png)?.mime_type != "image/png"

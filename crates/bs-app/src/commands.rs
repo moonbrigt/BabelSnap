@@ -67,6 +67,7 @@ pub enum Command {
     SaveText(TranslationOutcome),
     OpenResults,
     OpenPath(PathBuf),
+    ExportDiagnostics(crate::developer::Export),
     Update(UpdateAction),
 }
 
@@ -103,6 +104,7 @@ pub enum Event {
     ModelSaved,
     ModelChosen(ModuleId, AppResult<()>),
     Exported(PathBuf),
+    DiagnosticsExported(Result<PathBuf, ()>),
     Notice(&'static str),
     LocalRuntimeUnloaded(AppResult<()>),
     Update(UpdateEvent),
@@ -123,6 +125,7 @@ pub struct AppController<F> {
     completed: UnboundedSender<Completion>,
     io_completed: UnboundedSender<IoUpdate>,
     io: IoWork,
+    diagnostics_export: Option<tokio::task::JoinHandle<Result<PathBuf, ()>>>,
     capture_scopes: BTreeMap<ModuleId, CancellationToken>,
     capture_changed: BTreeMap<ModuleId, std::time::Instant>,
     selection: Coordinator,
@@ -163,7 +166,10 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                     Ok(service) => {
                         runtime.block_on(Self::run(Arc::new(service), receiver, true, publish))
                     }
-                    Err(error) => publish(Event::Error(error)),
+                    Err(error) => {
+                        error.diagnose(Trace::start(), Stage::Configuration);
+                        publish(Event::Error(error));
+                    }
                 }
                 runtime.shutdown_timeout(Duration::from_millis(250));
             })?;
@@ -192,6 +198,7 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             completed,
             io_completed,
             io: IoWork::default(),
+            diagnostics_export: None,
             capture_scopes: BTreeMap::new(),
             capture_changed: BTreeMap::new(),
             translation: LatestJob::default(),
@@ -263,7 +270,8 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                 Some(update) = selection_rx.recv() => {
                     if controller.routes.is_empty() { continue; }
                     let emit=|d|(controller.publish)(Event::Selection(d));
-                    if controller.selection.update(update,&controller.service,&emit).is_err() {
+                    if let Err(error) = controller.selection.update(update,&controller.service,&emit) {
+                        error.diagnose(Trace::start(), Stage::SelectionUpdate);
                         emit(Display::Failed(controller.selection.session_id(),"selection-service-failed",false));
                     }
                 }
@@ -279,6 +287,11 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                     }
                 }
                 Some(completion) = completions.recv() => controller.complete(completion),
+                result = async { controller.diagnostics_export.as_mut().expect("active export").await },
+                    if controller.diagnostics_export.is_some() => {
+                    controller.diagnostics_export = None;
+                    (controller.publish)(Event::DiagnosticsExported(result.unwrap_or(Err(()))));
+                }
                 Some(completion) = io_updates.recv() => controller.complete_io(completion),
                 Some(message) = update_rx.recv() => {
                     controller.updates.complete(message, &controller.service, &controller.publish);
@@ -315,6 +328,11 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                 }
             }
         }
+        let shutdown = Trace::start();
+        shutdown.outcome(
+            Stage::Shutdown,
+            bs_platform::diagnostics::ErrorCode::Started,
+        );
         controller.updates.shutdown().await;
         crate::capture::invalidate_silent_ocr();
         #[cfg(windows)]
@@ -335,8 +353,17 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
         controller.lookup.cancel();
         controller.service.rapid_ocr.unload().await;
         if let Some(network) = controller.service.current_network() {
-            let _ = network.runtime.unload().await;
+            let _ = network
+                .runtime
+                .unload()
+                .await
+                .inspect_err(|e| shutdown.outcome(Stage::ModelStop, e.diagnostic_code()));
         }
+        // A confirmed Save As must finish publishing before the runtime shuts down.
+        if let Some(export) = controller.diagnostics_export {
+            let _ = export.await;
+        }
+        shutdown.outcome(Stage::Shutdown, bs_platform::diagnostics::ErrorCode::Ok);
     }
 
     fn sync_selection(&mut self) {
@@ -432,6 +459,18 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
     }
 
     fn reject_shortcut(&mut self, shortcut: Shortcut, warning: Warning) {
+        use bs_platform::diagnostics::ErrorCode;
+        Trace::start().outcome(
+            Stage::ShortcutProbe,
+            match &warning {
+                Warning::Duplicate(_)
+                | Warning::Registration(_, bs_platform::PlatformError::HotkeyConflict) => {
+                    ErrorCode::Conflict
+                }
+                Warning::Invalid => ErrorCode::Validation,
+                Warning::Registration(..) => ErrorCode::Unavailable,
+            },
+        );
         if self.shortcuts.suspended() {
             self.rejected_shortcut = Some((shortcut, warning));
         } else {
@@ -580,17 +619,27 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             Command::Translate(ticket, request) => self.translate(ticket, request),
             Command::CancelTranslation => self.translation.cancel(),
             Command::Io(command) => {
-                if matches!(
-                    command,
-                    IoCommand::TranslateImage(..) | IoCommand::SubmitDocument(..)
-                ) && (self.routes.is_empty()
-                    || !service.settings.labs()?.is_enabled(ModuleId::IoTranslate))
+                let submission = match command {
+                    IoCommand::TranslateImage(..) => Some(Stage::ImagePipeline),
+                    IoCommand::SubmitDocument(..) => Some(Stage::DocumentSubmit),
+                    _ => None,
+                };
+                if let Some(stage) = submission
+                    && (self.routes.is_empty()
+                        || !service
+                            .settings
+                            .labs()
+                            .map_err(AppError::from)
+                            .inspect_err(|error| error.diagnose(Trace::start(), stage))?
+                            .is_enabled(ModuleId::IoTranslate))
                 {
                     let error = AppError::Message(if self.routes.is_empty() {
                         "settings-unavailable"
                     } else {
                         "module-disabled"
                     });
+                    // A rejected submission never reaches the worker's trace.
+                    error.diagnose(Trace::start(), stage);
                     let event = match command {
                         IoCommand::TranslateImage(ticket, ..) => IoEvent::Image(ticket, Err(error)),
                         IoCommand::SubmitDocument(ticket, ..) => {
@@ -697,6 +746,10 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
             ))?,
             Command::OpenResults => service.open_results_directory()?,
             Command::OpenPath(path) => AppService::open_path_in_os(&path)?,
+            Command::ExportDiagnostics(export) => {
+                self.diagnostics_export
+                    .get_or_insert_with(|| tokio::task::spawn_blocking(move || export.save()));
+            }
             Command::Update(action) => self.updates.action(action, service, &self.publish)?,
         }
         Ok(())
@@ -787,6 +840,9 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                 Ok((model, _)) => translate(&service, request, trace, &model).await,
                 Err(error) => Err(error),
             };
+            if let Err(error) = &result {
+                error.diagnose(trace, Stage::WindowResponse);
+            }
             let _ = completed.send(Completion::Translation(generation, ticket, trace, result));
         });
     }
@@ -808,7 +864,13 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
         if self.downloading.is_some() {
             return Err(AppError::Message("download-busy"));
         }
-        let job = self.service.downloads.start_download(&id, mirror)?;
+        let job = self
+            .service
+            .downloads
+            .start_download(&id, mirror)
+            .inspect_err(|e| {
+                Trace::start().outcome(Stage::ModelDownload, e.diagnostic_code());
+            })?;
         let completed = self.completed.clone();
         self.downloading = Some(id.clone());
         self.download_percent = None;
@@ -947,6 +1009,7 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
                 if std::mem::replace(&mut self.snapshot_unavailable, true) {
                     return;
                 }
+                error.diagnose(Trace::start(), Stage::Configuration);
                 self.routes.clear();
                 (self.publish)(Event::SnapshotUnavailable);
                 self.invalidate_pending_routes();
@@ -972,9 +1035,12 @@ impl<F: Fn(Event) + Send + 'static> AppController<F> {
 
     fn complete_io(&mut self, update: IoUpdate) {
         match update {
-            IoUpdate::Image(ticket, target, stem, result) if self.io.finish_image(ticket) => {
-                let result =
-                    result.map(|result| Box::new(self.service.finish_image(*result, target, stem)));
+            IoUpdate::Image(ticket, target, stem, trace, result)
+                if self.io.finish_image(ticket) =>
+            {
+                let result = result.map(|result| {
+                    Box::new(self.service.finish_image(*result, target, stem, trace))
+                });
                 (self.publish)(Event::Io(IoEvent::Image(ticket, result)));
             }
             IoUpdate::Image(..) => {}

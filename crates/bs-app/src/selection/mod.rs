@@ -121,6 +121,7 @@ impl Coordinator {
                         }
                     }),
                 ) {
+                    crate::shortcuts::Shortcut::Selection.diagnose(&error);
                     self.hotkey.unregister_all();
                     return Ok(match error {
                         PlatformError::Unavailable(_) if cfg!(target_os = "macos") => {
@@ -140,6 +141,7 @@ impl Coordinator {
                     });
                 }
             } else if let Err(error) = self.hook.configure(Some(&s), callback) {
+                crate::shortcuts::Shortcut::Selection.diagnose(&error);
                 if cfg!(target_os = "linux")
                     && matches!(error, bs_platform::PlatformError::Unavailable(_))
                 {
@@ -189,6 +191,7 @@ impl Coordinator {
                     && let Err(error) =
                         GlobalHotkeyHost::default().register(2, key, Arc::new(|_| {}))
                 {
+                    crate::shortcuts::Shortcut::Selection.diagnose(&error);
                     let status = match error {
                         PlatformError::HotkeyConflict => Status::HotkeyConflict {
                             shortcut: key.clone(),
@@ -309,7 +312,12 @@ impl Coordinator {
             && matches!(req.sample.input, SelectionInput::Up { .. })
             && superseded(req.sample, settings.mode)
         {
-            selection_diag::record("acquire", "superseded", req.sample.time);
+            selection_diag::record_traced(
+                self.queue.trace,
+                "acquire",
+                "superseded",
+                req.sample.time,
+            );
             emit(Display::WaitingForCtrl(self.queue.generation, None));
             self.queue.cancel();
             self.close_superseded_popup(emit);

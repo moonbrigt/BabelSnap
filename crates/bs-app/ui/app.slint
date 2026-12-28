@@ -38,6 +38,8 @@ export component MainWindow inherits Window {
     in property <bool> diagnostic-disk-write-failed;
     in property <[DiagnosticRow]> diagnostic-rows;
     callback copy-diagnostics() -> bool;
+    in property <bool> exporting-diagnostics;
+    callback export-diagnostics();
     callback open-diagnostics();
     callback clear-diagnostics();
     callback refresh-diagnostics();
@@ -522,6 +524,8 @@ export component MainWindow inherits Window {
                             disk-write-failed: root.diagnostic-disk-write-failed;
                             environment-rows: root.diagnostic-rows;
                             copy => { return root.copy-diagnostics(); }
+                            exporting: root.exporting-diagnostics;
+                            export-logs => { root.export-diagnostics(); }
                             open => { root.open-diagnostics(); }
                             clear => { root.clear-diagnostics(); }
                             refresh => { root.refresh-diagnostics(); }

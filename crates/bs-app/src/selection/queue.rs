@@ -110,7 +110,7 @@ impl Queue {
         let generation = self.generation;
         let serial = self.serial.clone();
         let submitted = service.submitted_text(MODULE, request.model_id.as_deref());
-        let queued = selection_diag::Timer::start();
+        let queued = selection_diag::Timer::traced(trace);
         tokio::spawn(async move {
             // An old request must release its text and route even if a previous
             // clipboard transaction is still restoring the user's data.
@@ -160,6 +160,7 @@ pub(super) async fn await_acquisition(
     token: &CancellationToken,
     updates: &UnboundedSender<Update>,
     generation: u64,
+    trace: Trace,
 ) -> Result<AppResult<String>, tokio::task::JoinError> {
     if let Ok(when) = deadline.await {
         tokio::select! {
@@ -167,7 +168,7 @@ pub(super) async fn await_acquisition(
             result = &mut worker => return result,
             _ = tokio::time::sleep_until(when.into()) => {
                 if !token.is_cancelled() {
-                    selection_diag::Timer::start().finish("clipboard_deadline", "timeout");
+                    selection_diag::Timer::traced(trace).finish("clipboard_deadline", "timeout");
                     token.cancel();
                     let _ = updates.send(Update::Finished(generation, Err(AppError::Message("selection-copy-missed"))));
                 }
@@ -218,7 +219,7 @@ async fn run(
     submitted: AppResult<(bs_core::ModelAsset, String)>,
 ) -> AppResult<NewHistoryEntry> {
     let failed = |_: &bs_storage::StorageError| {
-        selection_diag::record("acquire", "settings_failed", request.sample.time)
+        selection_diag::record_traced(trace, "acquire", "settings_failed", request.sample.time)
     };
     let settings = service.settings.selection().inspect_err(failed)?;
     if !request.app.allowed(&settings)
@@ -228,7 +229,7 @@ async fn run(
             .inspect_err(failed)?
             .is_enabled(MODULE)
     {
-        selection_diag::record("acquire", "paused_or_blocked", request.sample.time);
+        selection_diag::record_traced(trace, "acquire", "paused_or_blocked", request.sample.time);
         return Err(AppError::Message("selection-paused"));
     }
     let text = match request.text {
@@ -241,7 +242,7 @@ async fn run(
             #[cfg(windows)]
             let (started, deadline) = tokio::sync::oneshot::channel();
             let worker = tokio::task::spawn_blocking(move || {
-                let check = selection_diag::Timer::start();
+                let check = selection_diag::Timer::traced(trace);
                 if sample.target.pid == std::process::id() {
                     check.finish("acquire_target", "self_window");
                     return Err(AppError::Message("selection-target"));
@@ -320,17 +321,18 @@ async fn run(
                 Ok(text)
             });
             #[cfg(windows)]
-            let result = await_acquisition(worker, deadline, token, updates, generation).await;
+            let result =
+                await_acquisition(worker, deadline, token, updates, generation, trace).await;
             #[cfg(not(windows))]
             let result = worker.await;
             result.map_err(|_| {
-                selection_diag::record("acquire", "worker_failed", sample.time);
+                selection_diag::record_traced(trace, "acquire", "worker_failed", sample.time);
                 AppError::Message("selection-clipboard")
             })??
         }
     };
     if token.is_cancelled() {
-        selection_diag::record("acquire", "cancelled", request.sample.time);
+        selection_diag::record_traced(trace, "acquire", "cancelled", request.sample.time);
         return Err(AppError::Message("selection-paused"));
     }
     trace.step(Stage::SelectionAcquired);
@@ -341,11 +343,16 @@ async fn run(
         request.app.process_name,
         request.target,
         submitted.inspect_err(|_| {
-            selection_diag::record("translation", "settings_failed", request.sample.time)
+            selection_diag::record_traced(
+                trace,
+                "translation",
+                "settings_failed",
+                request.sample.time,
+            )
         })?,
         trace,
     );
-    let timing = selection_diag::Timer::start();
+    let timing = selection_diag::Timer::traced(trace);
     tokio::select! {
         biased;
         _ = token.cancelled() => {
@@ -374,20 +381,22 @@ async fn translate_selection(
         model_id: None,
         module_id: Some(MODULE),
     };
-    let timing = selection_diag::Timer::start();
+    let timing = selection_diag::Timer::traced(trace);
     let network = if let Some(network) = service.current_network() {
         Ok(network.clone())
     } else {
-        tokio::task::spawn_blocking(move || service.network())
-            .await
-            .unwrap_or(Err(AppError::Message("selection-service-failed")))
+        tokio::task::spawn_blocking(move || {
+            selection_diag::with_trace_sync(trace, || service.network())
+        })
+        .await
+        .unwrap_or(Err(AppError::Message("selection-service-failed")))
     };
     timing.finish(
         "client_ready",
         if network.is_ok() { "ready" } else { "failed" },
     );
     let network = network?;
-    let timing = selection_diag::Timer::start();
+    let timing = selection_diag::Timer::traced(trace);
     trace.step(Stage::SelectionRequest);
     let result = network.router.translate_with_model(&request, &model).await;
     trace.step(Stage::SelectionResponse);

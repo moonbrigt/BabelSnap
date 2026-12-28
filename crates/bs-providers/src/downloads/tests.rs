@@ -662,8 +662,95 @@ async fn missing_primary_falls_back_resumes_verifies_and_installs_atomically() {
 }
 
 #[tokio::test]
-async fn unexpected_hash_discards_partial_and_persists_error() {
+async fn transfer_diagnostics_distinguish_fatal_responses_restarts_and_exhausted_mirrors() {
+    use bs_platform::diagnostics;
+    // Keep the process-wide sink separate from concurrent download tests.
+    const CHILD: &str = "BS_DOWNLOAD_STATUS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
     let fixture = Fixture::new().await;
+    let _session = diagnostics::start(&fixture.paths.data_root).unwrap();
+    diagnostics::set_developer(&fixture.paths.data_root, true).unwrap();
+    let client = download_client().unwrap();
+    let source = fixture.asset().download.unwrap();
+    let part = fixture.paths.data_root.join("test.part");
+    for (status, code) in [
+        ("403 Forbidden", "unauthorized"),
+        ("429 Too Many Requests", "rate_limited"),
+    ] {
+        let (result, ()) = tokio::join!(
+            timeout(
+                Duration::from_secs(5),
+                fetch(&client, &source, &part, false, |_, _| {})
+            ),
+            async {
+                let (mut socket, _) = fixture.request("/primary").await;
+                reply(&mut socket, status, "", b"private vendor body").await;
+            }
+        );
+        assert!(matches!(result.unwrap(), Err(ModelDownloadError::Network)));
+        let archive = diagnostics::archive().unwrap();
+        let field = format!("http={} ", &status[..3]);
+        assert_eq!(archive.logs.matches(&field).count(), 1);
+        assert!(
+            archive
+                .errors
+                .lines()
+                .any(|line| line.contains("stage=DownloadTransfer ")
+                    && line.contains(&field)
+                    && line.contains(&format!("outcome={code}")))
+        );
+        assert!(!archive.logs.contains("private vendor body"));
+    }
+    fs::write(&part, b"partial").unwrap();
+    let (result, ()) = tokio::join!(fetch(&client, &source, &part, false, |_, _| {}), async {
+        for (path, status) in [
+            ("/primary", "416 Range Not Satisfiable"),
+            ("/primary", "503 Unavailable"),
+            ("/mirror", "503 Unavailable"),
+        ] {
+            let (mut socket, headers) = fixture.request(path).await;
+            assert_eq!(headers.contains("range: bytes="), status.starts_with("416"));
+            reply(&mut socket, status, "", b"").await;
+        }
+    });
+    assert!(matches!(result, Err(ModelDownloadError::Network)));
+    let archive = diagnostics::archive().unwrap();
+    for status in [416, 503] {
+        assert_eq!(
+            archive
+                .logs
+                .lines()
+                .filter(|line| line.contains(&format!("http={status} "))
+                    && line.contains("outcome=fallback"))
+                .count(),
+            1
+        );
+    }
+    assert!(
+        archive
+            .errors
+            .lines()
+            .any(|line| line.contains("http=503 ") && line.contains("outcome=upstream"))
+    );
+}
+
+#[tokio::test]
+async fn unexpected_hash_discards_partial_and_persists_error() {
+    use bs_platform::diagnostics;
+    let fixture = Fixture::new().await;
+    let _session = diagnostics::start(&fixture.paths.data_root).unwrap();
+    diagnostics::set_developer(&fixture.paths.data_root, true).unwrap();
     let asset = fixture.asset();
     let (_, dest) = fixture.service.destination(&asset).unwrap();
     let task = fixture.service.start(asset, false).unwrap();
@@ -673,6 +760,16 @@ async fn unexpected_hash_discards_partial_and_persists_error() {
         task.await.unwrap(),
         Err(ModelDownloadError::Checksum)
     ));
+    let archive = diagnostics::archive().unwrap();
+    assert!(
+        archive
+            .logs
+            .lines()
+            .any(|line| line.contains("stage=DownloadTransfer") && line.contains("http=200"))
+    );
+    assert!(archive.errors.contains("outcome=checksum"));
+    assert!(!archive.logs.contains("unrelated response"));
+    assert!(!archive.logs.contains("127.0.0.1"));
     assert!(!dest.with_added_extension("part").exists());
     assert!(!dest.exists());
     assert_eq!(fixture.state(), ModelInstallState::Error);

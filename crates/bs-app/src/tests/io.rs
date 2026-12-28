@@ -787,6 +787,141 @@ async fn disabling_window_cancels_active_and_waiting_files_and_text_without_deta
 }
 
 #[tokio::test]
+async fn developer_document_submit_reports_each_failure_once() {
+    use bs_platform::diagnostics;
+    if !in_diagnostics_process() {
+        return;
+    }
+    let fixture = Fixture::new(true);
+    let _session = diagnostics::start(&fixture.paths.data_root).unwrap();
+    fixture.service.set_lab(ModuleId::Developer, true).unwrap();
+    let (bus, mut events, controller) = fixture.start();
+    next(&mut events, |e| matches!(e, Event::Snapshot(_))).await;
+    for (ticket, code) in [(1, "confirmation_required"), (2, "validation")] {
+        if ticket == 2 {
+            configure(&fixture, "http://127.0.0.1:1", false);
+        }
+        diagnostics::clear().unwrap();
+        bus.send(Command::Io(IoCommand::SubmitDocument(
+            ticket,
+            "private.invalid".into(),
+            languages(),
+        )))
+        .unwrap();
+        let event = next(
+            &mut events,
+            |e| matches!(e, Event::Io(IoEvent::Document(t, _)) if *t == ticket),
+        )
+        .await;
+        assert!(matches!(event, Event::Io(IoEvent::Document(_, Err(_)))));
+        let log = diagnostics::archive().unwrap().logs;
+        let records = log
+            .lines()
+            .filter(|line| line.contains("stage=DocumentSubmit "))
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), ticket as usize);
+        let failure = records.last().unwrap();
+        assert!(failure.contains("level=ERROR ") && failure.contains(&format!("outcome={code}")));
+        if ticket == 2 {
+            assert!(records[0].contains("outcome=started"));
+            let id = records[0]
+                .split_ascii_whitespace()
+                .find(|field| field.starts_with("id="))
+                .unwrap();
+            assert!(failure.split_ascii_whitespace().any(|field| field == id));
+        }
+        assert!(!log.contains("private.invalid"));
+    }
+    bus.send(Command::Stop).unwrap();
+    controller.await.unwrap();
+}
+
+#[tokio::test]
+async fn developer_workbench_image_failures_keep_one_trace_before_and_inside_pipeline() {
+    use bs_platform::diagnostics;
+
+    if !in_diagnostics_process() {
+        return;
+    }
+    let fixture = Fixture::new(true);
+    let _session = diagnostics::start(&fixture.paths.data_root).unwrap();
+    fixture.service.set_lab(ModuleId::Developer, true).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (bus, mut events, controller) = fixture.start();
+    next(&mut events, |e| matches!(e, Event::Snapshot(_))).await;
+    for ticket in [1, 2, 3] {
+        if ticket == 2 {
+            configure(
+                &fixture,
+                &format!("http://{}", listener.local_addr().unwrap()),
+                true,
+            );
+        } else if ticket == 3 {
+            bus.send(Command::Lab(MODULE, false)).unwrap();
+        }
+        diagnostics::clear().unwrap();
+        bus.send(Command::Io(IoCommand::TranslateImage(
+            ticket,
+            ImageInput::File {
+                path: "private-image.png".into(),
+                bytes: image().into(),
+            },
+            languages(),
+        )))
+        .unwrap();
+        if ticket == 2 {
+            let socket = accept_request(&listener, "data:image/png;base64").await;
+            mock::respond(socket, mock::Response::Reject).await;
+        }
+        let event = next(
+            &mut events,
+            |e| matches!(e, Event::Io(IoEvent::Image(t, _)) if *t == ticket),
+        )
+        .await;
+        assert!(matches!(event, Event::Io(IoEvent::Image(_, Err(_)))));
+        let logs = diagnostics::archive().unwrap().logs;
+        if ticket == 3 {
+            assert_eq!(logs.matches("stage=ImagePipeline ").count(), 1);
+            assert!(
+                logs.lines()
+                    .any(|line| line.contains("stage=ImagePipeline ")
+                        && line.contains("outcome=cancelled"))
+            );
+            assert!(!logs.contains("stage=ImageQueue "));
+            continue;
+        }
+        let id = logs
+            .lines()
+            .find(|line| line.contains("stage=ImageQueue "))
+            .unwrap()
+            .split_ascii_whitespace()
+            .find(|field| field.starts_with("id="))
+            .unwrap();
+        let failures = logs
+            .lines()
+            .filter(|line| line.contains("stage=ImagePipeline ") && line.contains("level=ERROR "))
+            .collect::<Vec<_>>();
+        assert_eq!(failures.len(), 1, "{logs}");
+        assert!(
+            failures[0]
+                .split_ascii_whitespace()
+                .any(|field| field == id)
+        );
+        if ticket == 1 {
+            assert!(failures[0].contains("outcome=confirmation_required"));
+            assert!(!logs.contains("stage=NetworkRequest "));
+        } else {
+            assert!(failures[0].contains("outcome=unauthorized"));
+            assert!(logs.lines().any(|line| line.contains("http=401 ")
+                && line.split_ascii_whitespace().any(|field| field == id)));
+        }
+        assert!(!logs.contains("private-image") && !logs.contains("private fixture"));
+    }
+    bus.send(Command::Stop).unwrap();
+    controller.await.unwrap();
+}
+
+#[tokio::test]
 async fn image_provider_rejection_never_shows_the_raw_body_in_either_locale() {
     let fixture = Fixture::new(false);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1036,6 +1171,7 @@ async fn deferred_io_rejects_an_endpoint_edit_even_before_route_cancellation() {
                 ticket @ (2 | 3),
                 _,
                 _,
+                _,
                 Err(AppError::Docs(DocsError::Core(bs_core::CoreError::InvalidBinding))),
             ) => assert!(io.finish_image(ticket)),
             _ => panic!("deferred IO accepted a changed route"),
@@ -1084,6 +1220,7 @@ async fn confirming_a_recovered_pool_cannot_authorize_already_submitted_io() {
             .unwrap(),
         Some(IoUpdate::Image(
             1,
+            _,
             _,
             _,
             Err(AppError::Storage(

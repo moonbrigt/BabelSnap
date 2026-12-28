@@ -2,6 +2,38 @@ use std::{fmt::Write as _, fs, process::Output};
 
 use super::*;
 
+#[tokio::test]
+async fn pdf_worker_spawn_failure_keeps_os_code_and_no_private_path() {
+    use bs_platform::diagnostics;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _session = diagnostics::start(root).unwrap();
+    diagnostics::set_developer(root, true).unwrap();
+    let worker = PdfDocumentTranslator {
+        python: root.join("private-pdf-runtime-missing"),
+        font: root.join("private-font"),
+        site: root.join("private-site"),
+    };
+    let result = worker
+        .run(
+            root,
+            Operation::Extract,
+            &CancellationToken::new(),
+            |_, _| {},
+        )
+        .await;
+    assert!(matches!(result, Err(DocsError::PdfExtract)));
+    let archive = diagnostics::archive().unwrap();
+    assert!(
+        archive
+            .errors
+            .lines()
+            .any(|line| line.contains("stage=PdfExtract") && line.contains(" os="))
+    );
+    assert!(!archive.logs.contains("private-"));
+    assert!(!archive.logs.contains(&*root.to_string_lossy()));
+}
+
 fn pdf(objects: &[String]) -> String {
     let mut data = "%PDF-1.4\n".to_owned();
     let mut offsets = Vec::new();

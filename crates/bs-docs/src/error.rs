@@ -46,6 +46,36 @@ pub enum DocsError {
     Provider(#[from] bs_providers::ProviderError),
 }
 
+use bs_platform::diagnostics::{Detail, ErrorCode, Stage, Trace};
+
+impl DocsError {
+    pub fn diagnose(&self, trace: Trace, stage: Stage) {
+        let code = match self {
+            Self::Cancelled => ErrorCode::Cancelled,
+            Self::NoDocumentText | Self::NoImageText => ErrorCode::Empty,
+            Self::Image(_) => ErrorCode::InvalidImage,
+            Self::DocumentFormat => ErrorCode::Validation,
+            Self::DocumentSize | Self::OfficeBudget => ErrorCode::PayloadTooLarge,
+            Self::QueueFull => ErrorCode::Busy,
+            Self::InvalidOffice => ErrorCode::InvalidOffice,
+            Self::PdfRuntimeMissing => ErrorCode::NotInstalled,
+            Self::PdfExtract => ErrorCode::PdfExtract,
+            Self::PdfRefill => ErrorCode::PdfRefill,
+            Self::PdfBudget => ErrorCode::PdfBudget,
+            Self::PdfTimeout => ErrorCode::Timeout,
+            Self::Join(_) => ErrorCode::Worker,
+            Self::Core(_) => ErrorCode::Config,
+            Self::Io(error) => return trace.io(stage, error),
+            Self::Storage(error) => {
+                let (code, detail) = error.diagnostic();
+                return trace.report(stage, code, detail);
+            }
+            Self::Provider(error) => error.diagnostic_code(),
+        };
+        trace.report(stage, code, Detail::None);
+    }
+}
+
 pub(crate) fn check_cancel(stop: &CancellationToken) -> Result<(), DocsError> {
     if stop.is_cancelled() {
         return Err(DocsError::Cancelled);

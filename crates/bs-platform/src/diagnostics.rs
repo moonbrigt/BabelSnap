@@ -5,13 +5,20 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock,
+        Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
 };
+
+mod archive;
+mod display;
+mod report;
+pub use archive::{Archive, archive, is_log_file};
+pub use display::display_summary;
+pub use report::{Detail, ErrorCode, Stage};
 
 use bs_core::{ModelAsset, ModelPoolCatalog, ModuleId, ProviderRegistry};
 
@@ -23,19 +30,30 @@ static SINK: OnceLock<Sink> = OnceLock::new();
 struct Sink {
     path: PathBuf,
     forced: bool,
-    selection_stderr: bool,
+    verbose_selection: bool,
     disk_write_failed: AtomicBool,
-    worker: Mutex<Option<Worker>>,
+    // Concurrent producers share the sender. Only session changes need exclusivity.
+    worker: RwLock<Option<Worker>>,
     lines: Mutex<VecDeque<String>>,
-    output: Mutex<()>,
+    output: Mutex<archive::History>,
+    dropped: AtomicU64,
+    session: AtomicU64,
     generation: AtomicU64,
     revision: AtomicU64,
 }
 
 struct Worker {
-    sender: SyncSender<Entry>,
+    sender: SyncSender<Message>,
+    previous: std::sync::Arc<PanicHook>,
     thread: JoinHandle<()>,
 }
+
+enum Message {
+    Record(Entry),
+    Flush(mpsc::Sender<()>),
+}
+
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>;
 
 struct Entry {
     generation: u64,
@@ -48,28 +66,30 @@ pub struct Session;
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(sink) = SINK.get() {
-            let mut worker = sink.worker.lock().expect("diagnostics worker poisoned");
-            stop(&mut worker);
+            let mut worker = sink.worker.write().expect("diagnostics worker poisoned");
             ENABLED.store(false, Relaxed);
+            stop(&mut worker);
         }
     }
 }
 
 pub fn start(data_root: &Path) -> io::Result<Session> {
     let enabled = |key| std::env::var_os(key).as_deref() == Some("1".as_ref());
-    let selection_stderr = enabled("BABELSNAP_SELECTION_LOG");
-    initialize(data_root, enabled("BABELSNAP_DIAG_LOG"), selection_stderr)
+    let verbose_selection = enabled("BABELSNAP_SELECTION_LOG");
+    initialize(data_root, enabled("BABELSNAP_DIAG_LOG"), verbose_selection)
 }
 
-fn initialize(data_root: &Path, forced: bool, selection_stderr: bool) -> io::Result<Session> {
+fn initialize(data_root: &Path, forced: bool, verbose_selection: bool) -> io::Result<Session> {
     SINK.set(Sink {
         path: log_path(data_root),
-        forced: forced || selection_stderr,
-        selection_stderr,
+        forced: forced || verbose_selection,
+        verbose_selection,
         disk_write_failed: AtomicBool::new(false),
-        worker: Mutex::new(None),
+        worker: RwLock::new(None),
         lines: Mutex::new(VecDeque::new()),
-        output: Mutex::new(()),
+        output: Mutex::default(),
+        dropped: AtomicU64::new(0),
+        session: AtomicU64::new(0),
         generation: AtomicU64::new(0),
         revision: AtomicU64::new(0),
     })
@@ -90,18 +110,55 @@ pub fn set_developer(data_root: &Path, developer: bool) -> io::Result<()> {
         return Ok(());
     };
     let wanted = developer || sink.forced;
-    let mut worker = sink.worker.lock().expect("diagnostics worker poisoned");
+    let mut worker = sink.worker.write().expect("diagnostics worker poisoned");
     if wanted && worker.is_none() {
-        let (sender, receiver) = mpsc::sync_channel::<Entry>(256);
+        let (sender, receiver) = mpsc::sync_channel::<Message>(1024);
         let thread = thread::Builder::new()
             .name("babelsnap-diagnostics".into())
             .spawn(move || {
-                while let Ok(entry) = receiver.recv() {
-                    sink.write(entry);
+                while let Ok(message) = receiver.recv() {
+                    match message {
+                        Message::Record(entry) => sink.write(entry),
+                        Message::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
                 }
             })?;
-        *worker = Some(Worker { sender, thread });
+        let previous = std::sync::Arc::new(std::panic::take_hook());
+        let delegate = previous.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            // Never inspect the payload, thread name or full source path.
+            if enabled()
+                && let Some(location) = info.location()
+            {
+                Trace::start().report(
+                    Stage::Panic,
+                    ErrorCode::Failed,
+                    Detail::Location {
+                        line: location.line(),
+                        column: location.column(),
+                        component: report::component(location.file()),
+                    },
+                );
+            }
+            delegate(info);
+        }));
+        sink.session.store(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros() as u64,
+            Relaxed,
+        );
+        *worker = Some(Worker {
+            sender,
+            thread,
+            previous,
+        });
         ENABLED.store(true, Relaxed);
+        drop(worker);
+        Trace::start().outcome(Stage::Diagnostics, ErrorCode::Started);
     } else if !wanted && worker.is_some() {
         ENABLED.store(false, Relaxed);
         stop(&mut worker);
@@ -110,7 +167,19 @@ pub fn set_developer(data_root: &Path, developer: bool) -> io::Result<()> {
 }
 
 fn stop(worker: &mut Option<Worker>) {
-    if let Some(Worker { sender, thread }) = worker.take() {
+    if let Some(Worker {
+        sender,
+        thread,
+        previous,
+    }) = worker.take()
+    {
+        if !thread::panicking() {
+            drop(std::panic::take_hook());
+            match std::sync::Arc::try_unwrap(previous) {
+                Ok(hook) => std::panic::set_hook(hook),
+                Err(hook) => std::panic::set_hook(Box::new(move |info| hook(info))),
+            }
+        }
         drop(sender);
         let _ = thread.join();
     }
@@ -149,20 +218,14 @@ pub fn clear() -> io::Result<()> {
     let Some(sink) = SINK.get() else {
         return Ok(());
     };
-    let _output = sink.output.lock().expect("diagnostics output poisoned");
-    match OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(&sink.path)
-    {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            sink.disk_write_failed.store(true, Relaxed);
-            sink.revision.fetch_add(1, Relaxed);
-            return Err(error);
-        }
+    let mut output = sink.output.lock().expect("diagnostics output poisoned");
+    if let Err(error) = archive::clear_files(sink) {
+        sink.disk_write_failed.store(true, Relaxed);
+        sink.revision.fetch_add(1, Relaxed);
+        return Err(error);
     }
+    *output = archive::History::default();
+    sink.dropped.store(0, Relaxed);
     sink.disk_write_failed.store(false, Relaxed);
     sink.generation.fetch_add(1, Relaxed);
     sink.lines
@@ -179,17 +242,20 @@ impl Sink {
     }
 
     fn write(&self, entry: Entry) {
-        let _output = self.output.lock().expect("diagnostics output poisoned");
-        if !enabled() || entry.generation != self.generation.load(Relaxed) {
+        let mut output = self.output.lock().expect("diagnostics output poisoned");
+        if entry.generation != self.generation.load(Relaxed) {
             return;
         }
-        let echo = self.selection_stderr && matches!(entry.event.0, EventData::Selection { .. });
+        let echo = self.verbose_selection && matches!(entry.event.0, EventData::Selection { .. });
         let line = entry.event.line(entry.time);
         if echo {
             let _ = io::stderr().write_all(line.as_bytes());
         }
         // A later successful write cannot restore events missed by the file.
-        if append(self.directory(), &self.path, &line).is_err() {
+        let line = report::decorate(line, entry.time, self.session.load(Relaxed));
+        output.observe(&line);
+        if let Err(error) = archive::append(self, &line) {
+            output.missed(&line, &error);
             self.disk_write_failed.store(true, Relaxed);
         }
         let mut lines = self.lines.lock().expect("diagnostics lines poisoned");
@@ -201,17 +267,6 @@ impl Sink {
     }
 }
 
-fn append(directory: &Path, path: &Path, line: &str) -> io::Result<()> {
-    fs::create_dir_all(directory)?;
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    let size = file.metadata()?.len();
-    if size + line.len() as u64 > MAX_BYTES {
-        // Open the replacement handle without append-only access, which cannot truncate on Windows.
-        file = OpenOptions::new().write(true).truncate(true).open(path)?;
-    }
-    file.write_all(line.as_bytes())
-}
-
 #[inline]
 pub fn record(event: impl FnOnce() -> Event) {
     if enabled() {
@@ -220,15 +275,28 @@ pub fn record(event: impl FnOnce() -> Event) {
 }
 
 fn enqueue(event: Event) {
-    if let Some(sink) = SINK.get()
-        && let Ok(worker) = sink.worker.try_lock()
-        && let Some(worker) = worker.as_ref()
+    if let EventData::Selection { stage, outcome, .. } = &event.0
+        && crate::selection_diag::routine(stage, outcome)
+        && !SINK.get().is_some_and(|sink| sink.verbose_selection)
     {
-        let _ = worker.sender.try_send(Entry {
-            generation: sink.generation.load(Relaxed),
-            time: SystemTime::now(),
-            event,
-        });
+        return;
+    }
+    if let Some(sink) = SINK.get()
+        && let Ok(worker) = sink.worker.try_read()
+        && let Some(worker) = worker.as_ref()
+        && worker
+            .sender
+            .try_send(Message::Record(Entry {
+                generation: sink.generation.load(Relaxed),
+                time: SystemTime::now(),
+                event,
+            }))
+            .is_ok()
+    {
+        return;
+    }
+    if let Some(sink) = SINK.get() {
+        sink.dropped.fetch_add(1, Relaxed);
     }
 }
 
@@ -268,9 +336,12 @@ pub fn module_key(module: ModuleId) -> &'static str {
 pub enum OperationKind {
     Ocr,
     Translate,
+    Vision,
+    Download,
 }
 
 pub struct Operation {
+    trace: Trace,
     kind: OperationKind,
     module: Option<ModuleId>,
     engine: &'static str,
@@ -282,7 +353,17 @@ pub struct Operation {
 impl Operation {
     #[inline]
     pub fn start(kind: OperationKind, module: Option<ModuleId>, started: Instant) -> Option<Self> {
+        Self::start_traced(Trace::since(started), kind, module, started)
+    }
+
+    pub fn start_traced(
+        trace: Trace,
+        kind: OperationKind,
+        module: Option<ModuleId>,
+        started: Instant,
+    ) -> Option<Self> {
         enabled().then_some(Self {
+            trace,
             kind,
             module,
             engine: "unknown",
@@ -313,6 +394,7 @@ impl Drop for Operation {
     fn drop(&mut self) {
         record(|| {
             Event(EventData::Operation {
+                id: self.trace.id(),
                 kind: self.kind,
                 module: self.module,
                 engine: self.engine,
@@ -324,95 +406,7 @@ impl Drop for Operation {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum ErrorCode {
-    Ok,
-    Empty,
-    Validation,
-    ConfirmationRequired,
-    Unauthorized,
-    RateLimited,
-    PayloadTooLarge,
-    Timeout,
-    Network,
-    Upstream,
-    NotInstalled,
-    Storage,
-    Config,
-    Failed,
-    Started,
-    Cancelled,
-}
-
-impl ErrorCode {
-    fn key(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Empty => "empty",
-            Self::Validation => "validation",
-            Self::ConfirmationRequired => "confirmation_required",
-            Self::Unauthorized => "unauthorized",
-            Self::RateLimited => "rate_limited",
-            Self::PayloadTooLarge => "payload_too_large",
-            Self::Timeout => "timeout",
-            Self::Network => "network",
-            Self::Upstream => "upstream",
-            Self::NotInstalled => "not_installed",
-            Self::Storage => "storage",
-            Self::Config => "config",
-            Self::Failed => "failed",
-            Self::Started => "started",
-            Self::Cancelled => "cancelled",
-        }
-    }
-}
-
 pub struct Event(EventData);
-
-/// Milestones count from the initiating action; intervals are measured separately.
-/// Only fixed labels and process-local sequence numbers cross this boundary.
-#[derive(Clone, Copy, Debug)]
-pub enum Stage {
-    WindowShow,
-    WindowReady,
-    WindowRequest,
-    WindowResponse,
-    WindowDelivered,
-    NetworkRequest,
-    NetworkResponse,
-    NetworkBody,
-    ModelLoad,
-    ModelJobUnavailable,
-    HistoryWrite,
-    SelectionQueue,
-    SelectionKeysHeld,
-    SelectionAcquired,
-    SelectionFeedback,
-    SelectionRequest,
-    SelectionResponse,
-    SelectionDelivered,
-    CaptureDispatch,
-    DesktopGrab,
-    WindowCandidates,
-    OverlayInputReady,
-    OverlayFirstPointer,
-    OverlayPointerPaint,
-    OverlayFirstPaint,
-    ImageQueue,
-    ImageTranslated,
-    ImageDelivered,
-    OcrQueue,
-    OcrModelQueue,
-    OcrModelLoad,
-    OcrInfer,
-    OcrLayout,
-    OcrRecognized,
-    OcrEditable,
-    OcrReused,
-    OcrTranslateRequest,
-    OcrTranslateResponse,
-    OcrTranslateDelivered,
-}
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Trace(Option<(u64, Instant)>);
@@ -429,6 +423,41 @@ impl Trace {
     pub fn since(start: Instant) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self(enabled().then(|| (NEXT.fetch_add(1, Relaxed), start)))
+    }
+
+    /// A new user action may refer to a result produced before diagnostics were enabled.
+    pub fn or_start(self) -> Self {
+        if self.0.is_some() {
+            self
+        } else {
+            Self::start()
+        }
+    }
+
+    fn id(self) -> u64 {
+        self.0.map_or(0, |(id, _)| id)
+    }
+
+    pub fn outcome(self, stage: Stage, outcome: ErrorCode) {
+        self.report(stage, outcome, Detail::None);
+    }
+
+    pub fn report(self, stage: Stage, outcome: ErrorCode, detail: Detail) {
+        if let Some((id, start)) = self.0 {
+            record(|| {
+                Event(EventData::Report {
+                    id,
+                    stage,
+                    elapsed: start.elapsed(),
+                    outcome,
+                    detail,
+                })
+            });
+        }
+    }
+
+    pub fn io(self, stage: Stage, error: &io::Error) {
+        self.report(stage, ErrorCode::io(error), Detail::io(error));
     }
 
     pub fn step(self, stage: Stage) {
@@ -568,6 +597,13 @@ impl ScrollEvent {
 }
 
 enum EventData {
+    Report {
+        id: u64,
+        stage: Stage,
+        elapsed: Duration,
+        outcome: ErrorCode,
+        detail: Detail,
+    },
     Scroll(ScrollEvent),
     Timing {
         id: u64,
@@ -576,12 +612,14 @@ enum EventData {
         interval: bool,
     },
     Update {
+        id: u64,
         stage: UpdateStage,
         outcome: ErrorCode,
         elapsed: Duration,
         bytes: u64,
     },
     Selection {
+        id: Option<u64>,
         stage: &'static str,
         outcome: &'static str,
         elapsed: Duration,
@@ -603,6 +641,7 @@ enum EventData {
         elapsed: Duration,
     },
     Operation {
+        id: u64,
         kind: OperationKind,
         module: Option<ModuleId>,
         engine: &'static str,
@@ -614,7 +653,18 @@ enum EventData {
 
 impl Event {
     pub fn update(stage: UpdateStage, outcome: ErrorCode, elapsed: Duration, bytes: u64) -> Self {
+        Self::update_traced(Trace::start(), stage, outcome, elapsed, bytes)
+    }
+
+    pub fn update_traced(
+        trace: Trace,
+        stage: UpdateStage,
+        outcome: ErrorCode,
+        elapsed: Duration,
+        bytes: u64,
+    ) -> Self {
         Self(EventData::Update {
+            id: trace.id(),
             stage,
             outcome,
             elapsed,
@@ -622,8 +672,14 @@ impl Event {
         })
     }
 
-    pub(crate) fn selection(stage: &'static str, outcome: &'static str, elapsed: Duration) -> Self {
+    pub(crate) fn selection(
+        trace: Trace,
+        stage: &'static str,
+        outcome: &'static str,
+        elapsed: Duration,
+    ) -> Self {
         Self(EventData::Selection {
+            id: trace.0.map(|(id, _)| id),
             stage,
             outcome,
             elapsed,
@@ -662,6 +718,18 @@ impl Event {
             .unwrap_or_default()
             .as_millis();
         match self.0 {
+            EventData::Report {
+                id,
+                stage,
+                elapsed,
+                outcome,
+                detail,
+            } => format!(
+                "diagnostic unix_ms={unix_ms} id={id} stage={stage:?} elapsed_ms={}{} outcome={}\n",
+                elapsed.as_millis(),
+                detail,
+                outcome.key()
+            ),
             EventData::Scroll(event) => event.line(unix_ms),
             EventData::Timing {
                 id,
@@ -680,6 +748,7 @@ impl Event {
                 )
             }
             EventData::Update {
+                id,
                 stage,
                 outcome,
                 elapsed,
@@ -692,19 +761,23 @@ impl Event {
                     UpdateStage::Apply => "apply",
                 };
                 format!(
-                    "update unix_ms={unix_ms} stage={stage} elapsed_ms={} bytes={bytes} outcome={}\n",
+                    "update unix_ms={unix_ms} stage={stage} elapsed_ms={} bytes={bytes} id={id} outcome={}\n",
                     elapsed.as_millis(),
                     outcome.key()
                 )
             }
             EventData::Selection {
+                id,
                 stage,
                 outcome,
                 elapsed,
-            } => format!(
-                "selection unix_ms={unix_ms} stage={stage} elapsed_ms={} outcome={outcome}\n",
-                elapsed.as_millis()
-            ),
+            } => {
+                let trace = id.map_or_else(String::new, |id| format!(" id={id}"));
+                format!(
+                    "selection unix_ms={unix_ms} stage={stage} elapsed_ms={}{trace} outcome={outcome}\n",
+                    elapsed.as_millis()
+                )
+            }
             EventData::Windows { count, elapsed } => format!(
                 "capture unix_ms={unix_ms} stage=enumerate_windows count={count} elapsed_ms={}\n",
                 elapsed.as_millis()
@@ -734,6 +807,7 @@ impl Event {
                 outcome.key()
             ),
             EventData::Operation {
+                id,
                 kind,
                 module,
                 engine,
@@ -744,15 +818,21 @@ impl Event {
                 let (subsystem, units) = match kind {
                     OperationKind::Ocr => ("ocr", "lines"),
                     OperationKind::Translate => ("translate", "chunks"),
+                    OperationKind::Vision => ("vision", "images"),
+                    OperationKind::Download => ("download", "packages"),
                 };
-                let module = module.map_or("model_probe", module_key);
+                let module = if matches!(kind, OperationKind::Download) {
+                    "model_pool"
+                } else {
+                    module.map_or("model_probe", module_key)
+                };
                 let stage = if module == "silent-ocr" {
                     "ocr"
                 } else {
                     "complete"
                 };
                 format!(
-                    "{subsystem} unix_ms={unix_ms} stage={stage} module={module} engine={engine} {units}={count} elapsed_ms={} outcome={}\n",
+                    "{subsystem} unix_ms={unix_ms} stage={stage} module={module} engine={engine} {units}={count} elapsed_ms={} id={id} outcome={}\n",
                     elapsed.as_millis(),
                     outcome.key()
                 )
@@ -787,6 +867,7 @@ mod tests {
     #[test]
     fn silent_ocr_diagnostics_have_only_sanitized_metadata() {
         let event = Event(EventData::Operation {
+            id: 17,
             kind: OperationKind::Ocr,
             module: Some(ModuleId::SilentOcr),
             engine: bs_core::catalog::WINDOWS_NATIVE_OCR,
@@ -797,7 +878,7 @@ mod tests {
         assert_eq!(
             event.line(SystemTime::UNIX_EPOCH),
             format!(
-                "ocr unix_ms=0 stage=ocr module=silent-ocr engine={} lines=2 elapsed_ms=15 outcome=ok\n",
+                "ocr unix_ms=0 stage=ocr module=silent-ocr engine={} lines=2 elapsed_ms=15 id=17 outcome=ok\n",
                 bs_core::catalog::WINDOWS_NATIVE_OCR
             )
         );
@@ -833,7 +914,7 @@ mod tests {
             "edit_selection",
         ] {
             for outcome in ["empty", "stale", "unavailable", "range_changed"] {
-                let line = selection_diag::event(stage, outcome, Instant::now())
+                let line = selection_diag::event(Trace::default(), stage, outcome, Instant::now())
                     .line(SystemTime::UNIX_EPOCH);
                 assert!(line.contains(&format!(" stage={stage} ")));
                 assert!(line.ends_with(&format!(" outcome={outcome}\n")));
@@ -867,14 +948,141 @@ mod tests {
             ("clipboard_read", "invalid_or_empty"),
             ("clipboard_deadline", "timeout"),
         ] {
-            let line =
-                selection_diag::event(stage, token, Instant::now()).line(SystemTime::UNIX_EPOCH);
+            let line = selection_diag::event(Trace::default(), stage, token, Instant::now())
+                .line(SystemTime::UNIX_EPOCH);
             assert!(line.contains(&format!(" stage={stage} ")));
             assert!(line.ends_with(&format!(" outcome={token}\n")));
         }
-        let line = selection_diag::event("acquire_target", "private window title", Instant::now())
-            .line(SystemTime::UNIX_EPOCH);
+        let line = selection_diag::event(
+            Trace::default(),
+            "acquire_target",
+            "private window title",
+            Instant::now(),
+        )
+        .line(SystemTime::UNIX_EPOCH);
         assert!(line.ends_with(" outcome=unknown\n"));
+    }
+
+    #[test]
+    fn selection_noise_is_opt_in_and_worker_scopes_restore_the_previous_trace() {
+        const CHILD: &str = "BS_SELECTION_DIAG_CHILD";
+        let Some(verbose) = std::env::var_os(CHILD) else {
+            for verbose in ["0", "1"] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", thread::current().name().unwrap()])
+                    .env(CHILD, verbose)
+                    .env_remove("BABELSNAP_DIAG_LOG")
+                    .env_remove("BABELSNAP_SELECTION_LOG");
+                if verbose == "1" {
+                    child.env("BABELSNAP_SELECTION_LOG", "1");
+                }
+                let output = child.output().unwrap();
+                assert!(
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                    "{output:?}"
+                );
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                assert_eq!(stderr.contains("no_match_short_drag"), verbose == "1");
+            }
+            return;
+        };
+        let verbose = verbose == "1";
+        let root = tempfile::tempdir().unwrap();
+        let _session = start(root.path()).unwrap();
+        set_developer(root.path(), true).unwrap();
+        let now = Instant::now();
+        selection_diag::Timer::start().finish_with("window_blacklist", || "allowed");
+        selection_diag::record("gesture", "target_unavailable", now);
+        for reason in [
+            GestureMiss::MissingStart,
+            GestureMiss::ShortDrag,
+            GestureMiss::Modifier,
+            GestureMiss::WindowChanged,
+            GestureMiss::TargetUnavailable,
+            GestureMiss::Incomplete,
+        ] {
+            selection_diag::gesture_miss(reason, now);
+        }
+        let noise = archive().unwrap();
+        assert_eq!(
+            noise.logs.matches("selection ").count(),
+            if verbose { 8 } else { 0 }
+        );
+        assert_eq!(noise.dropped, 0);
+        assert_eq!(recent().contains("level=WARN"), verbose);
+        selection_diag::Timer::start().finish("window_blacklist", "blocked");
+        selection_diag::record("gesture", "hold_modifier_drag", now);
+        selection_diag::record("gesture", "superseded", now);
+        let first = Trace::start();
+        let second = Trace::start();
+        #[cfg(windows)]
+        {
+            // Stop at the native target check, before UIA or clipboard access.
+            let sample = crate::SelectionSample {
+                target: crate::SelectionTarget { window: 0, pid: 0 },
+                input: bs_core::selection::SelectionInput::Hotkey,
+                time: now,
+                point: Default::default(),
+                clipboard_sequence: 0,
+                focus: None,
+            };
+            crate::SelectionSource::UiaOnly
+                .acquire_with_progress(
+                    sample,
+                    bs_core::SelectionTriggerMode::SelectThenHotkey,
+                    &|| true,
+                    first,
+                    |_| {},
+                    |_| {},
+                )
+                .unwrap();
+            let logs = archive().unwrap().logs;
+            assert!(
+                logs.lines()
+                    .any(|line| line.contains("stage=acquire_target ")
+                        && line.contains(&format!(" id={} ", first.id()))
+                        && line.ends_with("outcome=cancelled"))
+            );
+        }
+        let timer = selection_diag::with_trace_sync(first, || {
+            selection_diag::record("acquire_target", "target_unavailable", now);
+            selection_diag::with_trace_sync(second, || {
+                selection_diag::Timer::start().finish("uia_init", "unavailable");
+            });
+            selection_diag::Timer::start()
+        });
+        timer.finish("clipboard_restore", "failed");
+        selection_diag::record("gesture", "interrupted", now);
+        let archive = archive().unwrap();
+        assert_eq!((archive.skipped, archive.recovered), (0, 0));
+        assert!(
+            archive
+                .logs
+                .lines()
+                .any(|line| line.contains("stage=acquire_target ")
+                    && line.contains("level=WARN ")
+                    && line.ends_with("outcome=target_unavailable"))
+        );
+        for outcome in ["blocked", "hold_modifier_drag", "superseded", "interrupted"] {
+            assert!(archive.logs.lines().any(
+                |line| line.ends_with(&format!("outcome={outcome}")) && !line.contains(" id=")
+            ));
+        }
+        for (stage, trace) in [
+            ("acquire_target", first),
+            ("uia_init", second),
+            ("clipboard_restore", first),
+        ] {
+            assert!(
+                archive
+                    .logs
+                    .lines()
+                    .any(|line| line.contains(&format!("stage={stage} "))
+                        && line.contains(&format!(" id={} ", trace.id())))
+            );
+        }
     }
 
     #[test]
@@ -903,7 +1111,7 @@ mod tests {
             ] {
                 selection_diag::Timer::start().finish(stage, outcome);
             }
-            stop(&mut sink.worker.lock().unwrap());
+            stop(&mut sink.worker.write().unwrap());
             for stage in ["client_init", "client_ready", "provider", "popup_show"] {
                 assert!(recent().contains(&format!("stage={stage} elapsed_ms=")));
             }
@@ -990,7 +1198,7 @@ mod tests {
             });
         }
         // Drain the queue so other platform tests cannot insert records while checking Clear.
-        stop(&mut sink.worker.lock().unwrap());
+        stop(&mut sink.worker.write().unwrap());
         let disk = fs::read_to_string(path).unwrap();
         assert!(disk.contains("stage=unknown elapsed_ms="));
         assert!(!disk.contains("private clipboard fixture"));

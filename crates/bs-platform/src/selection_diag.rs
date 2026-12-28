@@ -3,14 +3,52 @@ use std::time::Instant;
 
 use bs_core::selection::GestureMiss;
 
-use crate::diagnostics::{self, Event};
+use crate::diagnostics::{self, Event, Trace};
+
+pub(super) fn routine(stage: &str, outcome: &str) -> bool {
+    matches!(
+        (stage, outcome),
+        ("window_blacklist", "allowed")
+            | (
+                "gesture",
+                "target_unavailable"
+                    | "no_match_target_unavailable"
+                    | "no_match_missing_start"
+                    | "no_match_short_drag"
+                    | "no_match_modifier"
+                    | "no_match_window_changed"
+                    | "no_match_incomplete"
+            )
+    )
+}
+
+// Only synchronous helpers on the blocking worker inherit this scope. Async
+// callers pass their trace explicitly so interleaved futures cannot share it.
+thread_local! {
+    static CURRENT: std::cell::Cell<Trace> = std::cell::Cell::default();
+}
+
+pub fn with_trace_sync<T>(trace: Trace, work: impl FnOnce() -> T) -> T {
+    struct Restore(Trace);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CURRENT.set(self.0);
+        }
+    }
+    let _restore = Restore(CURRENT.replace(trace));
+    work()
+}
 
 #[derive(Clone, Copy)]
-pub struct Timer(Option<Instant>);
+pub struct Timer(Option<(Trace, Instant)>);
 
 impl Timer {
     pub fn start() -> Self {
-        Self(diagnostics::enabled().then(Instant::now))
+        Self::traced(CURRENT.get())
+    }
+
+    pub fn traced(trace: Trace) -> Self {
+        Self(diagnostics::enabled().then(|| (trace, Instant::now())))
     }
 
     pub fn finish(self, stage: &'static str, outcome: &'static str) {
@@ -18,14 +56,18 @@ impl Timer {
     }
 
     pub fn finish_with(self, stage: &'static str, outcome: impl FnOnce() -> &'static str) {
-        if let Some(start) = self.0 {
-            diagnostics::record(|| event(stage, outcome(), start));
+        if let Some((trace, start)) = self.0 {
+            diagnostics::record(|| event(trace, stage, outcome(), start));
         }
     }
 }
 
 pub fn record(stage: &'static str, outcome: &'static str, start: Instant) {
-    diagnostics::record(|| event(stage, outcome, start));
+    record_traced(CURRENT.get(), stage, outcome, start);
+}
+
+pub fn record_traced(trace: Trace, stage: &'static str, outcome: &'static str, start: Instant) {
+    diagnostics::record(|| event(trace, stage, outcome, start));
 }
 
 pub fn gesture_miss(reason: GestureMiss, start: Instant) {
@@ -42,11 +84,25 @@ pub(super) fn gesture_miss_event(reason: GestureMiss, start: Instant) -> Event {
         GestureMiss::TargetUnavailable => "no_match_target_unavailable",
         GestureMiss::Incomplete => "no_match_incomplete",
     };
-    Event::selection("gesture", outcome, start.elapsed())
+    Event::selection(Trace::default(), "gesture", outcome, start.elapsed())
 }
 
-pub(super) fn event(stage: &'static str, outcome: &'static str, start: Instant) -> Event {
-    let stage = match stage {
+pub(super) fn event(
+    trace: Trace,
+    stage: &'static str,
+    outcome: &'static str,
+    start: Instant,
+) -> Event {
+    Event::selection(
+        trace,
+        stage_key(stage),
+        outcome_key(outcome),
+        start.elapsed(),
+    )
+}
+
+pub(super) fn stage_key(stage: &str) -> &str {
+    match stage {
         "gesture"
         | "window_blacklist"
         | "worker_queue"
@@ -81,8 +137,18 @@ pub(super) fn event(stage: &'static str, outcome: &'static str, start: Instant) 
         | "provider"
         | "translation" => stage,
         _ => "unknown",
-    };
-    let outcome = match outcome {
+    }
+}
+
+pub(super) fn outcome_key(outcome: &str) -> &str {
+    match outcome {
+        "no_match_missing_start"
+        | "no_match_short_drag"
+        | "no_match_modifier"
+        | "no_match_window_changed"
+        | "no_match_blocked"
+        | "no_match_target_unavailable"
+        | "no_match_incomplete" => outcome,
         "acquired"
         | "allowed"
         | "already_visible"
@@ -102,6 +168,7 @@ pub(super) fn event(stage: &'static str, outcome: &'static str, start: Instant) 
         | "invalid_or_empty"
         | "keys_down"
         | "lock_failed"
+        | "monitor_failed"
         | "marker_registration_failed"
         | "partial"
         | "paused"
@@ -141,6 +208,5 @@ pub(super) fn event(stage: &'static str, outcome: &'static str, start: Instant) 
         | "timeout"
         | "unavailable" => outcome,
         _ => "unknown",
-    };
-    Event::selection(stage, outcome, start.elapsed())
+    }
 }

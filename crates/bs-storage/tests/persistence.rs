@@ -20,6 +20,29 @@ fn sandbox() -> (TempDir, AppDataPaths) {
 }
 
 #[test]
+fn startup_can_observe_recovery_after_restoring_developer_mode() {
+    use bs_platform::diagnostics;
+    let (_dir, paths) = sandbox();
+    let store = JsonSettingsStore::open(&paths).unwrap();
+    store
+        .save_labs(&store.labs().unwrap().with_toggle(ModuleId::Developer, true))
+        .unwrap();
+    let _session = diagnostics::start(&paths.data_root).unwrap();
+    fs::write(
+        paths.settings_dir.join("general.json"),
+        b"{private-config-fixture",
+    )
+    .unwrap();
+    JsonSettingsStore::open_with_labs(&paths, |labs| {
+        diagnostics::set_developer(&paths.data_root, labs.is_enabled(ModuleId::Developer)).unwrap();
+    })
+    .unwrap();
+    let log = diagnostics::archive().unwrap().logs;
+    assert!(log.contains("stage=SettingsRecovery"));
+    assert!(!log.contains("private-config-fixture"));
+}
+
+#[test]
 fn developer_defaults_off_without_recovering_legacy_labs() {
     let (_dir, paths) = sandbox();
     let fresh = JsonSettingsStore::open(&paths).unwrap();

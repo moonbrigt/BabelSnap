@@ -155,6 +155,15 @@ pub(crate) fn notice(code: &str, english: bool) -> &'static str {
             "The system could not open this path",
         ),
         "diagnostics-unavailable" => ("无法启动诊断日志", "Could not start diagnostics"),
+        "diagnostics-export-failed" => (
+            "无法导出日志，请另选文件名并检查文件夹权限和磁盘空间",
+            "Could not export logs. Choose another name and check folder permissions and free space.",
+        ),
+        "diagnostics-cancelled" => ("已取消导出日志", "Log export cancelled"),
+        "diagnostics-dialog" => (
+            "无法打开日志保存窗口，请重试",
+            "Could not open the Save As dialog. Try again.",
+        ),
         "diagnostics-clear" => ("无法清空诊断日志", "Could not clear diagnostics"),
         "document-interrupted" => ("文档任务已中断", "The document job was interrupted"),
         "fetch-unavailable" => (

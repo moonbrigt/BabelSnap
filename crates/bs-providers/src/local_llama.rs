@@ -1,3 +1,4 @@
+use bs_platform::diagnostics::{Detail, ErrorCode, Stage, Trace};
 use std::{
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
@@ -179,14 +180,18 @@ impl LocalLlamaRuntime {
             let started = Instant::now();
             // Readiness probes are included in ModelLoad. They must not be
             // counted as translation requests in the same trace.
-            let loaded =
-                crate::with_trace(Default::default(), self.start(&asset.id, &path, projector))
-                    .await;
+            let loaded = crate::with_trace(
+                Default::default(),
+                self.start(&asset.id, &path, projector, crate::current_trace()),
+            )
+            .await;
             crate::current_trace().duration(
                 bs_platform::diagnostics::Stage::ModelLoad,
                 started.elapsed(),
             );
-            state.model = Some(loaded?);
+            state.model = Some(loaded.inspect_err(|e| {
+                crate::current_trace().outcome(Stage::ModelLoad, e.diagnostic_code())
+            })?);
         }
         state.touch();
         publish(&self.status, state.snapshot());
@@ -224,10 +229,16 @@ impl LocalLlamaRuntime {
         model_id: &str,
         path: &Path,
         projector: Option<&str>,
+        trace: Trace,
     ) -> Result<Running, ProviderError> {
         let executable = self.executable()?;
         let launch = async {
-            for _ in 0..3 {
+            for attempt in 1..=3 {
+                trace.report(
+                    Stage::ModelSpawn,
+                    ErrorCode::Started,
+                    Detail::Index(attempt),
+                );
                 let launched = Instant::now();
                 let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
                     .and_then(|listener| listener.local_addr())
@@ -280,7 +291,10 @@ impl LocalLlamaRuntime {
                 command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
                 #[cfg(windows)]
                 let job = bs_platform::ChildJob::create();
-                let mut child = command.spawn().map_err(|_| runtime_error())?;
+                let mut child = command
+                    .spawn()
+                    .inspect_err(|e| trace.io(Stage::ModelSpawn, e))
+                    .map_err(|_| runtime_error())?;
                 #[cfg(windows)]
                 let job = {
                     use std::os::windows::io::BorrowedHandle;
@@ -290,11 +304,14 @@ impl LocalLlamaRuntime {
                     let borrowed = unsafe { BorrowedHandle::borrow_raw(raw) };
                     match job.and_then(|job| job.attach(borrowed)) {
                         Ok(job) => Some(job),
-                        Err(_) => {
+                        Err(error) => {
                             // A restricted host may forbid nested jobs. Preserve
                             // kill_on_drop and explicit unload in that case.
-                            use bs_platform::diagnostics::{Stage, Trace};
-                            Trace::start().step(Stage::ModelJobUnavailable);
+                            trace.report(
+                                Stage::ModelJobUnavailable,
+                                ErrorCode::Fallback,
+                                Detail::io(&error),
+                            );
                             None
                         }
                     }
@@ -303,7 +320,16 @@ impl LocalLlamaRuntime {
                 let health = join_url(&endpoint, "health")?;
                 loop {
                     sleep(Duration::from_millis(30)).await;
-                    if child.try_wait().map_err(|_| runtime_error())?.is_some() {
+                    if let Some(status) = child
+                        .try_wait()
+                        .inspect_err(|e| trace.io(Stage::ModelExit, e))
+                        .map_err(|_| runtime_error())?
+                    {
+                        trace.report(
+                            Stage::ModelExit,
+                            ErrorCode::Exited,
+                            Detail::Exit(status.code()),
+                        );
                         break;
                     }
                     let request = self
@@ -322,6 +348,7 @@ impl LocalLlamaRuntime {
                                 .await
                                 .unwrap_or(false);
                         if owns_port && child.try_wait().map_err(|_| runtime_error())?.is_none() {
+                            trace.outcome(Stage::ModelHealth, ErrorCode::Ok);
                             return Ok(Running {
                                 model_id: model_id.into(),
                                 path: path.into(),
@@ -332,7 +359,12 @@ impl LocalLlamaRuntime {
                                 api_key,
                             });
                         }
-                        child.kill().await.map_err(|_| runtime_error())?;
+                        trace.outcome(Stage::ModelHealth, ErrorCode::Failed);
+                        child
+                            .kill()
+                            .await
+                            .inspect_err(|e| trace.io(Stage::ModelStop, e))
+                            .map_err(|_| runtime_error())?;
                         break;
                     }
                 }
@@ -409,7 +441,21 @@ impl State {
         if self
             .model
             .as_mut()
-            .is_some_and(|model| matches!(model.child.try_wait(), Ok(Some(_))))
+            .is_some_and(|model| match model.child.try_wait() {
+                Ok(Some(status)) => {
+                    crate::current_trace().report(
+                        Stage::ModelExit,
+                        ErrorCode::Exited,
+                        Detail::Exit(status.code()),
+                    );
+                    true
+                }
+                Err(e) => {
+                    crate::current_trace().io(Stage::ModelExit, &e);
+                    false
+                }
+                Ok(None) => false,
+            })
         {
             self.model = None;
         }
@@ -417,7 +463,14 @@ impl State {
 
     async fn stop(&mut self) -> Result<(), ProviderError> {
         if let Some(model) = &mut self.model {
-            model.child.kill().await.map_err(|_| runtime_error())?;
+            let trace = crate::current_trace();
+            model
+                .child
+                .kill()
+                .await
+                .inspect_err(|e| trace.io(Stage::ModelStop, e))
+                .map_err(|_| runtime_error())?;
+            trace.outcome(Stage::ModelStop, ErrorCode::Ok);
         }
         self.model = None;
         Ok(())

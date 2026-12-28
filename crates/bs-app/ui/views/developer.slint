@@ -33,8 +33,10 @@ export component DeveloperView inherits VerticalLayout {
     in property <string> log-path;
     in property <string> logs;
     in property <bool> disk-write-failed;
+    in property <bool> exporting;
 
     callback copy() -> bool;
+    callback export-logs();
     callback open();
     callback clear();
     callback refresh();
@@ -51,12 +53,10 @@ export component DeveloperView inherits VerticalLayout {
             copy-requested => { return root.copy(); }
         }
         ActionButton {
-            label: I18n.t("打开日志目录", "Open logs");
-            activated => { root.open(); }
-        }
-        ActionButton {
-            label: I18n.t("清空日志", "Clear");
-            activated => { root.clear(); }
+            primary: true;
+            enabled: !root.exporting;
+            label: root.exporting ? I18n.t("正在导出…", "Exporting…") : I18n.t("导出日志", "Export logs");
+            activated => { root.export-logs(); }
         }
     }
 
@@ -95,19 +95,21 @@ export component DeveloperView inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 12px;
                 cross-axis-alignment: center;
-                VerticalLayout {
-                    spacing: 4px;
-                    horizontal-stretch: 1;
-                    SectionTitle { text: I18n.t("脱敏诊断日志", "Sanitized logs"); }
-                    Hint {
-                        text: I18n.t("仅记录阶段与耗时，不含原文、译文、剪贴板或凭据", "Records stages and timings. Excludes source text, translations, clipboard contents, and credentials.");
-                    }
-                }
+                SectionTitle { text: I18n.t("脱敏诊断日志", "Sanitized logs"); horizontal-stretch: 1; }
                 ActionButton { label: I18n.t("刷新", "Refresh"); activated => { root.refresh(); } }
+                ActionButton { label: I18n.t("打开日志目录", "Open logs"); activated => { root.open(); } }
+                ActionButton {
+                    label: I18n.t("清空日志", "Clear");
+                    enabled: !root.exporting;
+                    activated => { root.clear(); }
+                }
+            }
+            Hint {
+                text: I18n.t("导出包含运行环境、近期错误和保留的日志，不含原文、译文、图片、剪贴板、路径或凭据。", "Exports include the environment, recent errors and retained logs. Text, images, clipboard data, paths and credentials are excluded.");
             }
             if root.disk-write-failed: Hint {
                 color: Palette.warning;
-                text: I18n.t("部分诊断日志未能写入磁盘。可复制诊断摘要以保留内存中的记录。", "Some diagnostic logs could not be saved to disk. Copy diagnostics to keep the recent entries.");
+                text: I18n.t("部分日志未能写入磁盘。请在退出前导出日志，以保留内存中的记录。", "Some logs could not be written to disk. Export before quitting to keep the in-memory entries.");
             }
             Rectangle {
                 vertical-stretch: 1;

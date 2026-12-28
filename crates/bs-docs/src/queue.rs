@@ -1,3 +1,4 @@
+use bs_platform::diagnostics::{ErrorCode, Stage};
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -170,11 +171,30 @@ impl DocumentJobQueue {
     pub async fn submit_snapshot(
         &self,
         source: &Path,
+        request: DocumentRequest,
+        stop: CancellationToken,
+        allowed_at_submission: bool,
+        submitted: &bs_core::ModelPoolState,
+    ) -> Result<DocumentJob, DocsError> {
+        let trace = bs_providers::current_trace();
+        trace.outcome(Stage::DocumentSubmit, ErrorCode::Started);
+        bs_providers::with_trace(
+            trace,
+            self.prepare(source, request, stop, allowed_at_submission, submitted),
+        )
+        .await
+        .inspect_err(|e| e.diagnose(trace, Stage::DocumentSubmit))
+    }
+
+    async fn prepare(
+        &self,
+        source: &Path,
         mut request: DocumentRequest,
         stop: CancellationToken,
         allowed_at_submission: bool,
         submitted: &bs_core::ModelPoolState,
     ) -> Result<DocumentJob, DocsError> {
+        let trace = bs_providers::current_trace();
         let queue = &self.inner;
         check_cancel(&stop)?;
         let extension = source
@@ -273,7 +293,7 @@ impl DocumentJobQueue {
         };
         tokio::spawn(async move {
             let _slot = slot;
-            job.finish().await;
+            bs_providers::with_trace(trace, job.finish()).await;
         });
         Ok(DocumentJob {
             id,
@@ -358,9 +378,19 @@ struct Job {
 
 impl Job {
     async fn finish(self) {
+        let trace = bs_providers::current_trace();
+        trace.step(Stage::DocumentRun);
         let result = self.run().await;
+        match &result {
+            Ok(_) => trace.outcome(Stage::DocumentRun, ErrorCode::Ok),
+            Err(error) => error.diagnose(trace, Stage::DocumentRun),
+        }
         let mut pending = None;
-        let cleanup_warning = self.workspace.close().is_err();
+        let cleanup_warning = self
+            .workspace
+            .close()
+            .inspect_err(|e| trace.io(Stage::DocumentCleanup, e))
+            .is_err();
         let id = self.progress.borrow().job_id.clone();
         self.progress.send_modify(|state| {
             state.cleanup_warning = cleanup_warning;
@@ -370,7 +400,12 @@ impl Job {
                     state.completed_units = state.total_units;
                     state.output_path = Some(path);
                     match warning {
-                        HistoryWrite::Finished(saved) => state.history_warning = !saved,
+                        HistoryWrite::Finished(saved) => {
+                            if !saved {
+                                trace.outcome(Stage::DocumentHistory, ErrorCode::Storage);
+                            }
+                            state.history_warning = !saved;
+                        }
                         HistoryWrite::Pending(receipt) => pending = Some(receipt),
                     }
                 }
@@ -390,6 +425,7 @@ impl Job {
             let progress = self.progress;
             tokio::spawn(async move {
                 if !receipt.await.unwrap_or(false) {
+                    trace.outcome(Stage::DocumentHistory, ErrorCode::Storage);
                     progress.send_modify(|state| state.history_warning = true);
                 }
             });
@@ -421,6 +457,7 @@ impl Job {
         if let Some(format) = self.office {
             let input = root.join(format!("input.{}", self.extension));
             let stop = self.stop.clone();
+            bs_providers::current_trace().step(Stage::OfficeExtract);
             let mut package = tokio::task::spawn_blocking(move || {
                 OpenXmlDocument::extract(&input, format, &stop)
             })
@@ -447,6 +484,7 @@ impl Job {
             self.update(DocumentStage::Writing, 0, 0);
             let stop = self.stop.clone();
             let path = output.clone();
+            bs_providers::current_trace().step(Stage::OfficeRefill);
             tokio::task::spawn_blocking(move || package.refill(&path, &stop)).await??;
         } else {
             self.translate_pdf(root, &mut history).await?;
@@ -455,11 +493,15 @@ impl Job {
         history.latency_ms = started.elapsed().as_millis() as i64;
         let queue = self.queue.clone();
         let stop = self.stop.clone();
+        let trace = bs_providers::current_trace();
+        trace.step(Stage::DocumentExport);
         let stem = format!("{}_translated", self.stem);
         let extension = self.extension.clone();
         let history_enabled = self.history_enabled;
         tokio::task::spawn_blocking(move || {
-            queue.publish(&stem, &extension, &output, &stop, history_enabled, history)
+            bs_providers::with_trace_sync(trace, || {
+                queue.publish(&stem, &extension, &output, &stop, history_enabled, history)
+            })
         })
         .await?
     }
