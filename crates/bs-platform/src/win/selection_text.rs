@@ -3,7 +3,9 @@ use super::{
     selection_clipboard as clipboard,
 };
 use crate::{
-    PlatformError, SELECTION_CLIPBOARD_TOO_LARGE, SelectionSample, SelectionTarget, selection_diag,
+    PlatformError, SELECTION_CLIPBOARD_TOO_LARGE, SelectionSample, SelectionTarget,
+    diagnostics::Stage,
+    selection_diag::{self, uia_failure},
 };
 use bs_core::{SelectionTriggerMode, selection::SelectionInput};
 use std::{
@@ -18,6 +20,7 @@ use windows_sys::Win32::{
 
 #[cfg(test)]
 mod cold_start;
+mod document;
 mod edit;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -169,20 +172,68 @@ fn uia_selection(current: &dyn Fn() -> bool) -> windows::core::Result<SelectionR
             return Ok(SelectionRead::Unavailable);
         }
         timer.finish("uia_initial_focus", "found");
-        let pattern = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)?;
+        match element
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .inspect_err(uia_failure(Stage::UiaTextPattern))
+        {
+            Ok(pattern) => read_pattern(&pattern, current, |_| Ok(RangeOwner::Focus)),
+            // Only a missing interface qualifies. A provider error (including
+            // access denied) must not be worked around via an ancestor.
+            Err(error) if error.code().0 == 0 && current() => {
+                let timer = selection_diag::Timer::start();
+                let result = document::read(&client, &element, current)
+                    .inspect_err(uia_failure(Stage::UiaDocument));
+                timer.finish(
+                    "uia_document",
+                    result.as_ref().map_or("unavailable", SelectionRead::status),
+                );
+                result
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RangeOwner {
+    Focus,
+    Unverified,
+    FocusLost,
+}
+
+fn read_pattern(
+    pattern: &IUIAutomationTextPattern,
+    current: &dyn Fn() -> bool,
+    owner: impl Fn(&IUIAutomationTextRange) -> windows::core::Result<RangeOwner>,
+) -> windows::core::Result<SelectionRead> {
+    unsafe {
         read_ranges(
             current,
             || {
-                let ranges = pattern.GetSelection()?;
-                let count = ranges.Length()?;
+                let ranges = pattern
+                    .GetSelection()
+                    .inspect_err(uia_failure(Stage::UiaSelection))?;
+                let count = ranges
+                    .Length()
+                    .inspect_err(uia_failure(Stage::UiaRangeCount))?;
                 if count < 0 {
-                    return Err(E_UNEXPECTED.into());
+                    return Err(E_UNEXPECTED.into()).inspect_err(uia_failure(Stage::UiaRangeCount));
                 }
                 Ok((count, ranges))
             },
-            |ranges, i| ranges.GetElement(i),
+            |ranges, i| {
+                ranges
+                    .GetElement(i)
+                    .inspect_err(uia_failure(Stage::UiaRangeElement))
+            },
             compare_endpoints,
-            |range| Ok(range.GetText(-1)?.to_string()),
+            owner,
+            |range| {
+                Ok(range
+                    .GetText(-1)
+                    .inspect_err(uia_failure(Stage::UiaText))?
+                    .to_string())
+            },
         )
     }
 }
@@ -194,9 +245,10 @@ fn read_ranges<R, E>(
     selection: impl Fn() -> windows::core::Result<(i32, R)>,
     element: impl Fn(&R, i32) -> windows::core::Result<E>,
     endpoints: impl Fn(&E) -> windows::core::Result<i32>,
+    owner: impl Fn(&E) -> windows::core::Result<RangeOwner>,
     text: impl Fn(&E) -> windows::core::Result<String>,
 ) -> windows::core::Result<SelectionRead> {
-    let deadline = Instant::now() + UIA_RANGE_TIMEOUT;
+    let start = Instant::now();
     // A mismatch is final even when the provider returns late. Treating it
     // as a timeout would allow retrying or copying a different selection.
     let interrupted = |changed: bool| {
@@ -204,8 +256,11 @@ fn read_ranges<R, E>(
             Some(SelectionRead::Stale)
         } else if changed {
             Some(SelectionRead::RangeChanged)
+        } else if start.elapsed() >= UIA_RANGE_TIMEOUT {
+            selection_diag::record("uia_ranges", "timeout", start);
+            Some(SelectionRead::Unavailable)
         } else {
-            (Instant::now() >= deadline).then_some(SelectionRead::Unavailable)
+            None
         }
     };
     // UIA Compare only checks endpoints. Rerendering can move the same text,
@@ -221,7 +276,7 @@ fn read_ranges<R, E>(
             if let Some(reason) = interrupted(false) {
                 return Ok(reason);
             }
-            let span = endpoints(&range)?;
+            let span = endpoints(&range).inspect_err(uia_failure(Stage::UiaEndpoints))?;
             let expected = texts.get(i as usize);
             let changed = expected.is_some_and(|old| match old {
                 Some(_) => span >= 0,
@@ -231,9 +286,24 @@ fn read_ranges<R, E>(
                 return Ok(reason);
             }
             if span > 0 {
-                return Err(E_UNEXPECTED.into());
+                return Err(E_UNEXPECTED.into()).inspect_err(uia_failure(Stage::UiaEndpoints));
             }
-            let value = (span < 0).then(|| text(&range)).transpose()?;
+            let value = if span == 0 {
+                None
+            } else {
+                let ownership = owner(&range)?;
+                if matches!(ownership, RangeOwner::FocusLost) {
+                    return Ok(SelectionRead::Stale);
+                }
+                let unverified = matches!(ownership, RangeOwner::Unverified);
+                if let Some(reason) = interrupted(confirming && unverified) {
+                    return Ok(reason);
+                }
+                if unverified {
+                    return Ok(SelectionRead::Unavailable);
+                }
+                Some(text(&range)?)
+            };
             if let Some(reason) = interrupted(expected.is_some_and(|old| *old != value)) {
                 return Ok(reason);
             }

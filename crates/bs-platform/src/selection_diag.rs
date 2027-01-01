@@ -39,6 +39,22 @@ pub fn with_trace_sync<T>(trace: Trace, work: impl FnOnce() -> T) -> T {
     work()
 }
 
+#[cfg(windows)]
+pub(crate) fn uia_failure(stage: diagnostics::Stage) -> impl FnOnce(&windows::core::Error) {
+    move |error| {
+        use diagnostics::{Detail, ErrorCode};
+        // windows-rs returns Error::empty() for a successful COM call with
+        // a null interface. Do not present S_OK as a failing HRESULT.
+        let code = error.code().0;
+        let trace = CURRENT.get().or_start();
+        if code == 0 {
+            trace.outcome(stage, ErrorCode::Empty);
+        } else {
+            trace.report(stage, ErrorCode::Fallback, Detail::Hresult(code));
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Timer(Option<(Trace, Instant)>);
 
@@ -113,12 +129,15 @@ pub(super) fn stage_key(stage: &str) -> &str {
         | "clipboard_deadline"
         | "clipboard_open"
         | "clipboard_backup"
+        | "clipboard_backup_retry"
         | "clipboard_owner"
         | "clipboard_inject"
         | "clipboard_read"
         | "clipboard_restore"
         | "uia_init"
         | "uia_initial_focus"
+        | "uia_ranges"
+        | "uia_document"
         | "edit_selection"
         | "uia_selection"
         | "uia_selection_after_release"
@@ -158,6 +177,7 @@ pub(super) fn outcome_key(outcome: &str) -> &str {
         | "closed"
         | "copy_missed"
         | "allocation_failed"
+        | "busy"
         | "busy_timeout"
         | "create_failed"
         | "data_unavailable"

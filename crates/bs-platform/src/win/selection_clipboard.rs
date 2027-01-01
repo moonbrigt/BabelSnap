@@ -176,7 +176,7 @@ fn backup_format(fmt: u32, name: &impl Fn(u32) -> Option<String>) -> Option<Back
 
 struct Snapshot(Vec<Format>);
 impl Snapshot {
-    fn capture(_open: &Open) -> Attempt<Self> {
+    fn capture(_open: &Open, start: Instant) -> Attempt<Self> {
         let mut fmt = 0;
         let offered = std::iter::from_fn(|| unsafe {
             SetLastError(0);
@@ -187,7 +187,6 @@ impl Snapshot {
                 (GetLastError() != 0).then_some(Err("enumeration_failed"))
             }
         });
-        let start = Instant::now();
         Self::collect(
             offered,
             registered_name,
@@ -556,21 +555,16 @@ fn complete_copy<L>(
     decode_selection(copy.words)
 }
 
-pub(super) fn copy(
-    t: SelectionTarget,
-    current: impl Fn() -> bool,
-    started: impl FnOnce(Instant),
-) -> Result<Option<String>> {
-    let timer = selection_diag::Timer::start();
-    let owner = Owner::new().inspect_err(|_| timer.finish("clipboard_owner", "create_failed"))?;
-    let Some(open) = Open::new(owner.0, &current)? else {
-        return Ok(None);
-    };
+fn backup(
+    open: Open,
+    current: &dyn Fn() -> bool,
+    start: Instant,
+) -> Result<Option<(Snapshot, u32)>> {
     if !current() {
         return skip("clipboard_backup", "stale");
     }
     let timer = selection_diag::Timer::start();
-    let snapshot = Snapshot::capture(&open).map_err(|reason| {
+    let snapshot = Snapshot::capture(&open, start).map_err(|reason| {
         timer.finish("clipboard_backup", reason);
         if reason == "snapshot_too_large" {
             PlatformError::Unavailable(SELECTION_CLIPBOARD_TOO_LARGE)
@@ -582,18 +576,83 @@ pub(super) fn copy(
     let before = sequence();
     drop(open);
     timer.finish("clipboard_backup", "ok");
-    if super::selection_text::conflicting_keys() {
-        return skip("clipboard_copy_skip", "keys_down");
+    Ok(Some((snapshot, before)))
+}
+
+fn prepare_copy<S>(
+    mut capture: impl FnMut() -> Result<Option<(S, u32)>>,
+    blocked: impl Fn() -> Option<&'static str>,
+    sequence: impl Fn() -> u32,
+    elapsed: impl Fn() -> Duration,
+) -> Result<Option<(S, u32)>> {
+    // A writer can publish between CloseClipboard and SendInput. Retry only
+    // the backup, never a key injection, and never reuse the old snapshot.
+    let mut retried = false;
+    loop {
+        let Some((snapshot, before)) = capture()? else {
+            return Ok(None);
+        };
+        if let Some(reason) = blocked() {
+            return skip("clipboard_copy_skip", reason);
+        }
+        let now = sequence();
+        let reason = if before == 0 || now == 0 {
+            "missing_sequence"
+        } else if now != before {
+            "sequence_changed"
+        } else {
+            return Ok(Some((snapshot, before)));
+        };
+        drop(snapshot);
+        if retried || elapsed() >= BACKUP_BUDGET - POLL {
+            return skip("clipboard_copy_skip", reason);
+        }
+        thread::sleep(POLL);
+        if elapsed() >= BACKUP_BUDGET {
+            return skip("clipboard_copy_skip", reason);
+        }
+        if let Some(reason) = blocked() {
+            return skip("clipboard_copy_skip", reason);
+        }
+        selection_diag::Timer::start().finish("clipboard_backup_retry", reason);
+        retried = true;
     }
-    if super::selection_text::terminal_class(&class_name(focused_hwnd(t))) {
-        return skip("clipboard_copy_skip", "terminal");
+}
+
+pub(super) fn copy(
+    t: SelectionTarget,
+    current: impl Fn() -> bool,
+    started: impl FnOnce(Instant),
+) -> Result<Option<String>> {
+    let timer = selection_diag::Timer::start();
+    let owner = Owner::new().inspect_err(|_| timer.finish("clipboard_owner", "create_failed"))?;
+    let mut first_open = Open::new(owner.0, &current)?;
+    if first_open.is_none() {
+        return Ok(None);
     }
-    if !current() {
-        return skip("clipboard_copy_skip", "stale");
-    }
-    if before == 0 || sequence() != before {
-        return skip("clipboard_copy_skip", "sequence_changed");
-    }
+    let start = Instant::now();
+    let capture = || {
+        // The retry shares the backup budget and cannot start a new lock wait.
+        let Some(open) = first_open.take().or_else(|| Open::try_once(owner.0)) else {
+            return skip("clipboard_open", "busy");
+        };
+        backup(open, &current, start)
+    };
+    let blocked = || {
+        if super::selection_text::conflicting_keys() {
+            Some("keys_down")
+        } else if super::selection_text::terminal_class(&class_name(focused_hwnd(t))) {
+            Some("terminal")
+        } else if !current() {
+            Some("stale")
+        } else {
+            None
+        }
+    };
+    let Some((snapshot, before)) = prepare_copy(capture, blocked, sequence, || start.elapsed())?
+    else {
+        return Ok(None);
+    };
 
     let timer = selection_diag::Timer::start();
     let complete = inject_copy(|keys| unsafe {
@@ -632,20 +691,36 @@ pub(super) fn simulated_copy() -> Result<Option<String>> {
     use std::cell::Cell;
     let content = Cell::new("original");
     let seq = Cell::new(41);
+    let Some((snapshot, before)) = prepare_copy(
+        || {
+            let saved = (content.get(), seq.get());
+            if seq.get() == 41 {
+                content.set("newer");
+                seq.set(42);
+            }
+            Ok(Some(saved))
+        },
+        || None,
+        || seq.get(),
+        || Duration::ZERO,
+    )?
+    else {
+        return Ok(None);
+    };
     assert!(inject_copy(|keys| {
         assert_eq!(keys.len(), 4);
         assert_eq!(unsafe { keys[1].Anonymous.ki.wVk }, VK_C);
-        seq.set(42);
+        seq.set(43);
         4
     })?);
     let copy = wait_text(
-        41,
+        before,
         Instant::now() + COPY_WAIT,
         &|| true,
         || seq.get(),
         || Some(()),
         |_| {
-            if seq.get() == 42 {
+            if seq.get() == 43 {
                 seq.set(45);
                 content.set("tweet");
                 return Err("data_unavailable");
@@ -659,12 +734,12 @@ pub(super) fn simulated_copy() -> Result<Option<String>> {
         copy,
         || seq.get(),
         |_| {
-            content.set("original");
+            content.set(snapshot);
             Ok(())
         },
         || true,
     )?;
-    assert_eq!(content.get(), "original");
+    assert_eq!(content.get(), "newer");
     Ok(result)
 }
 
@@ -672,6 +747,107 @@ pub(super) fn simulated_copy() -> Result<Option<String>> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn stable_sequence_does_not_repeat_backup() {
+        let mut attempts = 0;
+        let saved = prepare_copy(
+            || {
+                attempts += 1;
+                Ok(Some(("original", 41)))
+            },
+            || None,
+            || 41,
+            || Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(saved, Some(("original", 41)));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn changed_before_injection_requires_a_fresh_snapshot_and_sequence() {
+        for original in [0, 41] {
+            let mut snapshots = [("old", original), ("latest", 42)].into_iter();
+            let prepared =
+                prepare_copy(|| Ok(snapshots.next()), || None, || 42, || Duration::ZERO).unwrap();
+            assert_eq!(prepared, Some(("latest", 42)));
+        }
+    }
+
+    #[test]
+    fn failed_recapture_never_reuses_the_original_backup() {
+        for failure in [Ok(None), Err(failed())] {
+            let mut captures = [Ok(Some(("original", 1))), failure].into_iter();
+            let saved = prepare_copy(
+                || captures.next().unwrap(),
+                || None,
+                || 2,
+                || Duration::ZERO,
+            );
+            assert!(!matches!(saved, Ok(Some(_))));
+            assert_eq!(captures.len(), 0);
+        }
+    }
+
+    #[test]
+    fn exhausted_backup_budget_never_reopens_the_clipboard() {
+        for initial in [BACKUP_BUDGET - POLL, Duration::ZERO] {
+            let elapsed = Cell::new(initial);
+            let mut captures = 0;
+            let saved = prepare_copy(
+                || {
+                    captures += 1;
+                    Ok(Some(((), 1)))
+                },
+                || None,
+                || 2,
+                || elapsed.replace(BACKUP_BUDGET),
+            )
+            .unwrap();
+            assert!(saved.is_none());
+            assert_eq!(captures, 1);
+        }
+    }
+
+    #[test]
+    fn unstable_or_missing_sequence_stops_after_one_retry() {
+        for (before, after) in [(41, 42), (0, 0), (41, 0)] {
+            let mut captures = 0;
+            let prepared = prepare_copy(
+                || {
+                    captures += 1;
+                    assert!(captures <= 2);
+                    Ok(Some(((), before)))
+                },
+                || None,
+                || after,
+                || Duration::ZERO,
+            )
+            .unwrap();
+            assert_eq!(captures, 2);
+            assert!(prepared.is_none());
+        }
+    }
+
+    #[test]
+    fn backup_retry_rechecks_target_keys_and_cancellation() {
+        for reason in ["stale", "keys_down", "terminal"] {
+            let captures = Cell::new(0);
+            let prepared = prepare_copy(
+                || {
+                    captures.set(captures.get() + 1);
+                    Ok(Some(((), captures.get())))
+                },
+                || (captures.get() == 2).then_some(reason),
+                || 2,
+                || Duration::ZERO,
+            )
+            .unwrap();
+            assert_eq!(captures.get(), 2);
+            assert!(prepared.is_none());
+        }
+    }
 
     #[test]
     fn decode_only_terminated_nonempty_utf16_after_unlocking() {

@@ -32,6 +32,7 @@ stages! {
     SelectionRequest,
     SelectionResponse,
     SelectionDelivered,
+    UiaTextPattern, UiaDocument, UiaSelection, UiaRangeCount, UiaRangeElement, UiaEndpoints, UiaText,
     CaptureDispatch,
     DesktopGrab,
     WindowCandidates,

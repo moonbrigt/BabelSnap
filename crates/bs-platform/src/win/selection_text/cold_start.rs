@@ -51,7 +51,12 @@ fn hover_click_and_modifier_drag_copy_browser_text_without_a_uia_owner() {
             &current,
             || {
                 reads.set(reads.get() + 1);
-                Ok(SelectionRead::Unavailable)
+                let (stage, error) = if mode == HOVER {
+                    (Stage::UiaTextPattern, windows::core::Error::empty())
+                } else {
+                    (Stage::UiaSelection, E_ACCESSDENIED.into())
+                };
+                Err(error).inspect_err(uia_failure(stage))
             },
             || {
                 assert!(!released.replace(true));
@@ -75,6 +80,7 @@ fn hover_click_and_modifier_drag_copy_browser_text_without_a_uia_owner() {
     let log = std::fs::read_to_string(crate::diagnostics::log_path(dir.path())).unwrap();
     for (stage, outcome) in [
         ("uia_selection", "unavailable"),
+        ("clipboard_backup_retry", "sequence_changed"),
         ("clipboard_restore", "ok"),
         ("clipboard_copy", "acquired"),
     ] {
@@ -87,7 +93,21 @@ fn hover_click_and_modifier_drag_copy_browser_text_without_a_uia_owner() {
             "{log}"
         );
     }
-    assert!(!log.contains("tweet") && !log.contains("unknown"));
+    assert!(
+        log.lines()
+            .any(|line| line.contains(" stage=UiaTextPattern ")
+                && line.ends_with(" outcome=empty")
+                && !line.contains("hresult="))
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.contains(" stage=UiaSelection ")
+                && line.contains(" hresult=0x80070005")
+                && line.ends_with(" outcome=fallback"))
+            .count(),
+        2
+    );
+    assert!(!log.contains("tweet") && !log.contains("newer") && !log.contains("unknown"));
 }
 
 #[test]
@@ -224,6 +244,7 @@ fn losing_the_foreground_before_get_text_does_not_read_or_copy() {
             active.set(false);
             Ok(-1)
         },
+        |_| panic!("lost focus before checking ownership"),
         |_| panic!("lost focus before GetText"),
     )
     .unwrap();
@@ -257,6 +278,7 @@ fn losing_focus_during_confirmation_stops_before_the_next_provider_call() {
                         }
                         Ok(-1)
                     },
+                    |_| Ok(RangeOwner::Focus),
                     |second| {
                         assert!(!second, "read text again after losing focus");
                         Ok("tweet".into())
@@ -274,6 +296,82 @@ fn losing_focus_during_confirmation_stops_before_the_next_provider_call() {
 }
 
 #[test]
+fn document_ranges_must_be_verified_before_both_text_reads() {
+    for (first, second, expected, reads) in [
+        (
+            RangeOwner::Unverified,
+            RangeOwner::Focus,
+            SelectionRead::Unavailable,
+            0,
+        ),
+        (
+            RangeOwner::FocusLost,
+            RangeOwner::Focus,
+            SelectionRead::Stale,
+            0,
+        ),
+        (
+            RangeOwner::Focus,
+            RangeOwner::FocusLost,
+            SelectionRead::Stale,
+            1,
+        ),
+        (
+            RangeOwner::Focus,
+            RangeOwner::Unverified,
+            SelectionRead::RangeChanged,
+            1,
+        ),
+        (
+            RangeOwner::Focus,
+            RangeOwner::Focus,
+            SelectionRead::Text("sample".into()),
+            2,
+        ),
+    ] {
+        let confirmed = Cell::new(false);
+        let count = Cell::new(0);
+        let result = read_ranges(
+            &|| true,
+            || Ok((1, confirmed.replace(true))),
+            |again, _| Ok(*again),
+            |_| Ok(-1),
+            |again| Ok(if *again { second } else { first }),
+            |_| {
+                count.set(count.get() + 1);
+                Ok("sample".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(result, expected);
+        assert_eq!(count.get(), reads);
+    }
+}
+
+#[test]
+fn failed_ownership_query_allows_copy_without_reading_document_text() {
+    let result = acquire_with_fallback(
+        SelectionSource::UiaOrCopy,
+        SelectionTriggerMode::SelectThenHotkey,
+        &|| true,
+        || {
+            read_ranges(
+                &|| true,
+                || Ok((1, ())),
+                |_, _| Ok(()),
+                |_| Ok(-1),
+                |_| Err(RPC_E_DISCONNECTED.into()),
+                |_| panic!("unverified document text"),
+            )
+        },
+        || Ok(true),
+        || Ok(Some("copied".into())),
+    )
+    .unwrap();
+    assert_eq!(result.as_deref(), Some("copied"));
+}
+
+#[test]
 fn rebuilt_browser_ranges_with_the_same_text_are_accepted() {
     let confirmed = Cell::new(false);
     let result = acquire_with_fallback(
@@ -286,6 +384,7 @@ fn rebuilt_browser_ranges_with_the_same_text_are_accepted() {
                 || Ok((1, confirmed.replace(true))),
                 |second, _| Ok(*second),
                 |_| Ok(-1),
+                |_| Ok(RangeOwner::Focus),
                 |_| Ok("tweet".into()),
             )
         },
@@ -311,6 +410,7 @@ fn rebuilt_ranges_keep_original_indices_when_empty_ranges_precede_text() {
                     -1
                 })
             },
+            |_| Ok(RangeOwner::Focus),
             |(_, i)| {
                 assert_eq!(*i, 1, "a newly filled range must stop confirmation");
                 Ok("tweet".into())
@@ -336,6 +436,7 @@ fn changed_text_returned_after_the_deadline_still_blocks_copy() {
         || Ok((1, confirmed.replace(true))),
         |second, _| Ok(*second),
         |_| Ok(-1),
+        |_| Ok(RangeOwner::Focus),
         |second| {
             if *second {
                 thread::sleep(UIA_RANGE_TIMEOUT);
@@ -367,6 +468,7 @@ fn confirmed_range_changes_still_block_publication_and_copy() {
                         },
                         |second, _| Ok(*second),
                         |_| Ok(-1),
+                        |_| Ok(RangeOwner::Focus),
                         |second| Ok(if *second { new_text } else { "old" }.into()),
                     )?;
                     assert_eq!(selected, SelectionRead::RangeChanged);
