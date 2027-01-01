@@ -232,6 +232,30 @@ fn losing_the_foreground_before_get_text_does_not_read_or_copy() {
 }
 
 #[test]
+fn rebuilt_browser_ranges_with_the_same_text_are_accepted() {
+    let confirmed = Cell::new(false);
+    let result = acquire_with_fallback(
+        SelectionSource::UiaOrCopy,
+        HOVER,
+        &|| true,
+        || {
+            read_ranges(
+                &|| true,
+                || Ok((1, confirmed.replace(true))),
+                |second, _| Ok(*second),
+                |_| Ok(-1),
+                |_| Ok("tweet".into()),
+                |first, second| Ok(first == second),
+            )
+        },
+        || panic!("confirmed text does not need another read"),
+        || panic!("confirmed text must not touch the clipboard"),
+    )
+    .unwrap();
+    assert_eq!(result.as_deref(), Some("tweet"));
+}
+
+#[test]
 fn confirmed_range_changes_still_block_publication_and_copy() {
     for changed_count in [false, true] {
         let confirmed = Cell::new(false);
@@ -242,11 +266,14 @@ fn confirmed_range_changes_still_block_publication_and_copy() {
             || {
                 let selected = read_ranges(
                     &|| true,
-                    || Ok((1 + i32::from(confirmed.replace(true) && changed_count), ())),
-                    |_, _| Ok(()),
+                    || {
+                        let second = confirmed.replace(true);
+                        Ok((1 + i32::from(second && changed_count), second))
+                    },
+                    |second, _| Ok(*second),
                     |_| Ok(-1),
-                    |_| Ok("old".into()),
-                    |_, _| Ok(false),
+                    |second| Ok(if *second { "new" } else { "old" }.into()),
+                    |first, second| Ok(first == second),
                 )
                 .unwrap();
                 assert_eq!(selected, SelectionRead::RangeChanged);

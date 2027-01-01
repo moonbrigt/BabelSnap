@@ -232,8 +232,15 @@ fn read_ranges<R, E>(
         if let Some(reason) = interrupted() {
             return Ok(reason);
         }
-        if !same(&element(&ranges, i)?, &element(&confirmed, i)?)? {
-            return Ok(SelectionRead::RangeChanged);
+        let original = element(&ranges, i)?;
+        let latest = element(&confirmed, i)?;
+        if !same(&original, &latest)? {
+            if endpoints(&latest)? >= 0 || text(&latest)? != texts[i as usize] {
+                return Ok(SelectionRead::RangeChanged);
+            }
+        }
+        if let Some(reason) = interrupted() {
+            return Ok(reason);
         }
     }
     Ok(SelectionRead::from_text(texts.join("\n")))
