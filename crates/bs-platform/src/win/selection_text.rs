@@ -205,7 +205,7 @@ fn read_ranges<R, E>(
         }
     };
     let (count, ranges) = selection()?;
-    let mut texts = Vec::new();
+    let mut texts = vec![None; count as usize];
     for i in 0..count {
         if let Some(reason) = interrupted() {
             return Ok(reason);
@@ -219,9 +219,9 @@ fn read_ranges<R, E>(
         if let Some(reason) = interrupted() {
             return Ok(reason);
         }
-        texts.push(text(&range)?);
+        texts[i as usize] = Some(text(&range)?);
     }
-    if texts.is_empty() {
+    if texts.iter().all(Option::is_none) {
         return Ok(SelectionRead::Empty);
     }
     let (confirmed_count, confirmed) = selection()?;
@@ -235,15 +235,19 @@ fn read_ranges<R, E>(
         let original = element(&ranges, i)?;
         let latest = element(&confirmed, i)?;
         if !same(&original, &latest)? {
-            if endpoints(&latest)? >= 0 || text(&latest)? != texts[i as usize] {
-                return Ok(SelectionRead::RangeChanged);
+            match (endpoints(&latest)?, texts[i as usize].as_deref()) {
+                (0, None) => {}
+                (n, Some(old)) if n < 0 && text(&latest)? == old => {}
+                _ => return Ok(SelectionRead::RangeChanged),
             }
         }
         if let Some(reason) = interrupted() {
             return Ok(reason);
         }
     }
-    Ok(SelectionRead::from_text(texts.join("\n")))
+    Ok(SelectionRead::from_text(
+        texts.into_iter().flatten().collect::<Vec<_>>().join("\n"),
+    ))
 }
 
 pub(super) fn conflicting_keys() -> bool {

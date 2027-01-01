@@ -256,6 +256,36 @@ fn rebuilt_browser_ranges_with_the_same_text_are_accepted() {
 }
 
 #[test]
+fn rebuilt_ranges_keep_original_indices_when_empty_ranges_precede_text() {
+    for changed_empty in [false, true] {
+        let confirmed = Cell::new(false);
+        let selected = read_ranges(
+            &|| true,
+            || Ok((2, confirmed.replace(true))),
+            |second, i| Ok((*second, i)),
+            |(second, i)| {
+                Ok(if *i == 0 && (!*second || !changed_empty) {
+                    0
+                } else {
+                    -1
+                })
+            },
+            |(_, i)| Ok(if *i == 0 { "new" } else { "tweet" }.into()),
+            |first, second| Ok(first == second),
+        )
+        .unwrap();
+        assert_eq!(
+            selected,
+            if changed_empty {
+                SelectionRead::RangeChanged
+            } else {
+                SelectionRead::Text("tweet".into())
+            }
+        );
+    }
+}
+
+#[test]
 fn confirmed_range_changes_still_block_publication_and_copy() {
     for changed_count in [false, true] {
         let confirmed = Cell::new(false);
