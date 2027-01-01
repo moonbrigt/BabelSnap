@@ -183,10 +183,11 @@ fn uia_selection(current: &dyn Fn() -> bool) -> windows::core::Result<SelectionR
             |ranges, i| ranges.GetElement(i),
             compare_endpoints,
             |range| Ok(range.GetText(-1)?.to_string()),
-            |a, b| a.Compare(b).map(|same| same.as_bool()),
         )
     }
 }
+
+const UIA_RANGE_TIMEOUT: Duration = Duration::from_millis(750);
 
 fn read_ranges<R, E>(
     current: &dyn Fn() -> bool,
@@ -194,55 +195,54 @@ fn read_ranges<R, E>(
     element: impl Fn(&R, i32) -> windows::core::Result<E>,
     endpoints: impl Fn(&E) -> windows::core::Result<i32>,
     text: impl Fn(&E) -> windows::core::Result<String>,
-    same: impl Fn(&E, &E) -> windows::core::Result<bool>,
 ) -> windows::core::Result<SelectionRead> {
-    let deadline = Instant::now() + Duration::from_millis(750);
-    let interrupted = || {
+    let deadline = Instant::now() + UIA_RANGE_TIMEOUT;
+    // A mismatch is final even when the provider returns late. Treating it
+    // as a timeout would allow retrying or copying a different selection.
+    let interrupted = |changed: bool| {
         if !current() {
             Some(SelectionRead::Stale)
+        } else if changed {
+            Some(SelectionRead::RangeChanged)
         } else {
             (Instant::now() >= deadline).then_some(SelectionRead::Unavailable)
         }
     };
-    let (count, ranges) = selection()?;
-    let mut texts = vec![None; count as usize];
-    for i in 0..count {
-        if let Some(reason) = interrupted() {
+    // UIA Compare only checks endpoints. Rerendering can move the same text,
+    // and editing in place can change the text without moving the endpoints.
+    let mut texts: Vec<Option<String>> = Vec::new();
+    for confirming in [false, true] {
+        let (count, ranges) = selection()?;
+        if let Some(reason) = interrupted(confirming && count as usize != texts.len()) {
             return Ok(reason);
         }
-        let range = element(&ranges, i)?;
-        match endpoints(&range)? {
-            0 => continue,
-            n if n > 0 => return Err(E_UNEXPECTED.into()),
-            _ => {}
-        }
-        if let Some(reason) = interrupted() {
-            return Ok(reason);
-        }
-        texts[i as usize] = Some(text(&range)?);
-    }
-    if texts.iter().all(Option::is_none) {
-        return Ok(SelectionRead::Empty);
-    }
-    let (confirmed_count, confirmed) = selection()?;
-    if confirmed_count != count {
-        return Ok(SelectionRead::RangeChanged);
-    }
-    for i in 0..count {
-        if let Some(reason) = interrupted() {
-            return Ok(reason);
-        }
-        let original = element(&ranges, i)?;
-        let latest = element(&confirmed, i)?;
-        if !same(&original, &latest)? {
-            match (endpoints(&latest)?, texts[i as usize].as_deref()) {
-                (0, None) => {}
-                (n, Some(old)) if n < 0 && text(&latest)? == old => {}
-                _ => return Ok(SelectionRead::RangeChanged),
+        for i in 0..count {
+            let range = element(&ranges, i)?;
+            if let Some(reason) = interrupted(false) {
+                return Ok(reason);
+            }
+            let span = endpoints(&range)?;
+            let expected = texts.get(i as usize);
+            let changed = expected.is_some_and(|old| match old {
+                Some(_) => span >= 0,
+                None => span != 0,
+            });
+            if let Some(reason) = interrupted(changed) {
+                return Ok(reason);
+            }
+            if span > 0 {
+                return Err(E_UNEXPECTED.into());
+            }
+            let value = (span < 0).then(|| text(&range)).transpose()?;
+            if let Some(reason) = interrupted(expected.is_some_and(|old| *old != value)) {
+                return Ok(reason);
+            }
+            if !confirming {
+                texts.push(value);
             }
         }
-        if let Some(reason) = interrupted() {
-            return Ok(reason);
+        if texts.iter().all(Option::is_none) {
+            return Ok(SelectionRead::Empty);
         }
     }
     Ok(SelectionRead::from_text(

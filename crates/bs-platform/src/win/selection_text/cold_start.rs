@@ -225,10 +225,52 @@ fn losing_the_foreground_before_get_text_does_not_read_or_copy() {
             Ok(-1)
         },
         |_| panic!("lost focus before GetText"),
-        |_, _| panic!("no range to confirm"),
     )
     .unwrap();
     assert_eq!(selected, SelectionRead::Stale);
+}
+
+#[test]
+fn losing_focus_during_confirmation_stops_before_the_next_provider_call() {
+    for lose_during_element in [false, true] {
+        let active = Cell::new(true);
+        let current = || active.get();
+        let confirmed = Cell::new(false);
+        let result = acquire_with_fallback(
+            SelectionSource::UiaOrCopy,
+            HOVER,
+            &current,
+            || {
+                let selected = read_ranges(
+                    &current,
+                    || Ok((1, confirmed.replace(true))),
+                    |second, _| {
+                        if *second && lose_during_element {
+                            active.set(false);
+                        }
+                        Ok(*second)
+                    },
+                    |second| {
+                        assert!(current(), "checked endpoints after losing focus");
+                        if *second {
+                            active.set(false);
+                        }
+                        Ok(-1)
+                    },
+                    |second| {
+                        assert!(!second, "read text again after losing focus");
+                        Ok("tweet".into())
+                    },
+                )?;
+                assert_eq!(selected, SelectionRead::Stale);
+                Ok(selected)
+            },
+            || panic!("stale reads cannot retry"),
+            || panic!("stale reads cannot copy"),
+        )
+        .unwrap();
+        assert_eq!(result, None);
+    }
 }
 
 #[test]
@@ -245,7 +287,6 @@ fn rebuilt_browser_ranges_with_the_same_text_are_accepted() {
                 |second, _| Ok(*second),
                 |_| Ok(-1),
                 |_| Ok("tweet".into()),
-                |first, second| Ok(first == second),
             )
         },
         || panic!("confirmed text does not need another read"),
@@ -270,8 +311,10 @@ fn rebuilt_ranges_keep_original_indices_when_empty_ranges_precede_text() {
                     -1
                 })
             },
-            |(_, i)| Ok(if *i == 0 { "new" } else { "tweet" }.into()),
-            |first, second| Ok(first == second),
+            |(_, i)| {
+                assert_eq!(*i, 1, "a newly filled range must stop confirmation");
+                Ok("tweet".into())
+            },
         )
         .unwrap();
         assert_eq!(
@@ -286,33 +329,54 @@ fn rebuilt_ranges_keep_original_indices_when_empty_ranges_precede_text() {
 }
 
 #[test]
+fn changed_text_returned_after_the_deadline_still_blocks_copy() {
+    let confirmed = Cell::new(false);
+    let selected = read_ranges(
+        &|| true,
+        || Ok((1, confirmed.replace(true))),
+        |second, _| Ok(*second),
+        |_| Ok(-1),
+        |second| {
+            if *second {
+                thread::sleep(UIA_RANGE_TIMEOUT);
+                Ok("new".into())
+            } else {
+                Ok("old".into())
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(selected, SelectionRead::RangeChanged);
+}
+
+#[test]
 fn confirmed_range_changes_still_block_publication_and_copy() {
-    for changed_count in [false, true] {
-        let confirmed = Cell::new(false);
-        let result = acquire_with_fallback(
-            SelectionSource::UiaOrCopy,
-            SelectionTriggerMode::HoldModifierDrag,
-            &|| true,
-            || {
-                let selected = read_ranges(
-                    &|| true,
-                    || {
-                        let second = confirmed.replace(true);
-                        Ok((1 + i32::from(second && changed_count), second))
-                    },
-                    |second, _| Ok(*second),
-                    |_| Ok(-1),
-                    |second| Ok(if *second { "new" } else { "old" }.into()),
-                    |first, second| Ok(first == second),
-                )
-                .unwrap();
-                assert_eq!(selected, SelectionRead::RangeChanged);
-                Ok(selected)
-            },
-            || panic!("a confirmed change cannot be retried"),
-            || panic!("a confirmed change cannot copy"),
-        )
-        .unwrap();
-        assert_eq!(result, None);
+    for mode in [HOVER, DRAG] {
+        for (new_count, new_text) in [(1, "new"), (2, "old"), (0, "old")] {
+            let confirmed = Cell::new(false);
+            let result = acquire_with_fallback(
+                SelectionSource::UiaOrCopy,
+                mode,
+                &|| true,
+                || {
+                    let selected = read_ranges(
+                        &|| true,
+                        || {
+                            let second = confirmed.replace(true);
+                            Ok((if second { new_count } else { 1 }, second))
+                        },
+                        |second, _| Ok(*second),
+                        |_| Ok(-1),
+                        |second| Ok(if *second { new_text } else { "old" }.into()),
+                    )?;
+                    assert_eq!(selected, SelectionRead::RangeChanged);
+                    Ok(selected)
+                },
+                || panic!("a confirmed change cannot be retried"),
+                || panic!("a confirmed change cannot copy"),
+            )
+            .unwrap();
+            assert_eq!(result, None);
+        }
     }
 }
